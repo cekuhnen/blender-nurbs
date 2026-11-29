@@ -376,6 +376,59 @@ check("points: a point cloud and a single point written as Rhino points, in plac
 check("file tolerance rounded up to 1, 2 or 5 x 10^k",
       [rx._nice_up(x) for x in (0.001, 0.0403, 0.0021)] == [0.001, 0.05, 0.005])
 
+# --- summary, size, progress and stopping ----------------------------------------------------
+clear()
+box = add("BOX", width=2, depth=2, height=2)   # 2 m: written in centimetres it is 200 cm across
+p = os.path.join(TMP, "summary_cm.3dm")
+rx.export_3dm(ctx, p, [box], unit="CM")
+d = ext.peek_3dm(p)
+size = [d["bbox"][1][i] - d["bbox"][0][i] for i in range(3)] if d["bbox"] else None
+check("peek: a centimetre file's units, counts and size without reading its geometry",
+      d["unit_system"] == 3 and abs(d["meters_per_unit"] - 0.01) < 1e-12 and d["counts"].get("brep") == 1
+      and d["faces"] == len(store.get_brep(box).faces()) and size is not None
+      and max(abs(x - 200.0) for x in size) < 1e-3, str(d))
+clear()
+steps = []
+objs, rep = ri.import_into_scene(ctx, p, progress=lambda f, t: steps.append((f, t)))
+level, msg = ri.report_message(rep)
+check("import report: the file's units and its size, in the file and in the scene",
+      "in centimeters" in msg and "200 x 200 x 200 cm" in msg and "(2 x 2 x 2 m here)" in msg, msg)
+fr = [f for f, _ in steps]
+check("import progress: from reading to meshing, fractions rising from 0 to below 1",
+      steps and steps[0][1].startswith("Reading") and any(t.startswith("Meshing") for _, t in steps)
+      and all(b >= a for a, b in zip(fr, fr[1:])) and 0.0 <= fr[0] and fr[-1] < 1.0, str(steps[:3]))
+# a stopped import keeps what it made: two bodies, stopped while meshing the second
+clear()
+b1, b2 = add("BOX", width=2, depth=2, height=2), add("BOX", width=1, depth=1, height=1)
+b2.location.x = 5.0
+p2 = os.path.join(TMP, "two.3dm")
+rx.export_3dm(ctx, p2, [b1, b2], unit="MM")
+clear()
+out = {}
+gen = ri.import_steps(ctx, p2, out=out)
+seen = 0
+for f, t, *rest in gen:
+    if t.startswith("Meshing"):
+        seen += 1
+        if seen == 2:
+            break
+gen.close()
+check("a stopped import keeps the objects made before it stopped",
+      len(out["objects"]) == 1 and out["report"]["bodies"] == 1 and store.is_nurbs(out["objects"][0]),
+      str(out.get("report", {}).get("bodies")))
+# the kernel's face of each triangle (sharp-edge normals use it)
+clear()
+s = add("CYLINDER", radius=0.5, height=1.2, caps=True, degree="0")
+b = store.get_brep(s)
+pb, _ = b.tessellate(chord_height_tolerance=0.01, curve_angle_tolerance_deg=10, surface_angle_tolerance_deg=15,
+                     max_edge_length=0.0, allow_partial=True, return_failures=True)
+ids = np.asarray(ext.poly_face_ids(pb, b))
+nf = len(np.asarray(pb.to_numpy_arrays()["faces"])) // 4
+runs = int((np.diff(ids) != 0).sum() + 1) if len(ids) else 0
+check("poly_face_ids: one label per triangle, one run per face, every face labelled",
+      len(ids) == nf and runs == b.face_count() and set(ids.tolist()) == set(range(b.face_count())),
+      f"{len(ids)} {nf} runs {runs} faces {b.face_count()}")
+
 # --- Rhino's own files (optional) ------------------------------------------------------------
 ex = os.path.join(ROOT, "third_party", "opennurbs", "example_files")
 files = sorted(glob.glob(os.path.join(ex, "V[4-8]", "*.3dm")))

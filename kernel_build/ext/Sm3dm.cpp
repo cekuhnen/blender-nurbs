@@ -913,8 +913,147 @@ py::dict check_brep(py::dict d)
 
 }  // namespace
 
+namespace {
+
+// The box of an instance's definition, in definition space (nested blocks to a depth of 8).
+ON_BoundingBox definition_box(const ONX_Model& model, const ON_UUID& def_id, int depth)
+{
+    ON_BoundingBox box;
+    if (depth > 8)
+        return box;
+    const ON_ModelComponentReference r = model.ComponentFromId(ON_ModelComponent::Type::InstanceDefinition, def_id);
+    const ON_InstanceDefinition* idef = ON_InstanceDefinition::Cast(r.ModelComponent());
+    if (idef == nullptr)
+        return box;
+    const ON_SimpleArray<ON_UUID>& ids = idef->InstanceGeometryIdList();
+    for (int k = 0; k < ids.Count(); ++k)
+    {
+        const ON_ModelComponentReference gr = model.ComponentFromId(ON_ModelComponent::Type::ModelGeometry, ids[k]);
+        const ON_ModelGeometryComponent* mg = ON_ModelGeometryComponent::Cast(gr.ModelComponent());
+        const ON_Geometry* g = mg ? mg->Geometry(nullptr) : nullptr;
+        if (g == nullptr)
+            continue;
+        if (const ON_InstanceRef* ir = ON_InstanceRef::Cast(g))
+        {
+            ON_BoundingBox b = definition_box(model, ir->m_instance_definition_uuid, depth + 1);
+            if (b.IsValid())
+            {
+                b.Transform(ir->m_xform);
+                box.Union(b);
+            }
+        }
+        else
+            box.Union(g->BoundingBox());
+    }
+    return box;
+}
+
+// What the import options show before importing: units, object counts by kind,
+// brep faces and the overall box of the visible model (block instances placed).
+py::dict peek_3dm(const std::string& path)
+{
+    ONX_Model model;
+    ON_wString log_text;
+    ON_TextLog log(log_text);
+    bool ok;
+    {
+        py::gil_scoped_release nogil;
+        ok = model.Read(path.c_str(), &log);
+    }
+    if (!ok)
+        throw std::runtime_error("could not read the .3dm file: " + text_of(log_text));
+    py::dict out;
+    const ON_3dmUnitsAndTolerances& ut = model.m_settings.m_ModelUnitsAndTolerances;
+    out["unit_system"] = (int)ut.m_unit_system.UnitSystem();
+    out["meters_per_unit"] = ut.m_unit_system.MetersPerUnit(ON_DBL_QNAN);
+    out["tolerance"] = ut.m_absolute_tolerance;
+    out["archive_version"] = model.m_3dm_file_version;
+    std::map<std::string, int> counts;
+    int faces = 0, layers = 0, blocks = 0;
+    ON_BoundingBox box;
+    {
+        ONX_ModelComponentIterator it(model, ON_ModelComponent::Type::Layer);
+        for (const ON_ModelComponent* c = it.FirstComponent(); c != nullptr; c = it.NextComponent())
+            layers += ON_Layer::Cast(c) != nullptr;
+    }
+    {
+        ONX_ModelComponentIterator it(model, ON_ModelComponent::Type::InstanceDefinition);
+        for (const ON_ModelComponent* c = it.FirstComponent(); c != nullptr; c = it.NextComponent())
+            blocks += ON_InstanceDefinition::Cast(c) != nullptr;
+    }
+    ONX_ModelComponentIterator it(model, ON_ModelComponent::Type::ModelGeometry);
+    for (const ON_ModelComponent* c = it.FirstComponent(); c != nullptr; c = it.NextComponent())
+    {
+        const ON_ModelGeometryComponent* mg = ON_ModelGeometryComponent::Cast(c);
+        const ON_Geometry* g = mg ? mg->Geometry(nullptr) : nullptr;
+        const ON_3dmObjectAttributes* a = mg ? mg->Attributes(nullptr) : nullptr;
+        if (g == nullptr || (a != nullptr && a->IsInstanceDefinitionObject()))
+            continue;
+        std::string kind = "other";
+        if (const ON_Brep* b = ON_Brep::Cast(g))
+        {
+            kind = "brep";
+            faces += b->m_F.Count();
+        }
+        else if (const ON_Extrusion* x = ON_Extrusion::Cast(g))
+        {
+            kind = "brep";
+            if (ON_Brep* b = x->BrepForm(nullptr))
+            {
+                faces += b->m_F.Count();
+                delete b;
+            }
+        }
+        else if (ON_SubD::Cast(g))
+            kind = "subd";
+        else if (ON_Surface::Cast(g))
+        {
+            kind = "brep";
+            faces += 1;
+        }
+        else if (ON_Curve::Cast(g))
+            kind = "curve";
+        else if (ON_Mesh::Cast(g))
+            kind = "mesh";
+        else if (ON_Point::Cast(g) || ON_PointCloud::Cast(g))
+            kind = "points";
+        else if (ON_InstanceRef::Cast(g))
+            kind = "instance";
+        counts[kind] += 1;
+        if (const ON_InstanceRef* ir = ON_InstanceRef::Cast(g))
+        {
+            ON_BoundingBox b = definition_box(model, ir->m_instance_definition_uuid, 0);
+            if (b.IsValid())
+            {
+                b.Transform(ir->m_xform);
+                box.Union(b);
+            }
+        }
+        else if (kind != "other")
+            box.Union(g->BoundingBox());
+    }
+    py::dict cd;
+    for (const auto& kv : counts)
+        cd[py::str(kv.first)] = kv.second;
+    out["counts"] = cd;
+    out["faces"] = faces;
+    out["layers"] = layers;
+    out["blocks"] = blocks;
+    if (box.IsValid())
+        out["bbox"] = py::make_tuple(py::make_tuple(box.m_min.x, box.m_min.y, box.m_min.z),
+                                     py::make_tuple(box.m_max.x, box.m_max.y, box.m_max.z));
+    else
+        out["bbox"] = py::none();
+    return out;
+}
+
+}  // namespace
+
 void bind_3dm(py::module_& ext)
 {
+    ext.def("peek_3dm", &peek_3dm, py::arg("path"),
+            "A .3dm file's units, tolerance, object counts by kind, brep face count, layer and block counts and "
+            "the overall box of its objects (block instances placed), without converting any geometry.");
     ext.def("read_3dm", &read_3dm, py::arg("path"),
             "Read a Rhino .3dm file: settings, layers, materials, block definitions and objects as plain data "
             "(breps as topology tables with clamped NURBS geometry).");

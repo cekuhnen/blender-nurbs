@@ -1089,6 +1089,14 @@ ISO 10303-21, AP214. Exact geometry: every surface is a B-spline surface (ration
 
 Rhino's own file format, read and written with McNeel's openNURBS (compiled into the kernel module): **File → Import / Export → NURBS (.3dm)**. Files from Rhino 4 to 8 open; files are written for Rhino 8 (or 7 or 6).
 
+**Options and progress.** The options are in the file browser's side panel (the gear icon shows it), grouped as Include, Geometry and Transform for import, Include and File for export.
+* **Import summary:** at the top of the import options, the selected file's Rhino version and units, what it holds (polysurfaces and their faces, curves, meshes, block instances...) and its overall size. The size is given twice: in the file's units, and as it will land in this scene. A part drawn 40 cm tall in Rhino reads *Size … x 40 cm, In this scene: … x 0.4 m*. Blender's default cube is 2 m on a side, so a 40 cm model imported at the origin sits inside it, hidden.
+* **Export summary:** the export options say what will be written and in which units.
+* **Drag and drop:** drag a .3dm file onto the viewport or the outliner, and the import options open as a popup.
+* **Progress:** the import and export run as a job, with a progress bar in the status bar. It shows what is being done, such as *Building 'Body': face 12 of 270*, *Joining 270 faces* or *Meshing 'Body' (270 faces)*, and how long it has taken. Objects appear in the viewport as they are made, and the view can still be orbited and zoomed. **Esc** stops the job: what is done so far stays (one Undo removes it), and a stopped export writes no file.
+* **Report:** after an import it gives the file's units and size, for example *Imported 12 polysurfaces (10 closed), 2 curves, 340 faces from a file in centimeters: 30 x 20 x 40 cm (0.3 x 0.2 x 0.4 m here), in 6.1 s*.
+* **Scripts:** an operator called from a script runs at once, without the job, and returns when the file is read or written.
+
 ### .3dm import
 
 * **Polysurfaces and solids** (breps): one NURBS object each, its faces sewn back together within the file's tolerance, so closed polysurfaces come back as closed solids. A polysurface Rhino calls closed that comes back open is sewn again at other tolerances. **Join Faces** off keeps the faces apart.

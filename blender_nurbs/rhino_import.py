@@ -35,7 +35,7 @@ import time
 
 import numpy as np
 
-from . import store
+from . import iojobs, store
 
 # --------------------------------------------------------------------------
 # NURBS data (dicts from blender_ext.read_3dm) -> kernel geometry
@@ -237,11 +237,15 @@ class BrepBuilder:
 
     def body(self, b, stitch=True, progress=None):
         """(kernel brep in mm or None, faces built, faces failed, closed)."""
+        return iojobs.run_sync(self.body_steps(b, stitch), progress and (lambda f, t: progress()))
+
+    def body_steps(self, b, stitch=True, label="Building"):
+        """body() as a job generator (iojobs): yields its progress (0 -> 1), returns what body() does."""
         sm, ext = self.sm, self.ext
         parts, failed = [], 0
-        for fi in range(len(b["faces"])):
-            if progress:
-                progress()
+        n = len(b["faces"])
+        for fi in range(n):
+            yield (0.8 * fi / max(n, 1), f"{label}: face {fi + 1} of {n}")
             try:
                 parts.append(self.face(b, fi))
             except Exception as exc:
@@ -274,6 +278,7 @@ class BrepBuilder:
         if b["solid"]:
             tries += [t for t in (base, 10.0 * base) if t != tries[0]]
         brep = None
+        yield (0.8, f"{label}: joining {ok} faces", True)
         for tol in tries:
             br = assemble()
             try:
@@ -289,6 +294,7 @@ class BrepBuilder:
         if b["solid"] and not is_closed(brep) and rev and failed == 0:
             # still open: its revolution faces trimmed with their mapped UV trims instead of
             # their 3D edges (where the kernel ran two edges together, their neighbours not)
+            yield (0.9, f"{label}: trimming its revolution faces again", True)
             try:
                 kept = parts
                 parts = [self.face(b, fi, mapped=fi in rev) for fi in range(len(b["faces"]))]
@@ -436,8 +442,27 @@ class _Scene:
 
 def import_into_scene(context, path, stitch=True, extra_scale=1.0, layers_as_collections=True,
                       curves=True, meshes=True, subd=True, blocks=True, progress=None):
-    """Import a .3dm file; returns (objects, report)."""
+    """Import a .3dm file; returns (objects, report). progress(fraction, text), if given, hears each step."""
+    return iojobs.run_sync(import_steps(context, path, stitch, extra_scale, layers_as_collections, curves, meshes,
+                                        subd, blocks), progress)
+
+
+def _weight(o):
+    """Rough cost of importing an object (a brep face ~ 1), for the progress bar."""
+    g, kind = o.get("geometry"), o["kind"]
+    if kind == "brep":
+        return float(max(1, len(g["faces"])))
+    if kind in ("mesh", "subd") and isinstance(g, dict):
+        return 0.2 + len(g.get("vertices", ())) / 4000.0
+    return 0.05
+
+
+def import_steps(context, path, stitch=True, extra_scale=1.0, layers_as_collections=True,
+                 curves=True, meshes=True, subd=True, blocks=True, out=None):
+    """import_into_scene as a job generator (iojobs): yields its progress, returns (objects, report).
+    out, a dict if given, holds "objects" and "report" as they grow: what a stopped import keeps."""
     t0 = time.time()
+    yield (0.0, f"Reading {os.path.basename(path)}", True)
     model = read_3dm(path)
     st = model["settings"]
     mpu = st["meters_per_unit"]
@@ -455,7 +480,16 @@ def import_into_scene(context, path, stitch=True, extra_scale=1.0, layers_as_col
     S = _Scene(context, model, root, layers_as_collections)
     builder = BrepBuilder(fk, tol_mm)
     report = {"bodies": 0, "surfaces": 0, "faces": 0, "failed": 0, "solids": 0, "curves": 0, "meshes": 0,
-              "subd": 0, "instances": 0, "skipped": {}, "reasons": builder.reasons}
+              "subd": 0, "instances": 0, "skipped": {}, "reasons": builder.reasons, "seconds": 0.0,
+              "units": mpu, "unit_system": st.get("unit_system"), "scale": f, "bbox": None,
+              "scene_scale": sc}
+    try:                                                  # the model's size, for the report
+        report["bbox"] = builder.ext.peek_3dm(path)["bbox"]
+    except Exception:
+        pass
+    objs = []
+    if out is not None:
+        out["objects"], out["report"] = objs, report
 
     # block definitions: their objects go into a collection of their own (not in the scene)
     # (kept in a "Blocks" collection excluded from the view layer: saved with the file, editable there)
@@ -474,26 +508,27 @@ def import_into_scene(context, path, stitch=True, extra_scale=1.0, layers_as_col
         if lc is not None:
             lc.exclude = True
 
-    total = sum(len(o["geometry"]["faces"]) for o in model["objects"] if o["kind"] == "brep") or 1
-    done = [0]
-
-    def tick():
-        done[0] += 1
-        if progress:
-            progress(done[0], total)
-
-    objs = []
-    for o in model["objects"]:
+    todo = [o for o in model["objects"] if blocks or not o.get("definition_object")]
+    weights = [_weight(o) for o in todo]
+    total = sum(weights) or 1.0
+    done = 0.0
+    for o, w in zip(todo, weights):
         kind = o["kind"]
-        if o.get("definition_object") and not blocks:
-            continue
+        at = (lambda x, d=done, w=w: (d + w * x) / total)
+        done += w
+        report["seconds"] = time.time() - t0
         coll = def_of.get(o.get("id")) or S.layer_collection(o.get("layer", -1))
         name = o.get("name") or {"brep": "Polysurface", "curve": "Curve", "mesh": "Mesh", "subd": "SubD",
                                  "instance": "Block", "points": "Points"}.get(kind, kind)
+        if kind != "brep":
+            what = {"curve": "Curve", "mesh": "Mesh", "subd": "SubD", "instance": "Block instance",
+                    "points": "Points"}.get(kind, "Object")
+            yield (at(0.0), f"{what} '{name}'", w > 2.0)
         obj = None
         try:
             if kind == "brep":
-                obj = _brep_object(context, S, builder, o, name, coll, f, s_mm, stitch, tick, report)
+                obj = yield from iojobs.mapped(_brep_steps(context, S, builder, o, name, coll, f, s_mm, stitch,
+                                                           report), at)
             elif kind == "curve" and curves:
                 obj = _curve_object(name, o["geometry"], f, coll)
                 report["curves"] += 1
@@ -532,7 +567,6 @@ def import_into_scene(context, path, stitch=True, extra_scale=1.0, layers_as_col
         if coll is root or coll in S.layer_coll.values():
             objs.append(obj)
     report["seconds"] = time.time() - t0
-    report["units"] = mpu
     return objs, report
 
 
@@ -553,13 +587,14 @@ def _new_mesh_object(name, coll):
     return obj
 
 
-def _brep_object(context, S, builder, o, name, coll, f, s_mm, stitch, tick, report):
+def _brep_steps(context, S, builder, o, name, coll, f, s_mm, stitch, report):
+    """One brep object as a job generator: yields its own progress (0 -> 1), returns the object (or None)."""
     b = o["geometry"]
     ext = builder.ext
     nat = natural_surface(b)
     if nat is not None:
         sd, flip = nat
-        tick()
+        yield (0.0, f"Meshing surface '{name}'", True)
         surf = kernel_surface(ext, sd, f, flip)
         obj = _new_mesh_object(name, coll)
         try:
@@ -570,13 +605,16 @@ def _brep_object(context, S, builder, o, name, coll, f, s_mm, stitch, tick, repo
         report["surfaces"] += 1
         report["faces"] += 1
         return obj
-    brep, ok, failed, closed = builder.body(b, stitch, tick)
+    n = len(b["faces"])
+    brep, ok, failed, closed = yield from iojobs.mapped(
+        builder.body_steps(b, stitch, f"Building '{name}'"), lambda x: 0.4 * x)
     report["faces"] += ok
     report["failed"] += failed
     if brep is None:
         return None
     if abs(s_mm - 1.0) > 1e-15:
         builder.sm.scale(brep, (s_mm, s_mm, s_mm))
+    yield (0.45, f"Meshing '{name}' ({n} faces)", True)
     obj = _new_mesh_object(name, coll)
     try:
         store.set_geometry_text(obj, store.brep_to_text(brep), context, keep_untrimmed=False)
@@ -652,12 +690,136 @@ def _points_object(name, pts, f, coll):
 # Operator
 # --------------------------------------------------------------------------
 
+# Rhino's unit systems (ON::LengthUnitSystem): (name, short)
+UNIT_NAMES = {0: ("no units", ""), 1: ("microns", "µm"), 2: ("millimeters", "mm"), 3: ("centimeters", "cm"),
+              4: ("meters", "m"), 5: ("kilometers", "km"), 6: ("microinches", "µin"), 7: ("mils", "mil"),
+              8: ("inches", "in"), 9: ("feet", "ft"), 10: ("miles", "mi"), 11: ("custom units", ""),
+              12: ("angstroms", "Å"), 13: ("nanometers", "nm"), 14: ("decimeters", "dm"), 15: ("dekameters", "dam"),
+              16: ("hectometers", "hm"), 17: ("megameters", "Mm"), 18: ("gigameters", "Gm"), 19: ("yards", "yd"),
+              20: ("printer points", "pt"), 21: ("printer picas", "pc"), 22: ("nautical miles", "nmi"),
+              23: ("astronomical units", "au"), 24: ("light years", "ly"), 25: ("parsecs", "pc")}
+
+
+def _num(x):
+    return f"{x:.4g}" if abs(x) < 1e4 else f"{x:,.0f}"
+
+
+def size_text(bbox, unit_system, scale, scene):
+    """("30 x 20 x 40 cm", "0.3 x 0.2 x 0.4 m") for a box in file units: as Rhino gives it, and as it
+    lands in the scene (scale: Blender units per file unit). None without a box."""
+    if not bbox:
+        return None
+    d = [float(bbox[1][i]) - float(bbox[0][i]) for i in range(3)]
+    short = UNIT_NAMES.get(unit_system, ("", ""))[1]
+    in_file = " x ".join(_num(x) for x in d) + (f" {short}" if short else "")
+    us = scene.unit_settings
+    if us.system == 'NONE':
+        return in_file, " x ".join(_num(x * scale) for x in d) + " BU"
+    m = [x * scale * (us.scale_length or 1.0) for x in d]          # metres
+    units = {"KILOMETERS": (1000.0, "km"), "METERS": (1.0, "m"), "CENTIMETERS": (0.01, "cm"),
+             "MILLIMETERS": (0.001, "mm"), "MICROMETERS": (1e-6, "µm"), "MILES": (1609.344, "mi"),
+             "FEET": (0.3048, "ft"), "INCHES": (0.0254, "in"), "THOU": (0.0000254, "thou")}
+    u = us.length_unit
+    if u not in units:                                              # adaptive: by the largest side
+        big = max(m)
+        if us.system == 'IMPERIAL':
+            u = "FEET" if big >= 0.3048 else "INCHES"
+        else:
+            u = "METERS" if big >= 1.0 else "CENTIMETERS" if big >= 0.01 else "MILLIMETERS"
+    k, short = units[u]
+    return in_file, " x ".join(_num(x / k) for x in m) + f" {short}"
+
+
+_peeks = {}
+
+
+def peek(path):
+    """The kernel's summary of a .3dm file (blender_ext.peek_3dm), cached by path and change time;
+    a string when it cannot be read."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (path, st.st_mtime_ns, st.st_size)
+    if key not in _peeks:
+        try:
+            from .kernel import load
+            sm = load()
+            if len(_peeks) > 64:
+                _peeks.clear()
+            _peeks[key] = sm.blender_ext.peek_3dm(path)
+        except Exception as exc:
+            _peeks[key] = str(exc).splitlines()[0] if str(exc) else "not a .3dm file it can read"
+    return _peeks[key]
+
+
+def draw_summary(layout, context, path, extra_scale=1.0):
+    """The file's units, contents and size, above the import options."""
+    if not path or not os.path.isfile(path) or not path.lower().endswith(".3dm"):
+        return
+    d = peek(path)
+    box = layout.box()
+    col = box.column(align=True)
+    if not isinstance(d, dict):
+        col.label(text=f"Can't read this file: {d}", icon='ERROR')
+        return
+    mpu = d["meters_per_unit"]
+    if not mpu or not math.isfinite(mpu) or mpu <= 0:
+        mpu = 0.001
+    name = UNIT_NAMES.get(d["unit_system"], ("units",))[0]
+    ver = d.get("archive_version", 0)
+    col.label(text=f"Rhino {ver // 10 if ver >= 50 else ver} file in {name}", icon='FILE_3D')
+    c = d["counts"]
+
+    def n(v, one, many):
+        return f"{v} {one if v == 1 else many}"
+
+    if c.get("brep"):
+        col.label(text=n(c["brep"], "polysurface", "polysurfaces") + ", " + n(d["faces"], "face", "faces"))
+    parts = [n(c[k], one, many) for k, one, many in
+             (("curve", "curve", "curves"), ("mesh", "mesh", "meshes"), ("subd", "SubD", "SubD"),
+              ("points", "point set", "point sets"), ("instance", "block instance", "block instances"),
+              ("other", "other object (skipped)", "other objects (skipped)")) if c.get(k)]
+    if parts or not c.get("brep"):
+        col.label(text=", ".join(parts) or "No objects")
+    sc = context.scene.unit_settings.scale_length or 1.0
+    sz = size_text(d.get("bbox"), d["unit_system"], mpu / sc * extra_scale, context.scene)
+    if sz:
+        col.label(text=f"Size {sz[0]}")
+        col.label(text=f"In this scene: {sz[1]}")
+
+
+def draw_options(layout, props, context):
+    """The import options (the file browser's side panel, the drop popup): the file's summary, then
+    the options in panels. props: the operator (or its properties)."""
+    layout.use_property_split = True
+    layout.use_property_decorate = False
+    draw_summary(layout, context, props.filepath, props.extra_scale)
+    header, body = layout.panel("NPROTO_3dm_import_include", default_closed=False)
+    header.label(text="Include")
+    if body:
+        col = body.column(heading="Objects", align=True)
+        col.prop(props, "curves")
+        col.prop(props, "meshes")
+        col.prop(props, "subd")
+        col.prop(props, "blocks")
+    header, body = layout.panel("NPROTO_3dm_import_geometry", default_closed=False)
+    header.label(text="Geometry")
+    if body:
+        body.prop(props, "stitch")
+        body.prop(props, "layers_as_collections")
+    header, body = layout.panel("NPROTO_3dm_import_transform", default_closed=False)
+    header.label(text="Transform")
+    if body:
+        body.prop(props, "extra_scale")
+
+
 class NPROTO_OT_import_3dm(bpy.types.Operator, ImportHelper):
     """Import a Rhino .3dm file: polysurfaces, solids and surfaces as exact trimmed NURBS, curves, meshes,
     SubD cages and blocks, by layer"""
     bl_idname = "nproto.import_3dm"
     bl_label = "Import Rhino 3DM"
-    bl_options = {'REGISTER', 'UNDO', 'PRESET'}
+    bl_options = {'REGISTER', 'PRESET'}      # the job (iojobs) makes the undo step when it is done
 
     filename_ext = ".3dm"
     filter_glob: StringProperty(default="*.3dm;*.3DM", options={'HIDDEN'})
@@ -672,44 +834,105 @@ class NPROTO_OT_import_3dm(bpy.types.Operator, ImportHelper):
     blocks: BoolProperty(name="Blocks", default=True,
                          description="Import block definitions as collections, placed by collection instances")
     extra_scale: FloatProperty(name="Scale", default=1.0, min=1e-6, soft_max=1000.0,
-                               description="Extra scale on top of the file's own units")
+                               description="Extra scale on top of the file's own units (1: true size in the "
+                                           "scene's units)")
+
+    def invoke(self, context, event):
+        # a file dropped on the viewport: these options as a popup; from the menu: the file browser
+        return ImportHelper.invoke_popup(self, context)
+
+    def draw(self, context):
+        draw_options(self.layout, self, context)
+
+    def _args(self):
+        return (self.filepath, self.stitch, self.extra_scale, self.layers_as_collections, self.curves,
+                self.meshes, self.subd, self.blocks)
 
     def execute(self, context):
+        if not os.path.isfile(self.filepath):
+            self.report({'ERROR'}, f"No such file: {self.filepath}")
+            return {'CANCELLED'}
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
-        wm = context.window_manager
-        wm.progress_begin(0, 100)
+        args = self._args()
+        if self.options.is_invoke and iojobs.interactive(context):
+            # from the UI: a job with a progress bar (a script calling the operator gets the result at once)
+            out = {}
+
+            def make(jc):
+                return import_steps(jc, *args, out=out)
+
+            def finish(ctx, result, stopped, error):
+                objs, rep = result if result else (out.get("objects", []), out.get("report"))
+                if rep is None:
+                    return {'ERROR'}, f".3dm import failed: {error}"
+                _select(ctx, objs)
+                level, msg = report_message(rep)
+                if stopped:
+                    return {'WARNING'}, "Stopped -- " + msg
+                if error is not None:
+                    return {'ERROR'}, f".3dm import failed ({error}) -- " + msg
+                return level, msg
+
+            iojobs.start(context, f"Importing {os.path.basename(self.filepath)}", make, finish, undo=True)
+            return {'FINISHED'}
         try:
-            objs, rep = import_into_scene(
-                context, self.filepath, self.stitch, self.extra_scale, self.layers_as_collections,
-                self.curves, self.meshes, self.subd, self.blocks,
-                progress=lambda d, t: wm.progress_update(int(100 * d / max(t, 1))))
+            objs, rep = import_into_scene(context, *args)
         except Exception as exc:
             self.report({'ERROR'}, f".3dm import failed: {exc}")
             return {'CANCELLED'}
-        finally:
-            wm.progress_end()
-        for o in context.selected_objects:
-            o.select_set(False)
-        for o in objs:
-            if o.name in context.view_layer.objects and o.visible_get():
-                o.select_set(True)
-        if objs:
-            context.view_layer.objects.active = objs[-1]
+        _select(context, objs)
         self.report(*report_message(rep))
         return {'FINISHED'}
 
 
+def _select(context, objs):
+    for o in context.selected_objects:
+        o.select_set(False)
+    objs = [o for o in objs if o.name in bpy.data.objects]
+    for o in objs:
+        if o.name in context.view_layer.objects and o.visible_get():
+            o.select_set(True)
+    if objs and objs[-1].name in context.view_layer.objects:
+        context.view_layer.objects.active = objs[-1]
+
+
+class NPROTO_FH_3dm(bpy.types.FileHandler):
+    """Drag a .3dm file onto the viewport or the outliner: the import options as a popup."""
+    bl_idname = "NPROTO_FH_3dm"
+    bl_label = "Rhino 3DM (NURBS)"
+    bl_import_operator = "nproto.import_3dm"
+    bl_file_extensions = ".3dm"
+
+    @classmethod
+    def poll_drop(cls, context):
+        from bpy_extras.io_utils import poll_file_object_drop
+        return poll_file_object_drop(context)
+
+
 def report_message(rep):
+    def n(k, one, many):
+        return f"{rep[k]} {one if rep[k] == 1 else many}"
+
     parts = []
     if rep["bodies"]:
-        parts.append(f"{rep['bodies']} polysurfaces ({rep['solids']} closed)")
-    if rep["surfaces"]:
-        parts.append(f"{rep['surfaces']} surfaces")
-    for k, label in (("curves", "curves"), ("meshes", "meshes"), ("subd", "SubD"), ("instances", "block instances")):
+        parts.append(n("bodies", "polysurface", "polysurfaces") + f" ({rep['solids']} closed)")
+    for k, one, many in (("surfaces", "surface", "surfaces"), ("curves", "curve", "curves"),
+                         ("meshes", "mesh", "meshes"), ("subd", "SubD", "SubD"),
+                         ("instances", "block instance", "block instances")):
         if rep[k]:
-            parts.append(f"{rep[k]} {label}")
-    msg = "Imported " + (", ".join(parts) or "nothing") + f", {rep['faces']} faces in {rep['seconds']:.1f}s"
+            parts.append(n(k, one, many))
+    msg = "Imported " + (", ".join(parts) or "nothing") + ", " + n("faces", "face", "faces")
+    name = UNIT_NAMES.get(rep.get("unit_system"), (None,))[0]
+    if name:
+        msg += f" from a file in {name}"
+    try:
+        sz = size_text(rep.get("bbox"), rep.get("unit_system"), rep["scale"], bpy.context.scene)
+    except Exception:
+        sz = None
+    if sz:
+        msg += f": {sz[0]}" + ("" if sz[1].replace(" ", "") == sz[0].replace(" ", "") else f" ({sz[1]} here)")
+    msg += f", in {rep['seconds']:.1f} s"
     if rep["skipped"]:
         msg += " -- skipped: " + ", ".join(f"{k} ({v})" for k, v in sorted(rep["skipped"].items()))
     if rep["failed"]:
@@ -723,7 +946,7 @@ def menu_import(self, context):
     self.layout.operator(NPROTO_OT_import_3dm.bl_idname, text="NURBS (.3dm)")
 
 
-classes = (NPROTO_OT_import_3dm,)
+classes = (NPROTO_OT_import_3dm, NPROTO_FH_3dm)
 
 
 def register():

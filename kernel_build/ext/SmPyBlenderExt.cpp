@@ -26,6 +26,7 @@
 #include <SmLoopuse.h>
 #include <SmTrimmingTools.h>
 #include <SmVertex.h>
+#include <SmPoly.h>
 #include <SmFeatureExecutive.h>
 #include <SmExtent1d.h>
 #include <algorithm>
@@ -304,6 +305,53 @@ void bind_usd(py::module_& m)
 {
     py::module_ ext = m.def_submodule("blender_ext", "Extra kernel access for the Blender add-on.");
     bind_3dm(ext);
+
+    ext.def("poly_face_ids",
+        [](SmPolyBrep& pb, SmBrep& brep) {
+            // The B-rep face (index into brep.faces()) each polygon of
+            // pb.to_numpy_arrays() came from, in that stream's order: the same
+            // walk, skipping the same polygons (no loop, no edges, a vertex not
+            // in the mesh); -1 where the polygon's face is not one of brep's.
+            SmTArray<SmFace*> faces;
+            brep.GetFaces(faces);
+            std::unordered_map<const SmTopology*, int32_t> index;
+            index.reserve(faces.GetSize());
+            for (ULONG i = 0; i < faces.GetSize(); ++i)
+                index[faces[i]] = static_cast<int32_t>(i);
+            SmTArray<SmPolyVertex*> verts;
+            SmTArray<SmPolyFace*> polys;
+            pb.GetPolyVertices(verts);
+            pb.GetPolyFaces(polys);
+            std::unordered_map<const SmPolyVertex*, char> known;
+            known.reserve(verts.GetSize());
+            for (ULONG i = 0; i < verts.GetSize(); ++i)
+                known[verts[i]] = 1;
+            std::vector<int32_t> out;
+            out.reserve(polys.GetSize());
+            for (ULONG i = 0; i < polys.GetSize(); ++i)
+            {
+                SmPolyFace* pf = polys[i];
+                SmPolyLoop* loop = pf->GetOuterPolyLoop();
+                if (!loop)
+                    continue;
+                SmTArray<SmPolyEdge*> edges;
+                loop->GetPolyEdges(edges);
+                if (edges.GetSize() == 0)
+                    continue;
+                bool bad = false;
+                for (ULONG j = 0; j < edges.GetSize() && !bad; ++j)
+                    bad = known.find(edges[j]->GetStartPolyVertex()) == known.end();
+                if (bad)
+                    continue;
+                const auto it = index.find(pf->GetOriginalFace());
+                out.push_back(it == index.end() ? -1 : it->second);
+            }
+            py::array_t<int32_t> a(static_cast<py::ssize_t>(out.size()));
+            std::copy(out.begin(), out.end(), a.mutable_data());
+            return a;
+        },
+        py::arg("poly_brep"), py::arg("brep"),
+        "Index into brep.faces() of the face each polygon of poly_brep.to_numpy_arrays() came from (-1: none).");
 
     ext.def("surface_from_cvs",
         [](ULONG degree_u, ULONG degree_v, std::vector<py::tuple>& points,

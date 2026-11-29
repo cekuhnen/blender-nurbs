@@ -347,6 +347,7 @@ def _crease_pieces(surf, angle_deg, v_rows=None):
 
 
 LAST_RAW = [0]     # triangles the kernel gave the last _tessellate (facetex: which face each one is on)
+LAST_FACES = [None]  # the B-rep face each of those came from (kernel_ext.poly_face_ids), None without it
 
 
 def _tessellate(brep, chord, angle, edge_angle=None, max_edge_rel=1.0 / 30.0, natural=False, diag=None):
@@ -402,6 +403,14 @@ def _tessellate(brep, chord, angle, edge_angle=None, max_edge_rel=1.0 / 30.0, na
             tris.append(f[i + 1:i + 1 + c])
             i += 1 + c
     LAST_RAW[0] = len(tris)      # the kernel's own triangles (one run per face), before the crack fills
+    LAST_FACES[0] = None
+    ids = getattr(_k()[1], "poly_face_ids", None)
+    if ids is not None and brep.face_count() > 1:
+        try:
+            ids = np.asarray(ids(pb, brep), np.int64)
+            LAST_FACES[0] = ids if len(ids) == len(tris) else None
+        except Exception:
+            pass
     try:
         tris = _zip(pts, nrm, tris, edge_pts=lambda: _edge_samples(brep), tol=4.0 * chord * diag)
     except Exception as exc:
@@ -540,9 +549,18 @@ def _mesh_topology(T, n):
 def nearest_rows(flat, Q, batch=4096):
     """Index of the row of flat nearest to each point of Q: |q|^2 - 2 q.f + |f|^2
     as one matrix product per batch (an (m, k, 3) difference array per batch
-    was most of the cost of finding thousands of (u, v) feet)."""
+    was most of the cost of finding thousands of (u, v) feet). Many against
+    many (a body's edge samples against its crease vertices: 85k x 22k) goes
+    through a KD-tree instead -- the products took 11 s and 6 GB there."""
     flat = np.asarray(flat, float)
     Q = np.asarray(Q, float).reshape(-1, 3)
+    if len(flat) * len(Q) > 4_000_000:
+        from mathutils import kdtree
+        tree = kdtree.KDTree(len(flat))
+        for i, p in enumerate(flat.tolist()):
+            tree.insert(p, i)
+        tree.balance()
+        return np.fromiter((tree.find(q)[1] for q in Q.tolist()), np.int64, len(Q))
     f2 = np.einsum("ij,ij->i", flat, flat)
     out = np.empty(len(Q), np.int64)
     for s0 in range(0, len(Q), batch):
@@ -1133,15 +1151,19 @@ def write_mesh(obj, brep, context=None):
     textured = "nproto_tex" in obj.keys()       # B-rep face materials and UVs (facetex), after the mesh
     if textured:
         all_faces, n_raw = faces, LAST_RAW[0]
+    labels = _face_labels(faces, LAST_RAW[0], LAST_FACES[0])
     # a face using one vertex twice (the kernel's mesh of a closed seam can have
     # them) is not kept by Blender: drop it here so the per-corner normals
     # below count the same corners as the mesh
-    faces = [f for f in faces if len(set(f)) == len(f)]
+    keep = [len(set(f)) == len(f) for f in faces]
+    faces = [f for f, k in zip(faces, keep) if k]
+    if labels is not None:
+        labels = labels[np.array(keep, bool)]
     me.from_pydata(pts.tolist(), [], faces)
     me.update()
     try:
         me.shade_smooth()
-        loop_n = _corner_normals(brep, pts, nrm, faces)
+        loop_n = _corner_normals(brep, pts, nrm, faces, labels)
         if loop_n is None or len(loop_n) != len(me.loops):
             # (a wrong-length list crashes Blender inside normals_split_custom_set)
             me.normals_split_custom_set_from_vertices(nrm.tolist())
@@ -1166,11 +1188,31 @@ DRAFT = [False]     # a live drag (Face CVs): a coarser mesh, and crease corners
                     # normal (no kernel feet: ~90 ms on a body with curved faces); exact once it settles
 
 
-def _corner_normals(brep, pts, nrm, tris):
+def _face_labels(tris, n_raw, ids):
+    """The B-rep face of each triangle: the kernel's own label for its
+    triangles (ids, the first n_raw), a neighbour's for the crack fills after
+    them (a triangle sharing a vertex); -1 where none is known. None without ids."""
+    if ids is None or not n_raw or len(ids) != n_raw or len(tris) < n_raw:
+        return None
+    L = np.full(len(tris), -1, np.int64)
+    L[:n_raw] = ids
+    if len(tris) > n_raw:
+        owner = {}
+        for t, f in zip(tris[:n_raw], ids.tolist()):
+            for v in t:
+                owner.setdefault(int(v), f)
+        for i in range(n_raw, len(tris)):
+            L[i] = next((owner[int(v)] for v in tris[i] if int(v) in owner), -1)
+    return L
+
+
+def _corner_normals(brep, pts, nrm, tris, labels=None):
     """Per-corner normals that keep B-rep creases sharp. The tessellator shares
     one vertex (with ONE averaged normal) between faces meeting at an edge, so
     a 90 degree cap rim would shade as if rounded. At such crease vertices each
-    triangle gets the exact normal of its own face. None = no creases."""
+    triangle gets the exact normal of its own face. None = no creases.
+    labels: each triangle's B-rep face (_face_labels; -1 unknown), found
+    by the nearest face to the triangle's middle where not given."""
     if brep.face_count() < 2 or not len(tris):
         return None
     P = np.asarray(pts, float)
@@ -1250,16 +1292,43 @@ def _corner_normals(brep, pts, nrm, tris):
         out[m] = np.repeat(tri_n[:, None, :], 3, axis=1)[m]
         return out.reshape(-1, 3).tolist()
     if all(len(t) == 3 for t in T):                 # the smooth corners at once, the crease ones below
-        out = np.asarray(nrm, float)[np.array(T, int)].reshape(-1, 3)
-        for k in np.nonzero(crease[np.array(T, int)].any(1))[0]:
-            t = T[k]
+        A = np.array(T, int)
+        out = np.asarray(nrm, float)[A].reshape(-1, 3)
+        if labels is not None and len(labels) != len(T):
+            labels = None
+        exact = {}                  # (vertex, face) -> its exact normal (unturned), None where not found
+
+        def normal(v, fi):
+            if (v, fi) not in exact:
+                exact[(v, fi)] = _face_normal(sm, faces, fi, surf_cache, flat_n, P[v])
+            return exact[(v, fi)]
+
+        def nearest_face(t):
             c = P[t].mean(axis=0)
             cand = np.nonzero(np.all((lo_all <= c) & (c <= hi_all), axis=1))[0]
             cand = cand if len(cand) else range(len(faces))
-            fi = int(cand[0]) if len(cand) == 1 else min(cand, key=lambda i: faces[i].closest_point(tuple(c))[1])
+            return int(cand[0]) if len(cand) == 1 else min(cand, key=lambda i: faces[i].closest_point(tuple(c))[1])
+
+        cos_across = np.cos(np.radians(40.0))
+        for k in np.nonzero(crease[A].any(1))[0].tolist():
+            t = T[k]
+            fi = int(labels[k]) if labels is not None else -1
+            if fi < 0:
+                fi = nearest_face(t)
+            near = None
             for j, v in enumerate(t):
-                if crease[v]:
-                    out[3 * k + j] = _crease_normal(sm, faces, fi, surf_cache, flat_n, P[v], tri_n[k])
+                if not crease[v]:
+                    continue
+                n = normal(v, fi)
+                if labels is not None and (n is None or abs(n @ tri_n[k]) < cos_across):
+                    # the kernel's face stands across this triangle (a sliver of it lying on the
+                    # neighbouring face): the face nearest its middle, if that fits it better
+                    near = nearest_face(t) if near is None else near
+                    if near != fi:
+                        n2 = normal(v, near)
+                        if n2 is not None and (n is None or abs(n2 @ tri_n[k]) > abs(n @ tri_n[k])):
+                            n = n2
+                out[3 * k + j] = tri_n[k] if n is None else (-n if n @ tri_n[k] < 0 else n)
         return out.tolist()
     loops = []
     for k, t in enumerate(T):
@@ -1438,8 +1507,9 @@ def _true_creases(brep, P, crease, band=0.01, m=7, bends=None):
     return out
 
 
-def _crease_normal(sm, faces, fi, surf_cache, flat_n, p, tri_n):
-    """The exact normal of face fi at point p (on a crease), turned like the triangle's."""
+def _face_normal(sm, faces, fi, surf_cache, flat_n, p):
+    """The exact unit normal of face fi at point p (on a crease), None where it
+    cannot be found (the caller turns it like its triangle)."""
     from .square import _foot
     f = faces[fi]
     s = surf_cache.setdefault(fi, f.surface())
@@ -1459,9 +1529,9 @@ def _crease_normal(sm, faces, fi, surf_cache, flat_n, p, tri_n):
                 uv = _foot(s, p, None)
             n = np.array(f.outward_normal_at_uv(*uv), float)
         n /= np.linalg.norm(n) or 1.0
-        return -n if n @ tri_n < 0 else n
+        return n
     except Exception:
-        return tri_n
+        return None
 
 
 def set_geometry(obj, geom, context=None):

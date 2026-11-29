@@ -670,11 +670,18 @@ def _is_block(o):
     return o.type == 'EMPTY' and o.instance_type == 'COLLECTION' and o.instance_collection is not None
 
 
-def export_3dm(context, path, objects, unit="MM", version=0, meshes=False, blocks=True):
+def export_3dm(context, path, objects, unit="MM", version=0, meshes=False, blocks=True, progress=None):
     """Write objects to path; returns a report dict. With blocks, collection
     instances become Rhino blocks: one block definition per instanced
     collection (its objects about the collection's instance offset), placed
-    by block instances with the empty's transform."""
+    by block instances with the empty's transform. progress(fraction, text),
+    if given, hears each step."""
+    from . import iojobs
+    return iojobs.run_sync(export_steps(context, path, objects, unit, version, meshes, blocks), progress)
+
+
+def export_steps(context, path, objects, unit="MM", version=0, meshes=False, blocks=True):
+    """export_3dm as a job generator (iojobs): yields its progress, returns the report."""
     from .kernel import load
     sm = load()
     if sm is None or not hasattr(sm.blender_ext, "write_3dm"):
@@ -762,11 +769,13 @@ def export_3dm(context, path, objects, unit="MM", version=0, meshes=False, block
     objs = [o for o in objects if wanted(o)]
     layers, layer_of = _layers(context.scene, objs)
     out = []
-    for o in objs:
+    for i, o in enumerate(objs):
+        yield (0.9 * i / max(len(objs), 1), f"Writing '{o.name}' ({i + 1} of {len(objs)})")
         out += entries(o, Sk @ np.array(geom.world_matrix(o), float), layer_of.get(o.name, -1))
     tol = 1e-6 / mpu                                         # one micrometre, in file units
     data = {"settings": {"unit_system": code, "tolerance": _nice_up(max(tol, writer.max_edge_tol))},
             "layers": layers, "definitions": defs, "objects": out}
+    yield (0.9, f"Saving {os.path.basename(path)}", True)
     rep = ext.write_3dm(path, data, int(version))
     stats["problems"] = list(rep["problems"])
     stats["approximated"] = writer.approximated
@@ -782,6 +791,69 @@ def export_3dm(context, path, objects, unit="MM", version=0, meshes=False, block
 import bpy  # noqa: E402
 from bpy.props import BoolProperty, EnumProperty, StringProperty  # noqa: E402
 from bpy_extras.io_utils import ExportHelper  # noqa: E402
+
+from . import iojobs  # noqa: E402
+
+
+def _would_write(context, objs, meshes, blocks):
+    """What an export of objs would write, by kind (for the options' summary)."""
+    n = {"nurbs": 0, "curves": 0, "meshes": 0, "points": 0, "instances": 0, "left": 0}
+    for o in objs:
+        if store.is_nurbs(o):
+            n["nurbs"] += 1
+        elif o.type == 'CURVE':
+            n["curves"] += 1
+        elif o.type == 'MESH' and len(o.data.polygons) == 0 and len(o.data.edges) == 0:
+            n["points"] += 1
+        elif o.type == 'MESH':
+            n["meshes" if meshes else "left"] += 1
+        elif _is_block(o):
+            n["instances" if blocks else "left"] += 1
+        elif o.type not in ('CAMERA', 'LIGHT', 'EMPTY', 'LIGHT_PROBE', 'SPEAKER'):
+            n["left"] += 1
+    return n
+
+
+def _objects(props, context):
+    objs = context.selected_objects if props.use_selection else context.scene.objects
+    return [o for o in objs if o.visible_get()]
+
+
+def _unit(props, context):
+    if props.unit == 'SCENE':
+        return BLENDER_UNITS.get(context.scene.unit_settings.length_unit, "MM")
+    return props.unit
+
+
+def draw_options(layout, props, context):
+    """The export options (the file browser's side panel): what will be written, then the options
+    in panels. props: the operator (or its properties)."""
+    layout.use_property_split = True
+    layout.use_property_decorate = False
+    n = _would_write(context, _objects(props, context), props.meshes, props.blocks)
+    box = layout.box().column(align=True)
+    parts = [f"{v} {k}" for k, v in (("NURBS objects", n["nurbs"]), ("curves", n["curves"]),
+                                      ("meshes", n["meshes"]), ("point sets", n["points"]),
+                                      ("block instances", n["instances"])) if v]
+    box.label(text="Writes " + (", ".join(parts) if parts else "nothing"), icon='EXPORT')
+    if n["left"]:
+        box.label(text=f"{n['left']} other objects are left out (see Include)")
+    names = {"MM": "millimeters", "CM": "centimeters", "M": "meters", "IN": "inches", "FT": "feet"}
+    us = context.scene.unit_settings
+    box.label(text=f"Rhino file in {names[_unit(props, context)]}, objects at their true size"
+              + ("" if us.system != 'NONE' else " (1 Blender unit = 1 m)"))
+    header, body = layout.panel("NPROTO_3dm_export_include", default_closed=False)
+    header.label(text="Include")
+    if body:
+        body.prop(props, "use_selection")
+        col = body.column(heading="Also", align=True)
+        col.prop(props, "meshes")
+        col.prop(props, "blocks")
+    header, body = layout.panel("NPROTO_3dm_export_file", default_closed=False)
+    header.label(text="File")
+    if body:
+        body.prop(props, "unit")
+        body.prop(props, "version")
 
 
 class NPROTO_OT_export_3dm(bpy.types.Operator, ExportHelper):
@@ -805,33 +877,57 @@ class NPROTO_OT_export_3dm(bpy.types.Operator, ExportHelper):
     version: EnumProperty(name="Rhino Version", items=[
         ('0', "Rhino 8", "Rhino 8 and newer"), ('70', "Rhino 7", ""), ('60', "Rhino 6", "")], default='0')
 
+    def draw(self, context):
+        draw_options(self.layout, self, context)
+
     def execute(self, context):
-        objs = context.selected_objects if self.use_selection else context.scene.objects
-        objs = [o for o in objs if o.visible_get()]
-        unit = self.unit
-        if unit == 'SCENE':
-            unit = BLENDER_UNITS.get(context.scene.unit_settings.length_unit, "MM")
+        objs = _objects(self, context)
+        unit = _unit(self, context)
+        args = (self.filepath, objs, unit, int(self.version), self.meshes, self.blocks)
+        if self.options.is_invoke and iojobs.interactive(context):
+            # from the UI: a job with a progress bar (a script calling the operator gets the file at once)
+            names = [o.name for o in objs]
+            self_path = self.filepath
+
+            def make(jc):
+                return export_steps(jc, self_path, [bpy.data.objects[n] for n in names if n in bpy.data.objects],
+                                    *args[2:])
+
+            def finish(ctx, result, stopped, error):
+                if stopped:
+                    return {'WARNING'}, f"Export stopped: {os.path.basename(self_path)} was not written"
+                if error is not None or result is None:
+                    return {'ERROR'}, f".3dm export failed: {error}"
+                return _export_message(result, self_path)
+
+            iojobs.start(context, f"Exporting {os.path.basename(self_path)}", make, finish, undo=False)
+            return {'FINISHED'}
         try:
-            st = export_3dm(context, self.filepath, objs, unit, int(self.version), self.meshes, self.blocks)
+            st = export_3dm(context, *args)
         except Exception as exc:
             self.report({'ERROR'}, f".3dm export failed: {exc}")
             return {'CANCELLED'}
-        msg = (f"Exported {st['breps']} NURBS objects ({st['faces']} faces), {st['curves']} curves"
-               + (f", {st['meshes']} meshes" if st["meshes"] else "")
-               + (f", {st['instances']} block instances of {st['blocks']} blocks" if st["instances"] else "")
-               + f" to {os.path.basename(self.filepath)}")
-        level = {'INFO'}
-        if st["approximated"]:
-            msg += f" -- {st['approximated']} faces with no CV net written as fitted B-splines"
-        if st["failed"] or st["problems"]:
-            level = {'WARNING'}
-            if st["failed"]:
-                msg += " -- not written: " + "; ".join(st["failed"][:3])
-            if st["problems"]:
-                msg += f" -- openNURBS finds {len(st['problems'])} breps invalid: " + \
-                       st["problems"][0]["log"].splitlines()[0][:100]
-        self.report(level, msg)
+        self.report(*_export_message(st, self.filepath))
         return {'FINISHED'}
+
+
+def _export_message(st, path):
+    msg = (f"Exported {st['breps']} NURBS objects ({st['faces']} faces), {st['curves']} curves"
+           + (f", {st['meshes']} meshes" if st["meshes"] else "")
+           + (f", {st['points']} point sets" if st.get("points") else "")
+           + (f", {st['instances']} block instances of {st['blocks']} blocks" if st["instances"] else "")
+           + f" to {os.path.basename(path)}")
+    level = {'INFO'}
+    if st["approximated"]:
+        msg += f" -- {st['approximated']} faces with no CV net written as fitted B-splines"
+    if st["failed"] or st["problems"]:
+        level = {'WARNING'}
+        if st["failed"]:
+            msg += " -- not written: " + "; ".join(st["failed"][:3])
+        if st["problems"]:
+            msg += f" -- openNURBS finds {len(st['problems'])} breps invalid: " + \
+                   st["problems"][0]["log"].splitlines()[0][:100]
+    return level, msg
 
 
 def menu_export(self, context):
