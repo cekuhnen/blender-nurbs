@@ -39,6 +39,26 @@ python3 -m pip install --target third_party/pybind11_pkg pybind11==2.13.6
 ```bash
 git clone --depth 1 --branch 3.4.0 https://gitlab.com/libeigen/eigen.git third_party/eigen
 ```
+```bash
+git clone --filter=blob:none --no-checkout https://github.com/mcneel/opennurbs.git third_party/opennurbs
+```
+```bash
+git -C third_party/opennurbs sparse-checkout set --no-cone '/*' '!/example_files/'
+```
+```bash
+git -C third_party/opennurbs checkout eb92af3ba1806b0a34a99aba0d3bda83e3d46083
+```
+
+openNURBS (McNeel's .3dm library, the 8.x branch: C++17 like the rest of the build) reads and writes Rhino files.
+Its sources, its bundled zlib and (on Linux) its bundled uuid are compiled into one static library with hidden
+symbols, as rhino3dm does, so nothing of it is exported from the module (Blender links its own zlib). Only
+`kernel_build/ext/Sm3dm.cpp` includes `opennurbs.h`; it never includes SMLib's headers, and it hands Python plain
+data (dicts of NURBS data and brep topology tables). The sparse checkout leaves out `example_files/` (most of the
+repository's size); `tests/test_3dm.py` uses a few of them when they are there:
+
+```bash
+git -C third_party/opennurbs sparse-checkout add /example_files/V4/v4_Gear.3dm /example_files/V7/v7_rhino_logo_subd.3dm
+```
 
 Eigen (headers only, MPL2 parts only) gives the sparse LDLᵀ that SubD to BREP's joins solve with on Windows and
 Linux; on macOS the module links Apple's Accelerate for a supernodal one (the system's, nothing to install).
@@ -96,7 +116,7 @@ gh workflow run kernel.yml --ref <branch> -f release=true
 
 Kernel files written by the add-on use `\n` line endings on every platform. Python on Windows would otherwise write `\r\n` into the B-rep text the C++ reader parses.
 
-`count_missing_uv_trims(brep)` counts edge uses without a UV trim curve (diagnostics, tests). The extension also has `trim_surface_with_3d_curves_tol`: upstream's
+`count_missing_uv_trims(brep)` counts edge uses without a UV trim curve (diagnostics, tests). For .3dm files the extension has `read_3dm` / `write_3dm` (openNURBS; `check_3dm_brep` validates a brep as `write_3dm` would write it), `uv_curve_from_cvs` and `trim_surface_with_uv_curves` (a face trimmed with loops of UV curves, its edges lifted from them: Rhino's trims kept as they are) and `face_trim_loops` (a face's loops with every edge use's edge, direction and UV trim curve). The extension also has `trim_surface_with_3d_curves_tol`: upstream's
 `trim_surface_with_3d_curves` fits the UV trim curves within a fixed 0.01 model
 units, which on a small part let a UV curve stray up to 0.5 mm from its 3D edge
 (Edit CVs re-lifts edges from the UV curves, so a Patch edge pulled off its
@@ -118,7 +138,33 @@ to the old trim.
 ```bash
 /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup --python tests/test_headless.py
 /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup --python tests/test_scanfit.py
+/Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup --python tests/test_3dm.py
 ```
+
+`test_3dm.py` covers Rhino .3dm import and export: the add-on's primitives, booleans, fillet bodies, natural
+surfaces and curves written and read back (every brep valid by openNURBS's own check, solids closed, the geometry
+within 1e-6 of where it was, CVs kept), a Rhino-style trimmed sphere with singular and seam trims, layers and units,
+points, and kernel breps that need care (edge ranges past their vertices, a sliver face); with openNURBS's sample
+files checked out (above) it also imports and re-exports those.
+
+openNURBS's `IsValid` is what Rhino's Check runs, but a real Rhino catches more (faces that will not mesh, slow
+area integration). With Rhino 8 open, two tools round-trip files and check them there:
+
+```bash
+/Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup --python tools/roundtrip_3dm.py -- out part.3dm
+python3 tools/rhino_check.py compare part.3dm out/part.rt.3dm
+python3 tools/rhino_check.py check out/*.rt.3dm
+python3 tools/rhino_check.py step part.stp part.3dm
+```
+
+`roundtrip_3dm.py` imports each file into an empty scene and exports what it made. `rhino_check.py` sends a job
+to the open Rhino through its `rhinocode` CLI. The job reports Rhino's validity check with its log, solids, naked
+edges, edge tolerances, area, volume and faces that will not mesh. `compare` matches objects by name and lists the
+breps that changed. `step` converts STEP test parts to .3dm and names their objects for matching. Rhino never
+opens the files into your document: it reads them with `File3dm.Read`, and STEP goes into a hidden document.
+Area and volume skip the moments, which can take Rhino minutes on a dense fillet surface. NIST's
+[PMI test parts](https://www.nist.gov/document/nist-pmi-step-files) are free STEP files (6 to 671 faces) that make
+good heavy cases.
 
 `test_scanfit.py` covers Fit to Scan on a synthetic scan (an elliptic capsule with a cut, a lid n-gon and a
 hole at its tip, and one with a ridge along its side for Add Loops; trim lines are curves built on it;

@@ -1,0 +1,403 @@
+"""Rhino .3dm import and export (openNURBS in the kernel module):
+    blender -b --factory-startup --python tests/test_3dm.py
+
+Round trips the add-on's own objects through .3dm (every brep openNURBS writes
+must be valid, solids stay closed, surfaces keep their CVs, the geometry stays
+where it was) and reads Rhino-style data written here (singular trims at a
+sphere's poles, periodic curves, layers, units). With Rhino's own sample files
+in third_party/opennurbs/example_files (see docs/DEVELOPMENT.md) it also
+imports and re-exports those."""
+import glob, gzip, json, math, os, sys, tempfile
+import bpy
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+import blender_nurbs
+blender_nurbs.register()
+from blender_nurbs import rhino_export as rx, rhino_import as ri, store
+from blender_nurbs.kernel import load
+
+ok = True
+def check(name, cond, extra=""):
+    global ok
+    print(("PASS " if cond else "FAIL ") + name, extra)
+    ok &= bool(cond)
+
+ctx = bpy.context
+ext = load().blender_ext
+TMP = tempfile.mkdtemp()
+
+def clear():
+    for o in list(bpy.data.objects):
+        bpy.data.objects.remove(o)
+    for c in list(bpy.data.collections):
+        bpy.data.collections.remove(c)
+
+def add(kind, **kw):
+    bpy.ops.nproto.add_primitive(kind=kind, **kw)
+    return ctx.active_object
+
+def world_samples(o, n=150):
+    """World points on an object's surfaces (its display mesh vertices)."""
+    M = np.array(o.matrix_world, float)
+    V = np.array([v.co for v in o.data.vertices], float)
+    V = V[np.linspace(0, len(V) - 1, min(n, len(V))).astype(int)]
+    return V @ M[:3, :3].T + M[:3, 3]
+
+def gap(points, o):
+    """Largest distance from world points to object o's brep."""
+    b = store.get_brep(o)
+    Mi = np.linalg.inv(np.array(o.matrix_world, float))
+    worst = 0.0
+    for p in points:
+        q = Mi[:3, :3] @ p + Mi[:3, 3]
+        d = min(float(np.linalg.norm(np.array(f.closest_point(tuple(map(float, q)))[0], float) - q)) for f in b.faces())
+        worst = max(worst, d)
+    return worst * float(np.linalg.norm(np.array(o.matrix_world, float)[:3, :3], 2))
+
+def roundtrip(objs, name, **kw):
+    p = os.path.join(TMP, name + ".3dm")
+    st = rx.export_3dm(ctx, p, objs, **kw)
+    before = set(bpy.data.objects)
+    back, rep = ri.import_into_scene(ctx, p)
+    return st, rep, [o for o in bpy.data.objects if o not in before], p
+
+# --- solids and surfaces made here -------------------------------------------------------
+clear()
+box = add("BOX", width=2, depth=1.5, height=1)
+cyl = add("CYLINDER", radius=0.5, height=1.2, caps=True, degree="0")
+cyl.location, cyl.rotation_euler = (3, 1, 0.5), (0.4, 0.2, 0.3)
+sph = add("SPHERE", radius=0.6, degree="0"); sph.location = (0, 3, 0)
+tor = add("TORUS", radius=1.0, radius2=0.3, degree="0"); tor.location = (3, 3, 0)
+cone = add("CONE", radius=0.5, radius2=0.2, height=1.0, caps=True, degree="0"); cone.location = (6, 0, 0)
+pln = add("PLANE", width=1, length=2); pln.location = (-3, 0, 0)
+bx = add("BOX", width=2, depth=2, height=1); bx.location = (0, -4, 0)
+dr = add("CYLINDER", radius=0.4, height=3, caps=True, degree="0"); dr.location = (0.3, -4, 0)
+ctx.view_layer.update()
+bpy.ops.nproto.boolean(operation="DIFFERENCE", names=json.dumps([bx.name, dr.name]))
+drill = ctx.active_object
+sp2 = add("SPHERE", radius=0.8, degree="0"); sp2.location = (6, 3, 0)
+hole = add("CYLINDER", radius=0.3, height=3, caps=True, degree="0"); hole.location = (6.2, 3, 0)
+ctx.view_layer.update()
+bpy.ops.nproto.boolean(operation="DIFFERENCE", names=json.dumps([sp2.name, hole.name]))
+holed = ctx.active_object
+ctx.view_layer.update()
+
+src = [box, cyl, sph, tor, cone, pln, drill, holed]
+for o, nm in zip(src, ("box", "cyl", "sph", "tor", "cone", "pln", "drill", "holed")):
+    o.name = nm
+info = {o.name: (store.get_brep(o).face_count(), bool(store.get_brep(o).is_manifold_solid()), store.is_natural(o),
+                 world_samples(o)) for o in src}
+st, rep, back, path = roundtrip(src, "solids", unit="MM")
+check("export: every object written, no brep openNURBS finds invalid",
+      st["breps"] == len(src) and not st["failed"] and not st["problems"], f"{st['failed']} {st['problems'][:1]}")
+m = ri.read_3dm(path)
+B = {o["name"]: o["geometry"] for o in m["objects"] if o["kind"] == "brep"}
+check("read back: openNURBS's own check on every brep", all(b["valid"] for b in B.values()),
+      str([n for n, b in B.items() if not b["valid"]]))
+check("read back: closed bodies are Rhino solids",
+      all(B[n]["solid"] == info[n][1] for n in info), str({n: (B[n]["solid"], info[n][1]) for n in info}))
+check("the sphere's poles are singular trims (Rhino's form of a sphere)",
+      sum(1 for t in B[sph.name]["trims"] if t["type"] == ri.TRIM_SINGULAR) == 2)
+check("units: millimetres", abs(m["settings"]["meters_per_unit"] - 0.001) < 1e-12)
+check("import: nothing failed", rep["failed"] == 0, str(rep["reasons"]))
+for n, (nf, solid, nat, P) in info.items():
+    o = next((b for b in back if store.is_nurbs(b) and b.name.split(".")[0] == n), None)
+    if o is None:
+        check(f"{n}: read back", False)
+        continue
+    b = store.get_brep(o)
+    g = gap(P, o)
+    check(f"{n}: {nf} faces, {'closed' if solid else 'open'}, within 1e-6 of where it was",
+          b.face_count() == nf and bool(b.is_manifold_solid()) == solid and g < 1e-6, f"faces {b.face_count()} gap {g:.2e}")
+    if nat:
+        check(f"{n}: comes back a natural surface", store.is_natural(o))
+
+# a natural surface keeps its CV net exactly
+o = next(b for b in back if b.name.split(".")[0] == "pln")
+a, c = ext.surface_cvs(store.get_surfaces(pln)[0]), ext.surface_cvs(store.get_surfaces(o)[0])
+Ma, Mc = np.array(pln.matrix_world, float), np.array(o.matrix_world, float)
+Pa = np.array(a["points"]) @ Ma[:3, :3].T + Ma[:3, 3]
+Pc = np.array(c["points"]) @ Mc[:3, :3].T + Mc[:3, 3]
+check("plane: same degrees, CV count and CVs", (a["degree_u"], a["degree_v"], a["count_u"], a["count_v"]) ==
+      (c["degree_u"], c["degree_v"], c["count_u"], c["count_v"]) and np.abs(Pa - Pc).max() < 1e-9)
+
+# --- kernel-made fillet bodies ------------------------------------------------------------
+clear()
+fil = []
+for nm in ("fillet_coiled_base", "fillet_ply_corner", "shell_corner_blend", "split_tube_frame"):
+    with gzip.open(os.path.join(ROOT, "tests", "data", nm + ".sm.gz"), "rt") as f:
+        fil.append(store.new_object_text(ctx, nm, f.read()))
+p = os.path.join(TMP, "fillets.3dm")
+st = rx.export_3dm(ctx, p, fil, unit="MM")
+m = ri.read_3dm(p)
+check("fillet / shell / split bodies: written, every brep valid", st["breps"] == len(fil) and not st["problems"]
+      and all(o["geometry"]["valid"] for o in m["objects"]), f"{st['failed']} {[q['log'][:120] for q in st['problems']]}")
+check("... and their faces all there", sum(len(o["geometry"]["faces"]) for o in m["objects"]) ==
+      sum(store.get_brep(o).face_count() for o in fil) - st["skipped_faces"])
+
+# --- curves ------------------------------------------------------------------------------
+clear()
+circ = add("CIRCLE", radius=0.6, degree="0")            # exact: rational, cyclic
+circ.name = "circ"
+cv = bpy.data.curves.new("cv", 'CURVE'); cv.dimensions = '3D'
+sp = cv.splines.new('NURBS'); sp.points.add(5)
+for i, q in enumerate(sp.points):
+    q.co = (i * 0.5, math.sin(i), 0.2 * i, 1.0)
+sp.order_u = 4; sp.use_endpoint_u = True
+cvo = bpy.data.objects.new("cv", cv); ctx.scene.collection.objects.link(cvo)
+ctx.view_layer.update()
+st, rep, back, p = roundtrip([circ, cvo], "curves", unit="MM")
+check("curves: both written and read", st["curves"] == 2 and rep["curves"] == 2)
+for o0 in (circ, cvo):
+    o1 = next(b for b in back if b.name.split(".")[0] == o0.name.split(".")[0] and b is not o0)
+    s0, s1 = o0.data.splines[0], o1.data.splines[0]
+    P0 = np.array([tuple(q.co) for q in s0.points]); P1 = np.array([tuple(q.co) for q in s1.points])
+    M0, M1 = np.array(o0.matrix_world), np.array(o1.matrix_world)
+    W0 = P0[:, :3] @ M0[:3, :3].T + M0[:3, 3]; W1 = P1[:, :3] @ M1[:3, :3].T + M1[:3, 3]
+    same = (len(P0) == len(P1) and s0.order_u == s1.order_u and np.abs(W0 - W1).max() < 1e-6
+            and np.abs(P0[:, 3] - P1[:, 3]).max() < 1e-6)
+    check(f"{o0.name}: same order, CVs and weights", same, f"{len(P0)} vs {len(P1)} CVs, order {s0.order_u}/{s1.order_u}")
+
+# --- Rhino-style data written here: periodic curve, a non-uniform one, layers, inches ---------
+clear()
+K = [float(k) for k in range(-3, 9)]                          # periodic cubic, 8 CVs (3 repeat): uniform knots
+ang = [2 * math.pi * i / 5 for i in range(5)]
+P = [(math.cos(a), math.sin(a), 0.0) for a in ang]
+P = P + P[:3]
+per = {"degree": 3, "points": P, "weights": [], "knots": K}
+nonu = {"degree": 2, "points": [(0, 0, 0), (1, 2, 0), (3, 2, 0), (4, 0, 0)], "weights": [],
+        "knots": [0, 0, 0, 0.3, 1, 1, 1]}
+data = {"settings": {"unit_system": 8, "tolerance": 0.001},           # inches
+        "layers": [{"name": "Parts", "parent": -1}, {"name": "Rims", "parent": 0}],
+        "objects": [{"name": "loop", "kind": "curve", "layer": 1, "geometry": per},
+                    {"name": "arcish", "kind": "curve", "layer": 0, "geometry": nonu}]}
+p = os.path.join(TMP, "rhino_style.3dm")
+ext.write_3dm(p, data, 0)
+objs, rep = ri.import_into_scene(ctx, p)
+loop = bpy.data.objects.get("loop"); arc = bpy.data.objects.get("arcish")
+check("periodic uniform cubic: a cyclic spline with its 5 CVs", loop is not None and loop.data.splines[0].use_cyclic_u
+      and len(loop.data.splines[0].points) == 5 and loop.data.splines[0].order_u == 4)
+check("inches: 1 in is 0.0254 m", loop is not None and abs(max(abs(q.co[0]) for q in loop.data.splines[0].points) - 0.0254) < 1e-7)
+from blender_nurbs import geom
+if arc is not None:
+    s = arc.data.splines[0]
+    deg, Pc, Wc, Uc = geom.blender_nurbs_to_clamped([tuple(q.co[:3]) for q in s.points], [q.co[3] for q in s.points],
+                                                    s.order_u, s.use_cyclic_u, s.use_endpoint_u, s.use_bezier_u)
+    ts = np.linspace(0, 1, 21)
+    A = np.array([geom.eval_bspline(Pc, Wc, Uc, deg, t) for t in ts])
+    Bq = np.array([geom.eval_bspline(nonu["points"], None, nonu["knots"], 2, t) for t in np.linspace(0, 1, 401)]) * 0.0254
+    d = max(np.min(np.linalg.norm(Bq - a, axis=1)) for a in A)
+    check("non-uniform knots: a spline of the same shape", d < 2e-4 * 0.0254 * 4, f"{d:.2e}")
+else:
+    check("non-uniform curve read", False)
+rims = bpy.data.collections.get("Rims"); parts = bpy.data.collections.get("Parts")
+check("layers: nested collections, objects on their layers", rims is not None and parts is not None
+      and rims.name in parts.children and loop is not None and loop.name in rims.objects)
+
+# a Rhino-style trimmed sphere: four trims round its outer loop (two singular), a hole through it
+def rat_circle_rows(R, z, n=9):
+    w = math.sqrt(0.5)
+    pts = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1), (1, 0)]
+    return [((R * x, R * y, z), (1.0 if i % 2 == 0 else w)) for i, (x, y) in enumerate(pts)]
+w2 = math.sqrt(0.5)
+merid = [((0, -1), 1.0), ((1, -1), w2), ((1, 0), 1.0), ((1, 1), w2), ((0, 1), 1.0)]   # (r, z): south pole to north
+ring = rat_circle_rows(1.0, 0.0)
+S = {"degree_u": 2, "degree_v": 2, "count_u": 9, "count_v": 5, "points": [], "weights": [],
+     "knots_u": [0, 0, 0, .25, .25, .5, .5, .75, .75, 1, 1, 1], "knots_v": [0, 0, 0, .5, .5, 1, 1, 1]}
+for (q, wu) in ring:
+    for (r_, z), wv in merid:
+        S["points"].append((q[0] * r_, q[1] * r_, z))
+        S["weights"].append(wu * wv)
+line = lambda a, b: {"degree": 1, "points": [(*a, 0.0), (*b, 0.0)], "weights": [], "knots": [0, 0, 1, 1]}
+# u: round the axis (9 CVs), v: pole to pole (5 CVs), u-major
+# 3D edges: the seam meridian from south pole to north pole (x >= 0, y = 0)
+seam3 = {"degree": 2, "points": [(r_ * 1.0, 0.0, z) for (r_, z), _ in merid], "weights": [wv for _, wv in merid],
+         "knots": [0, 0, 0, .5, .5, 1, 1, 1]}
+# a small circle hole near the equator on the far side: in (u, v) round (0.5, 0.5)
+hole_uv = {"degree": 1, "points": [(0.5 + 0.05 * math.cos(-t), 0.5 + 0.05 * math.sin(-t), 0.0) for t in np.linspace(0, 2 * math.pi, 33)],
+           "weights": [], "knots": [0.0] + list(np.linspace(0, 1, 33)) + [1.0]}
+def lift(c, n=33):
+    from blender_nurbs import geom as g
+    U = c["knots"]
+    out = []
+    for t in np.linspace(0, 1, n):
+        u, v = g.eval_bspline(c["points"], None, U, c["degree"], min(t, 1 - 1e-12))[:2]
+        # evaluate the sphere at (u, v) by its own definition: angle 2 pi u round, -pi/2 + pi v up
+        th, ph = 2 * math.pi * u, -math.pi / 2 + math.pi * v
+        out.append((math.cos(ph) * math.cos(th), math.cos(ph) * math.sin(th), math.sin(ph)))
+    return out
+hole3 = lift(hole_uv)
+hole3_c = {"degree": 1, "points": hole3, "weights": [], "knots": [0.0] + list(np.linspace(0, 1, 33)) + [1.0]}
+brep = {"surfaces": [S], "vertices": [(0, 0, -1), (0, 0, 1), hole3[0]],
+        "edges": [{"curve": seam3, "v": (0, 1), "tol": 1e-6}, {"curve": hole3_c, "v": (2, 2), "tol": 2e-2}],
+        "faces": [{"surface": 0, "rev": False, "loops": [
+            {"outer": True, "trims": [{"curve": line((0, 0), (1, 0)), "edge": -1, "vertex": 0},
+                                      {"curve": line((1, 0), (1, 1)), "edge": 0, "rev3d": False},
+                                      {"curve": line((1, 1), (0, 1)), "edge": -1, "vertex": 1},
+                                      {"curve": line((0, 1), (0, 0)), "edge": 0, "rev3d": True}]},
+            {"outer": False, "trims": [{"curve": hole_uv, "edge": 1, "rev3d": False}]}]}]}
+r = ext.check_3dm_brep(brep)
+check("hand-made Rhino-style sphere with a hole is a valid openNURBS brep", r["valid"], r["log"][:300])
+clear()
+p = os.path.join(TMP, "sphere_hole.3dm")
+ext.write_3dm(p, {"settings": {"unit_system": 4, "tolerance": 0.001},
+                  "objects": [{"name": "holed sphere", "kind": "brep", "geometry": brep}]}, 0)
+objs, rep = ri.import_into_scene(ctx, p)
+o = bpy.data.objects.get("holed sphere")
+check("... imports through its singular and seam trims: one trimmed face", o is not None and rep["failed"] == 0
+      and store.get_brep(o).face_count() == 1 and not store.is_natural(o), str(rep["reasons"]))
+if o is not None:
+    b = store.get_brep(o)
+    P = world_samples(o, 300)
+    rr = np.linalg.norm(P, axis=1)
+    check("... on the unit sphere, the hole cut out (no point near its middle)", np.abs(rr - 1).max() < 1e-6
+          and np.min(np.linalg.norm(P - np.array([-1.0, 0.0, 0.0]), axis=1)) > 0.05, f"{np.abs(rr - 1).max():.1e}")
+
+# --- blocks: collection instances out, block instances back in -----------------------------------
+clear()
+bolt = bpy.data.collections.new("Bolt")
+ctx.scene.collection.children.link(bolt)
+shank = add("CYLINDER", radius=0.1, height=0.8, caps=True, degree="0")
+shank.location = (1.0, 2.0, 0.4)
+for c in list(shank.users_collection):
+    c.objects.unlink(shank)
+bolt.objects.link(shank)
+bolt.instance_offset = (1.0, 2.0, 0.0)
+ctx.view_layer.layer_collection.children["Bolt"].exclude = True     # the source is not in the scene itself
+insts = []
+for i, (loc, rot) in enumerate((((5, 0, 0), (0, 0, 0)), ((0, 5, 1), (0.5, 0.2, 0.0)))):
+    e = bpy.data.objects.new(f"bolt{i}", None)
+    e.instance_type = 'COLLECTION'; e.instance_collection = bolt
+    e.location, e.rotation_euler = loc, rot
+    ctx.scene.collection.objects.link(e)
+    insts.append(e)
+ctx.view_layer.update()
+def placed_box(M, verts):
+    V = np.array(verts, float) @ M[:3, :3].T + M[:3, 3]
+    return np.r_[V.min(axis=0), V.max(axis=0)]
+shank_v = [tuple(v.co) for v in shank.data.vertices]
+want = sorted([placed_box(np.array(e.matrix_world, float) @ np.array([[1, 0, 0, -1.0], [0, 1, 0, -2.0], [0, 0, 1, 0],
+              [0, 0, 0, 1]]) @ np.array(shank.matrix_world, float), shank_v) for e in insts], key=lambda b: b[0])
+p = os.path.join(TMP, "blocks.3dm")
+st = rx.export_3dm(ctx, p, [o for o in ctx.scene.objects if o.visible_get()], unit="MM")
+m = ri.read_3dm(p)
+idefs = m["definitions"]
+check("export: one block definition (the bolt), two instances", st["blocks"] == 1 and st["instances"] == 2
+      and len(idefs) == 1 and len(idefs[0]["objects"]) == 1
+      and sum(1 for o in m["objects"] if o["kind"] == "instance") == 2, f"{st['blocks']} {st['instances']}")
+clear()
+objs, rep = ri.import_into_scene(ctx, p)
+es = [o for o in bpy.data.objects if o.instance_type == 'COLLECTION']
+check("import: two collection instances of one block collection", rep["instances"] == 2 and len(es) == 2
+      and len({e.instance_collection.name for e in es}) == 1, str(rep))
+if len(es) == 2:
+    blk = es[0].instance_collection
+    member = next(o for o in blk.all_objects if store.is_nurbs(o))
+    mv = [tuple(v.co) for v in member.data.vertices]
+    got = sorted([placed_box(np.array(e.matrix_world, float) @ np.array(member.matrix_world, float), mv) for e in es],
+                 key=lambda b: b[0])
+    err = max(float(np.abs(g - w).max()) for g, w in zip(got, want))
+    check("... each placed where the bolt was (the block's own origin at the collection's instance offset)",
+          err < 1e-6, f"{err:.1e}")
+    check("... the block's collection kept in the file, out of the view layer",
+          blk.name in bpy.data.collections and blk.users > 0)
+
+# --- the File menu operators -----------------------------------------------------------------
+clear()
+a = add("BOX", width=1, depth=1, height=1)
+b = add("SPHERE", radius=0.4, degree="0"); b.location = (2, 0, 0)
+ctx.view_layer.update()
+for o in ctx.selected_objects:
+    o.select_set(False)
+a.select_set(True)
+p = os.path.join(TMP, "op.3dm")
+r = bpy.ops.nproto.export_3dm(filepath=p, use_selection=True, unit='CM', version='70')
+m = ri.read_3dm(p)
+check("Export operator: the selection only, in centimetres, a Rhino 7 file", r == {'FINISHED'}
+      and len(m["objects"]) == 1 and abs(m["settings"]["meters_per_unit"] - 0.01) < 1e-12
+      and m["settings"]["archive_version"] == 70, str(m["settings"]))
+r = bpy.ops.nproto.import_3dm(filepath=p)
+new = [o for o in ctx.selected_objects if store.is_nurbs(o)]
+check("Import operator: the box back, selected, 1 m wide", r == {'FINISHED'} and len(new) == 1 and
+      abs(new[0].dimensions.x - 1.0) < 1e-6, str([o.dimensions[:] for o in new]))
+
+# --- export of tolerant / unusual kernel breps (found checking exports in Rhino 8) -----------------
+# A user's boot model: a trimmed upright cylinder whose edge ranges run past their vertices
+# (the kernel bounds an edge by its vertices, Rhino by its curve, which the trims must meet),
+# and an elbow joined to it. Each, and both joined, must be valid Rhino breps.
+clear()
+with gzip.open(os.path.join(ROOT, "tests", "data", "join_tangent_elbow.json.gz"), "rt") as f:
+    tg = json.load(f)
+parts = [store.new_object_text(ctx, "TG_" + k, t) for k, t in tg.items()]
+for o in parts:
+    st = rx.export_3dm(ctx, os.path.join(TMP, o.name + ".3dm"), [o], unit="MM")
+    check(f"{o.name}: a valid Rhino brep (its edges end where its trims do)", not st["problems"] and not st["failed"],
+          str([q["log"][:160] for q in st["problems"]]))
+bpy.ops.object.select_all(action='DESELECT')
+for o in parts:
+    o.select_set(True)
+ctx.view_layer.objects.active = parts[-1]
+bpy.ops.nproto.join()
+st = rx.export_3dm(ctx, os.path.join(TMP, "tg_joined.3dm"), [ctx.active_object], unit="MM")
+check("tangent elbow joined to it: a valid Rhino brep", not st["problems"] and not st["failed"] and
+      st["max_edge_tol"] < 5.0, f"{[q['log'][:160] for q in st['problems']]} tol {st['max_edge_tol']} mm")
+
+# a sliver face: its domain is 1 wide in u and 6.4e-5 in v -- the side snapping works per
+# direction, so the two long sides do not collapse onto one
+dom = ((0.0, 1.0), (0.249873, 0.249937))
+line = lambda a, b: {"degree": 1, "points": [(*a, 0.0), (*b, 0.0)], "weights": [], "knots": [0.0, 0.0, 1.0, 1.0]}
+sl = [{"curve": line((0, 0.249873), (1, 0.249873)), "edge": 0, "rev3d": False},
+      {"curve": line((1, 0.249873), (1, 0.249937)), "edge": 1, "rev3d": False},
+      {"curve": line((1, 0.249937), (0, 0.249937)), "edge": 2, "rev3d": False},
+      {"curve": line((0, 0.249937), (0, 0.249873)), "edge": 3, "rev3d": False}]
+E4 = [{"v": (k, (k + 1) % 4)} for k in range(4)]
+out = rx.BrepWriter._repair_loop(sl, None, E4, 1.0, dom)
+check("sliver face: its trims keep both long sides", len(out) == 4 and
+      abs(out[1]["curve"]["points"][-1][1] - 0.249937) < 1e-12 and abs(out[3]["curve"]["points"][0][1] - 0.249937) < 1e-12,
+      str([t["curve"]["points"] for t in out]))
+# points (a Rhino point or point cloud comes in as a mesh of vertices only) go back out as points
+clear()
+pts = [(0.1, 0.2, 0.3), (1.0, -2.0, 0.5), (3.0, 0.0, -1.0)]
+for nm, P in (("pt_cloud", pts), ("pt_one", pts[:1])):
+    me = bpy.data.meshes.new(nm)
+    me.from_pydata(P, [], [])
+    ob = bpy.data.objects.new(nm, me)
+    ctx.scene.collection.objects.link(ob)
+p = os.path.join(TMP, "points.3dm")
+st = rx.export_3dm(ctx, p, list(ctx.scene.objects), unit="MM")
+m = ri.read_3dm(p)
+got = {o["name"]: o["geometry"] for o in m["objects"] if o["kind"] == "points"}
+check("points: a point cloud and a single point written as Rhino points, in place", st["points"] == 2 and
+      set(got) == {"pt_cloud", "pt_one"} and len(got["pt_cloud"]) == 3 and
+      np.abs(np.array(got["pt_cloud"]) - 1000 * np.array(pts)).max() < 1e-3, str(got))
+
+check("file tolerance rounded up to 1, 2 or 5 x 10^k",
+      [rx._nice_up(x) for x in (0.001, 0.0403, 0.0021)] == [0.001, 0.05, 0.005])
+
+# --- Rhino's own files (optional) ------------------------------------------------------------
+ex = os.path.join(ROOT, "third_party", "opennurbs", "example_files")
+files = sorted(glob.glob(os.path.join(ex, "V[4-8]", "*.3dm")))
+if not files:
+    print("SKIP Rhino example files: none in", ex)
+for fp in files[:12]:
+    clear()
+    try:
+        objs, rep = ri.import_into_scene(ctx, fp)
+    except Exception as exc:
+        check(f"{os.path.basename(fp)}: imports", False, str(exc))
+        continue
+    check(f"{os.path.basename(fp)}: every face built", rep["failed"] == 0, str(rep["reasons"]))
+    if rep["subd"]:
+        cages = [o for o in bpy.data.objects if any(m.type == 'SUBSURF' for m in o.modifiers)]
+        check(f"{os.path.basename(fp)}: SubD as cages with a Subdivision modifier", len(cages) == rep["subd"])
+    nurbs = [o for o in bpy.data.objects if store.is_nurbs(o)]
+    if nurbs:
+        q = os.path.join(TMP, "re_" + os.path.basename(fp))
+        st = rx.export_3dm(ctx, q, nurbs, unit="MM")
+        check(f"{os.path.basename(fp)}: re-exports valid", not st["failed"] and not st["problems"],
+              f"{st['failed'][:1]} {[x['log'][:100] for x in st['problems'][:1]]}")
+
+print("ALL OK" if ok else "SOME FAILED")
+sys.exit(0 if ok else 1)
