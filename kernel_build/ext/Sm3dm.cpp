@@ -373,6 +373,82 @@ py::list xform_rows(const ON_Xform& x)
     return rows;
 }
 
+// The display mesh Rhino saved with a brep or extrusion (its render mesh), all faces joined:
+// {"vertices": (n, 3) float64, "normals": (n, 3) float32 or (0, 3), "faces": (m, 4) int32 (a triangle's
+// 4th index -1)}; None when a face has none (a file saved without them). Rhino draws these on open:
+// meshing the exact faces again takes far longer (minutes for a file with thousands of bodies).
+py::object saved_mesh(const ON_Geometry* g)
+{
+    std::vector<const ON_Mesh*> parts;
+    auto take = [&](const ON_Mesh* m) {
+        if (m == nullptr || m->VertexCount() == 0 || m->FaceCount() == 0)
+            return false;
+        parts.push_back(m);
+        return true;
+    };
+    if (const ON_Brep* b = ON_Brep::Cast(g))
+    {
+        for (int fi = 0; fi < b->m_F.Count(); ++fi)
+            if (!take(b->m_F[fi].Mesh(ON::render_mesh)))
+                return py::none();
+    }
+    else if (const ON_Extrusion* x = ON_Extrusion::Cast(g))
+    {
+        if (!take(x->Mesh(ON::render_mesh)))
+            return py::none();
+    }
+    if (parts.empty())
+        return py::none();
+    py::ssize_t nv = 0, nf = 0;
+    bool normals = true;
+    for (const ON_Mesh* m : parts)
+    {
+        nv += m->VertexCount();
+        nf += m->FaceCount();
+        normals = normals && m->HasVertexNormals() && m->m_N.Count() == m->VertexCount();
+    }
+    py::array_t<double> V({nv, (py::ssize_t)3});
+    py::array_t<float> N({normals ? nv : (py::ssize_t)0, (py::ssize_t)3});
+    py::array_t<int> F({nf, (py::ssize_t)4});
+    auto vr = V.mutable_unchecked<2>();
+    auto nr = N.mutable_unchecked<2>();
+    auto fr = F.mutable_unchecked<2>();
+    py::ssize_t vo = 0, fo = 0;
+    for (const ON_Mesh* m : parts)
+    {
+        const int n = m->VertexCount();
+        for (int i = 0; i < n; ++i)
+        {
+            const ON_3dPoint p = m->Vertex(i);
+            vr(vo + i, 0) = p.x;
+            vr(vo + i, 1) = p.y;
+            vr(vo + i, 2) = p.z;
+            if (normals)
+            {
+                const ON_3fVector& q = m->m_N[i];
+                nr(vo + i, 0) = q.x;
+                nr(vo + i, 1) = q.y;
+                nr(vo + i, 2) = q.z;
+            }
+        }
+        for (int i = 0; i < m->FaceCount(); ++i)
+        {
+            const ON_MeshFace& q = m->m_F[i];
+            fr(fo + i, 0) = (int)(vo + q.vi[0]);
+            fr(fo + i, 1) = (int)(vo + q.vi[1]);
+            fr(fo + i, 2) = (int)(vo + q.vi[2]);
+            fr(fo + i, 3) = q.IsTriangle() ? -1 : (int)(vo + q.vi[3]);
+        }
+        vo += n;
+        fo += m->FaceCount();
+    }
+    py::dict d;
+    d["vertices"] = V;
+    d["normals"] = N;
+    d["faces"] = F;
+    return d;
+}
+
 // kind + geometry dict of a model object; ("other", class name) when not read
 void geometry_entry(const ON_Geometry* g, py::dict& o)
 {
@@ -380,7 +456,9 @@ void geometry_entry(const ON_Geometry* g, py::dict& o)
     if (const ON_Brep* b = ON_Brep::Cast(g))
     {
         o["kind"] = "brep";
-        o["geometry"] = brep_dict(*b);
+        py::dict d = brep_dict(*b);
+        d["saved_mesh"] = saved_mesh(g);
+        o["geometry"] = d;
         return;
     }
     if (const ON_Extrusion* x = ON_Extrusion::Cast(g))
@@ -389,7 +467,9 @@ void geometry_entry(const ON_Geometry* g, py::dict& o)
         if (b != nullptr)
         {
             o["kind"] = "brep";
-            o["geometry"] = brep_dict(*b);
+            py::dict d = brep_dict(*b);
+            d["saved_mesh"] = saved_mesh(g);
+            o["geometry"] = d;
             delete b;
             return;
         }

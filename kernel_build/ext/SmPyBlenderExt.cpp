@@ -37,6 +37,9 @@
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
+#include <sstream>
+#include <string>
+#include <SmDatabaseIO.h>
 
 // Sparse linear algebra for the add-on's solvers (SubD to BREP): Eigen's
 // sparse LDL^T with its fill-reducing ordering. Only Eigen's MPL2 code is used.
@@ -478,6 +481,79 @@ void bind_usd(py::module_& m)
         },
         py::return_value_policy::reference, py::arg("filename"),
         "Read a native ASCII Brep file keeping every B-spline as written (no analytic conversion).");
+
+    // The two below are write_to_file(ascii) and read_brep_exact without the file: the same text, in
+    // memory. Each object's B-rep is stored as this text, and a temporary file per object cost about
+    // 10 ms on Windows (importing a .3dm with thousands of bodies spent a minute on it).
+    ext.def("brep_text",
+        [](SmBrep* brep) {
+            const SmContext* ctx = brep->GetContext();
+            SmBrepData* data = new (*ctx) SmBrepData(FALSE, SM_DS_SMLIB);
+            SmObjDelete cleanup(data);
+            SmTArray<SmAttribute*> attrs;
+            CHECK_STATUS(data->FromBrep(*brep, attrs));
+            std::ostringstream os;
+            os.setf(std::ios::fixed);        // as SmDatabaseIOFile opens an ASCII file
+            os.precision(16);
+            SmDatabaseIO db(SM_ASCII, &os);
+            CHECK_STATUS(db.BeginWriting());
+            os << "Version " << SM_CURRENT_DATABASE_VERSION << "\n";
+            os << "Healer Version " << SM_HEALER_VERSION << "\n";
+            SmTArray<SmAttribute*> all;
+            SmMapTypeToType<SmAttribute*, ULONG> amap;
+            CHECK_STATUS(data->WriteToDB(*ctx, SM_CURRENT_DATABASE_VERSION, all, amap, db, FALSE,
+                                         SmApproxTol3d(0.0), FALSE));
+            CHECK_STATUS(db.EndWriting());
+            return os.str();
+        },
+        py::arg("brep"), "The Brep as native ASCII text (what write_to_file(ascii=True) writes), in memory.");
+
+    ext.def("brep_from_text",
+        [](const std::string& text) {
+            SmContext* ctx = SmApiGetOrCreateContext();
+            std::istringstream is(text);
+            SmDatabaseIO db(SM_ASCII, &is);
+            CHECK_STATUS(db.BeginReading());
+            ULONG version = 30, healer = 0;           // (as SmBrepData::ReadFromFile reads the header)
+            char c = (char)is.get();
+            if (c == 10)
+                c = (char)is.get();
+            is.unget();
+            if (c == 'V')
+            {
+                std::string word;
+                is >> word >> version;
+                is.ignore(256, '\n');
+                if (version > 41)
+                {
+                    is >> word >> word >> healer;
+                    is.ignore(256, '\n');
+                }
+            }
+            db.SetVersionNum(version);
+            SmTArray<SmAttribute*> attrs;
+            SmBrepData* data = nullptr;
+            SmStatus st = SmBrepData::ReadFromDB(*ctx, version, attrs, data, db, FALSE);
+            if (st != SM_SUCCESS || data == nullptr)
+            {
+                delete data;
+                SmPyRaise(st != SM_SUCCESS ? st : SM_ERR, "SmBrepData::ReadFromDB", __FILE__, __LINE__);
+            }
+            data->SetHealerVersion(healer);
+            db.EndReading();
+            SmBrep* brep = new (*ctx) SmBrep();
+            SmTArray<SmAttribute*> battrs;
+            st = brep->MakeTopologyFromData(data, battrs, FALSE, FALSE, TRUE);   // (as read_brep_exact)
+            delete data;
+            if (st != SM_SUCCESS)
+            {
+                delete brep;
+                SmPyRaise(st, "SmBrep::MakeTopologyFromData", __FILE__, __LINE__);
+            }
+            return brep;
+        },
+        py::return_value_policy::reference, py::arg("text"),
+        "read_brep_exact of native ASCII text in memory (no analytic conversion).");
 
     ext.def("brep_from_surface",
         [](SmSurface* s) {

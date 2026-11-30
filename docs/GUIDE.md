@@ -1099,7 +1099,8 @@ Rhino's own file format, read and written with McNeel's openNURBS (compiled into
 
 ### .3dm import
 
-* **Polysurfaces and solids** (breps): one NURBS object each, its faces sewn back together within the file's tolerance, so closed polysurfaces come back as closed solids. A polysurface Rhino calls closed that comes back open is sewn again at other tolerances. **Join Faces** off keeps the faces apart.
+* **Polysurfaces and solids** (breps): one NURBS object each, its faces sewn back together within the file's tolerance, so closed polysurfaces come back as closed solids. The sewing tolerance is never more than a tenth of the body's shortest edge: some files' tolerance is larger than their parts are thick. A polysurface Rhino calls closed that comes back open is sewn again at other tolerances. **Join Faces** off keeps the faces apart.
+* **Display:** each polysurface shows the mesh Rhino saved with it in the file, as Rhino does when it opens the file, so files with thousands of polysurfaces open without meshing every face again. Files saved without these meshes (Rhino's *Save Small*) are meshed here. Editing an object meshes it again with the add-on's display settings.
 * **Faces** keep Rhino's own trim curves: each face is trimmed in its surface's (u, v) with its trims as they are (singular trims at poles and seam trims of closed surfaces included), and its edges are lifted from them. A face whose surface Rhino stores in another form than NURBS with another parameterization (a surface of revolution: its angle is not the NURBS parameter), or whose (u, v) trimming the kernel refuses, is trimmed with its 3D edges instead, as STEP import does. When that leaves a closed polysurface open, its surfaces of revolution are trimmed again with their trims mapped into the NURBS parameters. A face whose trims lie outside its surface is skipped and reported. An untrimmed face is its whole surface.
 * **Surfaces:** a brep that is one untrimmed surface (a Rhino surface) becomes a **natural** surface, the same as one made here: Edit CVs, Rebuild, Match, Extend and the other surface tools work on it. NURBS surfaces keep their CVs, weights and knots; planes, revolutions, sum surfaces and extrusions come in as their exact NURBS form.
 * **Extrusions** (Rhino's light-weight extrusion objects) come in as the polysurfaces they are, caps included.
@@ -1115,7 +1116,7 @@ Rhino's own file format, read and written with McNeel's openNURBS (compiled into
 * **Reading once:** the import options read the file to show its summary; the import then uses what they read instead of reading the file again (kept for ten minutes).
 * **Attributes:** object names; the object's (or its layer's) display colour as the viewport colour; its material's diffuse colour as a material; user strings as the custom property `rhino_user_strings`.
 * **Units:** the file's unit system (millimetres, inches, metres...) is converted to the scene's, with an optional extra **Scale**. Faces are built and sewn in millimetres (the kernel's tolerances suit part-sized numbers) and scaled at the end.
-* **Not read:** annotations (text, dimensions, leaders), hatches, lights, render meshes, history. They are counted in the report.
+* **Not read:** annotations (text, dimensions, leaders), hatches, lights, history. They are counted in the report.
 * **Faces that can't be built** are skipped and listed in the import report.
 
 ### .3dm export

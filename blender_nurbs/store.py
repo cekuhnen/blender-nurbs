@@ -8,6 +8,7 @@ A NURBS object is a regular mesh object (the tessellation) carrying:
   obj["nproto_in_<i>"] ID pointers to the history inputs
 """
 
+import itertools
 import json
 import math
 import random
@@ -43,6 +44,9 @@ def is_nurbs(obj):
 # --------------------------------------------------------------------------
 
 def brep_to_text(brep):
+    to_text = getattr(_k()[1], "brep_text", None)        # in memory (a kernel from before: a file)
+    if to_text is not None:
+        return to_text(brep)
     fd, path = tempfile.mkstemp(suffix=".sm")
     os.close(fd)
     try:
@@ -54,7 +58,10 @@ def brep_to_text(brep):
 
 
 def brep_from_text(text):
-    sm, _ = _k()
+    sm, ext = _k()
+    from_text = getattr(ext, "brep_from_text", None)     # in memory, as read_brep_exact below
+    if from_text is not None:
+        return from_text(text)
     fd, path = tempfile.mkstemp(suffix=".sm")
     with os.fdopen(fd, "w", newline="\n") as f:      # the same bytes on Windows (no \r added)
         f.write(text)
@@ -135,8 +142,9 @@ def _infer_natural(obj):
         return False
 
 
-def set_geometry_text(obj, text, context=None, keep_untrimmed=True):
-    """Replace an object's B-rep with kernel ASCII (e.g. a worker result)."""
+def set_geometry_text(obj, text, context=None, keep_untrimmed=True, mesh=None):
+    """Replace an object's B-rep with kernel ASCII (e.g. a worker result). mesh: (vertices, normals, faces)
+    to show instead of meshing the B-rep (Rhino's own mesh of it, saved in a .3dm)."""
     if keep_untrimmed and PROP_UNTRIM not in obj and PROP_BREP in obj:
         obj[PROP_UNTRIM] = obj[PROP_BREP]
         obj[PROP_UNTRIM + "_natural"] = obj.get(PROP_NATURAL, 0)
@@ -146,7 +154,10 @@ def set_geometry_text(obj, text, context=None, keep_untrimmed=True):
     obj[PROP_REV] = _new_rev(obj)
     obj[PROP_DISP] = json.dumps(_display_data(brep))
     _cache[obj.session_uid] = (obj[PROP_REV], brep)
-    write_mesh(obj, brep, context)
+    if mesh is not None:
+        write_given_mesh(obj, *mesh)
+    else:
+        write_mesh(obj, brep, context)
 
 
 # --------------------------------------------------------------------------
@@ -1534,7 +1545,8 @@ def _face_normal(sm, faces, fi, surf_cache, flat_n, p):
         return None
 
 
-def set_geometry(obj, geom, context=None):
+def set_geometry(obj, geom, context=None, mesh=None):
+    """mesh: as set_geometry_text's."""
     sm, _ = _k()
     obj[PROP_NATURAL] = 0 if isinstance(geom, sm.Brep) else 1
     brep = to_brep(geom)
@@ -1542,7 +1554,56 @@ def set_geometry(obj, geom, context=None):
     obj[PROP_REV] = _new_rev(obj)
     obj[PROP_DISP] = json.dumps(_display_data(brep))
     _cache[obj.session_uid] = (obj[PROP_REV], brep)
-    write_mesh(obj, brep, context)
+    if mesh is not None:
+        write_given_mesh(obj, *mesh)
+    else:
+        write_mesh(obj, brep, context)
+
+
+def fill_mesh(me, V, faces):
+    """Fill an empty mesh: vertices (n, 3), faces an (m, 4) int array (a triangle's 4th index -1) or a sequence
+    of 3 or 4 indices each. True when nothing is left for validate() to repair (it takes about a second on a
+    5-million-triangle mesh). 32-bit arrays, as the mesh stores them: Blender copies those in one go (64-bit
+    ones item by item)."""
+    V = np.asarray(V).reshape(-1, 3)
+    clean = False
+    if isinstance(faces, np.ndarray):
+        F = faces.astype(np.int32).reshape(len(faces), -1)
+        loops = F[F >= 0]
+        size = (F >= 0).sum(axis=1).astype(np.int32)
+        a, b, c = F[:, 0], F[:, 1], F[:, 2]
+        q = F[:, 3] if F.shape[1] == 4 else np.full(len(F), -1, np.int32)
+        # every index a vertex, no corner twice in a face
+        clean = bool(len(F) == 0 or (loops.min() >= 0 and loops.max() < len(V) and np.all(size >= 3)
+                                     and np.all((a != b) & (b != c) & (a != c))
+                                     and np.all((q < 0) | ((q != a) & (q != b) & (q != c)))))
+    else:
+        size = np.fromiter(map(len, faces), np.int32, len(faces))
+        loops = np.fromiter(itertools.chain.from_iterable(faces), np.int32, int(size.sum()))
+    me.vertices.add(len(V))
+    me.vertices.foreach_set("co", V.astype(np.float32).ravel())
+    me.loops.add(len(loops))
+    me.loops.foreach_set("vertex_index", loops)
+    me.polygons.add(len(size))
+    me.polygons.foreach_set("loop_start", (np.cumsum(size) - size).astype(np.int32))
+    me.update(calc_edges=True)
+    return clean
+
+
+def write_given_mesh(obj, V, N, F):
+    """The display mesh as given rather than the B-rep's tessellation: vertices (n, 3) in local space, their
+    normals (n, 3) or none, faces as fill_mesh takes them. Each B-rep face's mesh has its own vertices, so
+    edges between faces shade sharp, as in Rhino."""
+    me = obj.data
+    me.clear_geometry()
+    if not fill_mesh(me, V, F):
+        me.validate()
+    me.shade_smooth()
+    if len(N) and len(N) == len(me.vertices):
+        me.normals_split_custom_set_from_vertices(np.asarray(N, np.float32))
+    me.update()
+    from .pivot import remember
+    remember(obj)
 
 
 def new_object(context, name, geom, matrix=None):

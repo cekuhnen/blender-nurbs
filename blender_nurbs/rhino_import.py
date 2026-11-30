@@ -30,7 +30,6 @@ Faces are built and sewn in millimetres (the kernel's tolerances suit
 part-sized numbers), then each body is scaled to Blender units.
 """
 
-import itertools
 import math
 import os
 import time
@@ -274,12 +273,18 @@ class BrepBuilder:
             return brep, ok, failed, is_closed(brep)
         etol = max([e["tol"] for e in b["edges"]] + [0.0]) * self.f
         base = max(self.tol, 1.5 * etol, 5e-4)
-        # stitching is not monotonic in its tolerance (an edge near it in length may join
-        # or not): a body Rhino calls solid that comes back open is stitched again
-        tries = [max(2.0 * self.tol, 1.5 * etol, 1e-3)]
+        first = max(2.0 * self.tol, 1.5 * etol, 1e-3)
+        tries = [first]
         if b["solid"]:
-            tries += [t for t in (base, 10.0 * base) if t != tries[0]]
-        brep = None
+            # a body Rhino calls solid is stitched first at no more than a tenth of its shortest edge: a file's
+            # tolerance can be larger than a part is thick (10 mm, on 4 mm plates), and stitching at it joins
+            # the wrong edges (none came back closed). Stitching is not monotonic in its tolerance either (an
+            # edge near it in length may join or not): one that comes back open is stitched again at others.
+            tries = [min(first, max(_shortest_edge(b) * self.f / 10.0, 1e-3))]
+            for t in (first, base, 10.0 * base):
+                if t not in tries:
+                    tries.append(t)
+        brep = fallback = None
         yield (0.8, f"{label}: joining {ok} faces", True)
         for tol in tries:
             br = assemble()
@@ -287,10 +292,13 @@ class BrepBuilder:
                 sm.stitch_advanced(br, tol, True, True, bool(b["solid"]), False)
             except Exception as exc:
                 self._why("stitch: " + str(exc))
-            if brep is None or is_closed(br):
-                brep = br
             if is_closed(br):
+                brep = br
                 break
+            if tol == first:
+                fallback = br              # none closes: as stitched at the file's own tolerance
+        if brep is None:
+            brep = fallback
         rev = [fi for fi, f in enumerate(b["faces"])
                if b["surfaces"][f["surface"]] is not None and b["surfaces"][f["surface"]]["reparametrized"]]
         if b["solid"] and not is_closed(brep) and rev and failed == 0:
@@ -301,7 +309,7 @@ class BrepBuilder:
                 kept = parts
                 parts = [self.face(b, fi, mapped=fi in rev) for fi in range(len(b["faces"]))]
                 br = assemble()
-                sm.stitch_advanced(br, tries[0], True, True, True, False)
+                sm.stitch_advanced(br, first, True, True, True, False)
                 if is_closed(br):
                     brep = br
                 else:
@@ -309,6 +317,13 @@ class BrepBuilder:
             except Exception:
                 pass
         return brep, ok, failed, is_closed(brep)
+
+
+def _shortest_edge(b):
+    """Length of a brep dict's shortest edge (its control polygon's, in file units); 0 without edges."""
+    L = [float(np.linalg.norm(np.diff(np.asarray(e["curve"]["points"], float), axis=0), axis=1).sum())
+         for e in b["edges"] if e["curve"] is not None]
+    return min(L) if L else 0.0
 
 
 def natural_surface(b):
@@ -650,18 +665,29 @@ def _new_mesh_object(name, coll):
     return obj
 
 
+def _saved_mesh(b, f):
+    """(vertices, normals, faces) of the display mesh Rhino saved with a brep, in Blender units; None without one."""
+    m = b.get("saved_mesh")
+    if m is None:
+        return None
+    return np.asarray(m["vertices"], float) * f, m["normals"], m["faces"]
+
+
 def _brep_steps(context, S, builder, o, name, coll, f, s_mm, stitch, report):
-    """One brep object as a job generator: yields its own progress (0 -> 1), returns the object (or None)."""
+    """One brep object as a job generator: yields its own progress (0 -> 1), returns the object (or None).
+    It shows the mesh Rhino saved with the brep (as Rhino does on open) where the file has one: meshing the
+    exact faces again took most of an import (minutes for files with thousands of bodies)."""
     b = o["geometry"]
     ext = builder.ext
+    shown = _saved_mesh(b, f)
     nat = natural_surface(b)
     if nat is not None:
         sd, flip = nat
-        yield (0.0, f"Meshing surface '{name}'", True)
+        yield (0.0, f"{'Placing' if shown else 'Meshing'} surface '{name}'", True)
         surf = kernel_surface(ext, sd, f, flip)
         obj = _new_mesh_object(name, coll)
         try:
-            store.set_geometry(obj, surf, context)
+            store.set_geometry(obj, surf, context, mesh=shown)
         except Exception:
             store._discard(obj)
             raise
@@ -677,10 +703,10 @@ def _brep_steps(context, S, builder, o, name, coll, f, s_mm, stitch, report):
         return None
     if abs(s_mm - 1.0) > 1e-15:
         builder.sm.scale(brep, (s_mm, s_mm, s_mm))
-    yield (0.45, f"Meshing '{name}' ({n} faces)", True)
+    yield (0.45, f"{'Placing' if shown else 'Meshing'} '{name}' ({n} faces)", True)
     obj = _new_mesh_object(name, coll)
     try:
-        store.set_geometry_text(obj, store.brep_to_text(brep), context, keep_untrimmed=False)
+        store.set_geometry_text(obj, store.brep_to_text(brep), context, keep_untrimmed=False, mesh=shown)
     except Exception:
         store._discard(obj)
         raise
@@ -703,30 +729,7 @@ def _curve_object(name, cd, f, coll):
 def _mesh_object(name, md, f, coll):
     me = bpy.data.meshes.new(name)
     V = np.asarray(md["vertices"], float).reshape(-1, 3) * f
-    faces = md["faces"]
-    clean = False
-    if isinstance(faces, np.ndarray):       # (m, 4) from the kernel, a triangle's 4th index -1
-        F = faces.astype(np.int32).reshape(len(faces), -1)
-        loops = F[F >= 0]
-        size = (F >= 0).sum(axis=1).astype(np.int32)
-        # every index a vertex, no corner twice in a face: nothing for validate() to repair (it takes about
-        # a second on a SpaceMusic export's 5-million-triangle mesh)
-        a, b, c = F[:, 0], F[:, 1], F[:, 2]
-        q = F[:, 3] if F.shape[1] == 4 else np.full(len(F), -1, np.int32)
-        clean = bool(len(F) == 0 or (loops.min() >= 0 and loops.max() < len(V) and np.all(size >= 3)
-                                     and np.all((a != b) & (b != c) & (a != c))
-                                     and np.all((q < 0) | ((q != a) & (q != b) & (q != c)))))
-    else:                                   # a sequence of 3 or 4 indices each
-        size = np.fromiter(map(len, faces), np.int32, len(faces))
-        loops = np.fromiter(itertools.chain.from_iterable(faces), np.int32, int(size.sum()))
-    # 32-bit arrays, as the mesh stores them: Blender copies them in one go (64-bit ones item by item)
-    me.vertices.add(len(V))
-    me.vertices.foreach_set("co", V.astype(np.float32).ravel())
-    me.loops.add(len(loops))
-    me.loops.foreach_set("vertex_index", loops)
-    me.polygons.add(len(size))
-    me.polygons.foreach_set("loop_start", (np.cumsum(size) - size).astype(np.int32))
-    me.update(calc_edges=True)
+    clean = store.fill_mesh(me, V, md["faces"])     # faces: (m, 4) from the kernel, or a sequence of 3 or 4 each
     uvs = md.get("uvs")
     if uvs is not None and len(uvs) and len(uvs) == len(V):
         uv = me.uv_layers.new(name="UVMap")
