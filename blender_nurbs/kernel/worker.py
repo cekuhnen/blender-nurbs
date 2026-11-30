@@ -8991,7 +8991,37 @@ def job_mesh_to_brep(job):
             "filleted": done, "failed": failed}
 
 
-JOBS = {"retarget": job_retarget, "edge_fillet": job_edge_fillet, "trim": job_trim, "untrim_region": job_untrim_region, "untrim_preview": job_untrim_preview, "fillet": job_fillet, "split": job_split, "join": job_join, "unjoin": job_unjoin, "boolean": job_boolean, "push_pull": job_push_pull, "rotate_face": job_rotate_face, "move_face": job_move_face, "replace_face": job_replace_face, "extrude_face": job_extrude_face,
+def job_subd_solve(job):
+    """SubD to BREP in the background (subd_brep.start): the cage solved by subd_core (the solver without
+    Blender), the faces sewn as mesh_to_brep does ("result"), their nets saved for the body's display mesh
+    (nets.npz). This worker stays up, so the solver's state per cage (local re-solve) carries over."""
+    np = _np()
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if here not in sys.path:
+        sys.path.append(here)             # (last: nothing in the add-on's folder shadows the standard library)
+    import subd_core
+    subd_core.KERNEL[0] = lambda: ext
+    a = job["args"]
+    V = np.array(job["V"], float)
+    F = [tuple(int(x) for x in f) for f in job["F"]]
+    sharp = {tuple(int(x) for x in e) for e in job["sharp"]}
+
+    def make_brep(patches, tol):
+        sub = {"op": "mesh_to_brep", "patches": patches, "tol": tol, "xform": None, "faces": [], "cylinders": [],
+               "fillets": [], "sweeps": [], "out": {"result": job["out"]["result"]}, "out_dir": job["out_dir"]}
+        return job_mesh_to_brep(sub), None
+    _, nets, knots, st, conv, info = subd_core.solve(
+        a["name"], V, F, sharp, float(a["angle"]), bool(a["g2"]), float(a["curvature"]), a["degree"],
+        bool(a["keep_corners"]), bool(a["fast"]), bool(a["reuse"]), make_brep, checks=False)
+    arrays = {}
+    for i, (n, (ku, kv)) in enumerate(zip(nets, knots)):
+        arrays["n%d" % i], arrays["u%d" % i], arrays["v%d" % i] = (np.asarray(n, float), np.asarray(ku, float),
+                                                                   np.asarray(kv, float))
+    np.savez(os.path.join(job["out_dir"], "nets.npz"), **arrays)
+    return {"faces": len(nets)}
+
+
+JOBS = {"subd_solve": job_subd_solve, "retarget": job_retarget, "edge_fillet": job_edge_fillet, "trim": job_trim, "untrim_region": job_untrim_region, "untrim_preview": job_untrim_preview, "fillet": job_fillet, "split": job_split, "join": job_join, "unjoin": job_unjoin, "boolean": job_boolean, "push_pull": job_push_pull, "rotate_face": job_rotate_face, "move_face": job_move_face, "replace_face": job_replace_face, "extrude_face": job_extrude_face,
         "flip": job_flip, "cap_solid": job_cap_solid, "boundary_fill": job_boundary_fill, "offset": job_offset, "thicken": job_thicken, "shell": job_shell, "remove_fillets": job_remove_fillets, "merge_faces": job_merge_faces, "remove_faces": job_remove_faces,
         "mesh_to_brep": job_mesh_to_brep, "face_cvs": job_face_cvs, "imprint": job_imprint}
 

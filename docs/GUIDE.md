@@ -897,7 +897,22 @@ before its Subdivision Surface modifier), with **one face per cage face**.
   built by one kernel worker kept running (no start-up per rebuild). A rebuild of the jack or the boot takes about
   0.5 s on Apple Silicon, Peter (50 faces) about 0.9 s. **SubD Wait** (History panel, 0.3 s by default): the
   body is built again once the cage has been still that long, not on every step of a drag, so dragging stays smooth
-  and the body catches up when you stop (0 rebuilds right away, as other features do). **Pause Rebuild** holds
+  and the body catches up when you stop (0 rebuilds right away, as other features do). Live rebuilds (of any
+  feature, not only SubD bodies) run the steps on the body (Trim and the like) in that kept worker too, and draw a
+  quicker mesh with about half the triangles; the exact mesh follows once nothing has changed for 0.4 s, and before
+  the file is saved. The B-rep itself is always exact. On `subd Live.blend` (17 faces and a Trim) a rebuild went
+  from 0.55 s to 0.34 s. **Edit in G1** (History panel, and with SubD Wait under Pause Rebuild in a live body's Active
+  Object panel; on by default): while the cage of a live G2 body is being
+  edited, the body is built G1 (still exactly tangent, about ten times quicker to solve); it is built G2 again
+  when the cage leaves Edit Mode (an edit made outside Edit Mode: once the cage has been still for 0.4 s) and
+  before the file is saved, so no G2 pass freezes Blender between your edits. A body as built (no Trim or other step on
+  it) is drawn straight from its faces' CVs, not tessellated by the kernel: on a 54-face cube 55 ms instead of
+  175 ms. A live update there takes about 0.17 s, the G2 pass when you leave Edit Mode about 0.25 s. **Solve in
+  Background** (History panel and under Pause Rebuild, on by default): the solve and the B-rep run in a second kept
+  kernel worker while Blender keeps drawing and taking edits; the body is swapped in when it is ready (about
+  0.15 s of Blender's time on a 144-face cage, the solve itself 0.4 s in G1, 2 s in G2, 11 s the first time). An
+  edit made meanwhile is solved after it, so the body always ends at the newest cage. The G1 preview is only used
+  while the cage is in Edit Mode; an edit outside Edit Mode is solved G2 straight away (in the background). **Pause Rebuild** holds
   every rebuild back until you press Rebuild: move several vertices, then build once. To edit
   the cage, show the SubD again (Hide Meshes hides it). The body is built in the SubD's object space and stays where it
   was made: moving the SubD object does not move it. **Bake** (Delete History) cuts the link.

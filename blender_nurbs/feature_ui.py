@@ -827,6 +827,18 @@ def draw_feature(layout, context):
                                    f"{fmt_length(context, var[1])}", icon='DRIVER_DISTANCE')
             from .ui import draw_pause
             draw_pause(box, context)
+            if op == "subd_to_brep":         # how it follows its cage (the same settings as the History panel's)
+                s_ = context.scene.nproto_settings
+                col = box.column(align=True)
+                col.enabled = s_.construction_history and s_.live_update
+                col.prop(s_, "subd_delay")
+                col.prop(s_, "subd_live_g1")
+                col.prop(s_, "subd_background")
+                from . import history, subd_brep as _sdb
+                if _sdb.running(obj.name):
+                    box.label(text="Solving in the background...", icon='SORTTIME')
+                if obj.name in history._g1:
+                    box.label(text="G1 while you edit: G2 when the cage leaves Edit Mode", icon='TIME')
             if obj.get("nproto_feature_synced") != obj.get(features.PROP_HIST):
                 box.operator("nproto.sync_feature", icon='FILE_REFRESH')
             else:
