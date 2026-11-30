@@ -30,6 +30,7 @@ Faces are built and sewn in millimetres (the kernel's tolerances suit
 part-sized numbers), then each body is scaled to Blender units.
 """
 
+import json
 import math
 import os
 import time
@@ -363,8 +364,13 @@ def curve_spec(cd, scale):
     W = list(cd["weights"]) if cd["weights"] else None
     if _uniform(K[p:len(K) - p]) and len(set(np.round(inner, 12))) == len(inner):
         return spec(P, W, order=p + 1, cyclic=False, endpoint=True, bezier=False)
-    spans = curvejoin._clamped_to_spans(p, P, W, K)
-    sp = curvejoin.spans_to_spec(spans, simplify=False)
+    if p == 1:
+        # a polyline: its points are its shape whatever its knots, as the spans below give it, without
+        # inserting knots one at a time (a file of 17,000 polylines spent seconds there)
+        sp = spec(P, W, order=2, cyclic=False, endpoint=True, bezier=len(P) > 2)
+    else:
+        spans = curvejoin._clamped_to_spans(p, P, W, K)
+        sp = curvejoin.spans_to_spec(spans, simplify=False)
     # a closed Bezier-knot spline is Blender's cyclic one without its repeated last CV (an exact
     # circle: 8 CVs, as the add-on makes it)
     q = sp["order"] - 1
@@ -380,7 +386,9 @@ def curve_spec(cd, scale):
 # Reading a file
 # --------------------------------------------------------------------------
 
-def read_3dm(path, group_instances=False):
+def read_3dm(path, group_instances=False, lazy_breps=False):
+    """lazy_breps: bodies with a saved mesh come as Rhino's bytes, to be built on demand (a kernel without
+    that reads them in full)."""
     from .kernel import load
     sm = load()
     if sm is None:
@@ -388,10 +396,54 @@ def read_3dm(path, group_instances=False):
     if not hasattr(sm.blender_ext, "read_3dm"):
         raise RuntimeError("the kernel loaded in this Blender session is older than the add-on (no .3dm support): "
                            "restart Blender to load the updated kernel")
+    if lazy_breps and hasattr(sm.blender_ext, "rhino_body"):
+        return sm.blender_ext.read_3dm(path, group_instances=group_instances, lazy_breps=True)
     try:
         return sm.blender_ext.read_3dm(path, group_instances=group_instances)
     except TypeError:                    # a kernel from before instance groups: one dict per instance
         return sm.blender_ext.read_3dm(path)
+
+
+def build_body(obj):
+    """(kernel text in the object's local space, natural) of a body imported unbuilt: built as the import builds
+    one, then moved as the object's mesh was since (Set Origin / Apply Transform)."""
+    from .kernel import load
+    from . import pivot
+    info = store.unbuilt_info(obj)
+    ext = load().blender_ext
+    b = ext.rhino_body(bytes(obj[store.PROP_RHINO]))
+    fk, f = info["fk"], info["f"]
+    builder = BrepBuilder(fk, info["tol"])
+    nat = natural_surface(b)
+    if nat is not None:
+        sd, flip = nat
+        brep, natural = store.to_brep(kernel_surface(builder.ext, sd, f, flip)), True
+    else:
+        brep, ok, failed, closed = builder.body(b, info.get("stitch", True))
+        if brep is None:
+            raise RuntimeError(f"could not build this Rhino body ({', '.join(builder.reasons) or 'no faces'})")
+        if failed:
+            print(f"NURBS: {obj.name}: {failed} of {failed + ok} faces could not be built")
+        s_mm = f / fk
+        if abs(s_mm - 1.0) > 1e-15:
+            builder.sm.scale(brep, (s_mm, s_mm, s_mm))
+        natural = False
+    text = store.brep_to_text(brep)
+    raw = obj.get(store.PROP_RHINO_XF)
+    if raw:
+        text = pivot._transform_text(text, np.array(json.loads(raw), float).reshape(4, 4))
+    return text, natural
+
+
+def _rhino_display(b, f):
+    """Rhino's edges and CV nets of an unbuilt body, in Blender units, for drawing (store.draw_display)."""
+    E = b["edge_lines"]
+    P = np.asarray(E["points"], float) * f
+    ends = np.cumsum(np.asarray(E["counts"], int))
+    edges = [pl.tolist() for pl in np.split(P, ends[:-1])] if len(ends) else []
+    nets = [{"nu": n["nu"], "nv": n["nv"], "f": n["f"], "p": (np.asarray(n["p"], float) * f).tolist()}
+            for n in b["nets"]]
+    return {"edges": edges, "nets": nets, "rhino": True}
 
 
 import bpy  # noqa: E402
@@ -464,11 +516,15 @@ AUTO_MIN = 1000      # Block Instances "Auto": a layer's instances of one block 
 
 
 def import_into_scene(context, path, stitch=True, extra_scale=1.0, layers_as_collections=True,
-                      curves=True, meshes=True, subd=True, blocks=True, progress=None, block_instances='AUTO'):
+                      curves=True, meshes=True, subd=True, blocks=True, progress=None, block_instances='AUTO',
+                      exact_bodies='AT_IMPORT'):
     """Import a .3dm file; returns (objects, report). progress(fraction, text), if given, hears each step.
-    block_instances: 'AUTO', 'ONE_OBJECT' (one instancer per layer and block) or 'SEPARATE' (one object each)."""
+    block_instances: 'AUTO', 'ONE_OBJECT' (one instancer per layer and block) or 'SEPARATE' (one object each).
+    exact_bodies: 'AT_IMPORT' (every body built now) or 'WHEN_NEEDED' (bodies with a mesh saved in the file
+    wait unbuilt, showing that mesh, until something reads their B-rep: store.ensure_built)."""
     return iojobs.run_sync(import_steps(context, path, stitch, extra_scale, layers_as_collections, curves, meshes,
-                                        subd, blocks, block_instances=block_instances), progress)
+                                        subd, blocks, block_instances=block_instances, exact_bodies=exact_bodies),
+                           progress)
 
 
 def _instancer_groups(model, def_coll, def_of, mode):
@@ -505,6 +561,8 @@ def _weight(o):
     """Rough cost of importing an object (a brep face ~ 1), for the progress bar."""
     g, kind = o.get("geometry"), o["kind"]
     if kind == "brep":
+        if g.get("lazy"):                     # placed with Rhino's mesh, built later
+            return 0.1 + len(g["saved_mesh"]["vertices"]) / 20000.0
         return float(max(1, len(g["faces"])))
     if kind in ("mesh", "subd") and isinstance(g, dict):
         return 0.2 + len(g.get("vertices", ())) / 4000.0
@@ -512,12 +570,14 @@ def _weight(o):
 
 
 def import_steps(context, path, stitch=True, extra_scale=1.0, layers_as_collections=True,
-                 curves=True, meshes=True, subd=True, blocks=True, out=None, block_instances='AUTO'):
+                 curves=True, meshes=True, subd=True, blocks=True, out=None, block_instances='AUTO',
+                 exact_bodies='AT_IMPORT'):
     """import_into_scene as a job generator (iojobs): yields its progress, returns (objects, report).
     out, a dict if given, holds "objects" and "report" as they grow: what a stopped import keeps."""
     t0 = time.time()
     yield (0.0, f"Reading {os.path.basename(path)}", True)
-    model = read_3dm(path, group_instances=blocks and block_instances != 'SEPARATE')
+    model = read_3dm(path, group_instances=blocks and block_instances != 'SEPARATE',
+                     lazy_breps=exact_bodies == 'WHEN_NEEDED')
     st = model["settings"]
     mpu = st["meters_per_unit"]
     if not mpu or not math.isfinite(mpu) or mpu <= 0:
@@ -534,7 +594,7 @@ def import_steps(context, path, stitch=True, extra_scale=1.0, layers_as_collecti
     S = _Scene(context, model, root, layers_as_collections)
     builder = BrepBuilder(fk, tol_mm)
     report = {"bodies": 0, "surfaces": 0, "faces": 0, "failed": 0, "solids": 0, "curves": 0, "meshes": 0,
-              "subd": 0, "instances": 0, "skipped": {}, "reasons": builder.reasons, "seconds": 0.0,
+              "subd": 0, "instances": 0, "unbuilt": 0, "skipped": {}, "reasons": builder.reasons, "seconds": 0.0,
               "units": mpu, "unit_system": st.get("unit_system"), "scale": f, "bbox": None,
               "scene_scale": sc}
     if "bbox" in model:     # the model's size, for the report
@@ -588,9 +648,9 @@ def import_steps(context, path, stitch=True, extra_scale=1.0, layers_as_collecti
             block = def_coll[o["definition"]]
             name = f"{block.name} ({o['count']:,})"
             yield (at(0.0), f"Block instances '{name}'", w > 2.0)
-        elif kind != "brep":
+        elif kind != "brep" or o["geometry"].get("lazy"):
             what = {"curve": "Curve", "mesh": "Mesh", "subd": "SubD", "instance": "Block instance",
-                    "points": "Points"}.get(kind, "Object")
+                    "points": "Points", "brep": "Polysurface"}.get(kind, "Object")
             yield (at(0.0), f"{what} '{name}'", w > 2.0)
         obj = None
         try:
@@ -678,6 +738,25 @@ def _brep_steps(context, S, builder, o, name, coll, f, s_mm, stitch, report):
     It shows the mesh Rhino saved with the brep (as Rhino does on open) where the file has one: meshing the
     exact faces again took most of an import (minutes for files with thousands of bodies)."""
     b = o["geometry"]
+    if b.get("lazy"):
+        # Exact Bodies "When Needed": Rhino's body kept as it is, with its saved mesh, built when a tool reads it
+        obj = _new_mesh_object(name, coll)
+        try:
+            store.write_given_mesh(obj, *_saved_mesh(b, f))
+            obj[store.PROP_RHINO] = b["on_bytes"]
+            obj[store.PROP_RHINO_BUILD] = json.dumps({
+                "fk": builder.f, "tol": builder.tol, "f": f, "stitch": bool(stitch), "faces": b["face_count"],
+                "edges": b["edge_count"], "solid": bool(b["solid"]), "natural": bool(b["natural"])})
+            obj[store.PROP_DISP] = json.dumps(_rhino_display(b, f))
+            obj[store.PROP_REV] = store._new_rev(obj)
+        except Exception:
+            store._discard(obj)
+            raise
+        report["surfaces" if b["natural"] else "bodies"] += 1
+        report["faces"] += b["face_count"]
+        report["solids"] += int(bool(b["solid"]))
+        report["unbuilt"] += 1
+        return obj
     ext = builder.ext
     shown = _saved_mesh(b, f)
     nat = natural_surface(b)
@@ -920,6 +999,7 @@ def draw_options(layout, props, context):
     header, body = layout.panel("NPROTO_3dm_import_geometry", default_closed=False)
     header.label(text="Geometry")
     if body:
+        body.prop(props, "exact_bodies")
         body.prop(props, "stitch")
         body.prop(props, "layers_as_collections")
     header, body = layout.panel("NPROTO_3dm_import_transform", default_closed=False)
@@ -955,6 +1035,10 @@ class NPROTO_OT_import_3dm(bpy.types.Operator, ImportHelper):
     extra_scale: FloatProperty(name="Scale", default=1.0, min=1e-6, soft_max=1000.0,
                                description="Extra scale on top of the file's own units (1: true size in the "
                                            "scene's units)")
+    exact_bodies: EnumProperty(name="Exact Bodies", default='WHEN_NEEDED', items=[
+        ('WHEN_NEEDED', "When Needed", "Show each polysurface with the mesh Rhino saved for it, and build its exact "
+                                       "body when a tool first needs it (large files open in seconds)"),
+        ('AT_IMPORT', "At Import", "Build every polysurface's exact body now (slow for files of thousands)")])
 
     def invoke(self, context, event):
         # a file dropped on the viewport: these options as a popup; from the menu: the file browser
@@ -974,13 +1058,13 @@ class NPROTO_OT_import_3dm(bpy.types.Operator, ImportHelper):
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
         args = self._args()
-        bi = self.block_instances      # (the job runs after this operator is gone)
+        bi, eb = self.block_instances, self.exact_bodies      # (the job runs after this operator is gone)
         if self.options.is_invoke and iojobs.interactive(context):
             # from the UI: a job with a progress bar (a script calling the operator gets the result at once)
             out = {}
 
             def make(jc):
-                return import_steps(jc, *args, out=out, block_instances=bi)
+                return import_steps(jc, *args, out=out, block_instances=bi, exact_bodies=eb)
 
             def finish(ctx, result, stopped, error):
                 objs, rep = result if result else (out.get("objects", []), out.get("report"))
@@ -997,7 +1081,7 @@ class NPROTO_OT_import_3dm(bpy.types.Operator, ImportHelper):
             iojobs.start(context, f"Importing {os.path.basename(self.filepath)}", make, finish, undo=True)
             return {'FINISHED'}
         try:
-            objs, rep = import_into_scene(context, *args, block_instances=bi)
+            objs, rep = import_into_scene(context, *args, block_instances=bi, exact_bodies=eb)
         except Exception as exc:
             self.report({'ERROR'}, f".3dm import failed: {exc}")
             return {'CANCELLED'}
@@ -1053,6 +1137,8 @@ def report_message(rep):
     if sz:
         msg += f": {sz[0]}" + ("" if sz[1].replace(" ", "") == sz[0].replace(" ", "") else f" ({sz[1]} here)")
     msg += f", in {rep['seconds']:.1f} s"
+    if rep.get("unbuilt"):
+        msg += f" ({rep['unbuilt']} built when a tool needs them)"
     if rep["skipped"]:
         msg += " -- skipped: " + ", ".join(f"{k} ({v})" for k, v in sorted(rep["skipped"].items()))
     if rep["failed"]:
@@ -1066,7 +1152,61 @@ def menu_import(self, context):
     self.layout.operator(NPROTO_OT_import_3dm.bl_idname, text="Rhino (.3dm)")
 
 
-classes = (NPROTO_OT_import_3dm, NPROTO_FH_3dm)
+def build_steps(objs):
+    """Build these unbuilt bodies (a job generator, iojobs): yields its progress, returns (built, failed)."""
+    objs = [o for o in objs if store.is_unbuilt(o)]
+    weights = [1.0 + store.unbuilt_info(o).get("edges", 0) / 50.0 for o in objs]
+    total, done, built, failed = sum(weights) or 1.0, 0.0, 0, []
+    for o, w in zip(objs, weights):
+        info = store.unbuilt_info(o)
+        yield (done / total, f"Building '{o.name}' ({info.get('faces', 0):,} faces)", w > 50.0)
+        try:
+            store.ensure_built(o)
+            built += 1
+        except Exception as exc:
+            failed.append(f"{o.name}: {str(exc)[:80]}")
+        done += w
+    return built, failed
+
+
+class NPROTO_OT_build_exact_bodies(bpy.types.Operator):
+    """Build the exact NURBS body of the selected polysurfaces imported from a .3dm that still show Rhino's mesh
+    (tools build a body by themselves when they need it; this builds them now)"""
+    bl_idname = "nproto.build_exact_bodies"
+    bl_label = "Build Exact Body"
+    bl_options = {'REGISTER'}       # the job makes the undo step
+
+    @classmethod
+    def poll(cls, context):
+        return any(store.is_unbuilt(o) for o in context.selected_objects) or store.is_unbuilt(context.active_object)
+
+    def execute(self, context):
+        objs = list(context.selected_objects)
+        if context.active_object is not None and context.active_object not in objs:
+            objs.append(context.active_object)
+        objs = [o for o in objs if store.is_unbuilt(o)]
+
+        def message(result):
+            built, failed = result
+            if failed:
+                return {'WARNING'}, f"Built {built} of {built + len(failed)}: " + "; ".join(failed[:3])
+            return {'INFO'}, f"Built {built} exact bod{'y' if built == 1 else 'ies'}"
+
+        if self.options.is_invoke and iojobs.interactive(context):
+            def finish(ctx, result, stopped, error):
+                if error is not None:
+                    return {'ERROR'}, f"Build failed: {error}"
+                if stopped or result is None:
+                    return {'WARNING'}, "Stopped: the bodies built so far stay built"
+                return message(result)
+
+            iojobs.start(context, "Building exact bodies", lambda jc: build_steps(objs), finish, undo=True)
+            return {'FINISHED'}
+        self.report(*message(iojobs.run_sync(build_steps(objs))))
+        return {'FINISHED'}
+
+
+classes = (NPROTO_OT_import_3dm, NPROTO_FH_3dm, NPROTO_OT_build_exact_bodies)
 
 
 def register():

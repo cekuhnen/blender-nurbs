@@ -789,9 +789,9 @@ class NPROTO_OT_surface_align(EdgePicking, bpy.types.Operator):
                     p["targets"] = [len(pieces(t)) for _, t, _ in jobs_]
                 features.push_step(obj, "surface_align", [x for _, t, _ in jobs_ for x in pieces(t)], p)
                 features.rebuild(obj, context, force=True)
-                align_text(obj, obj[store.PROP_BREP], jobs_, report=msgs, measure_only=True)
+                align_text(obj, store.brep_text(obj), jobs_, report=msgs, measure_only=True)
             else:
-                text = align_text(obj, obj[store.PROP_BREP], jobs_, float(self.tangent), report=msgs)
+                text = align_text(obj, store.brep_text(obj), jobs_, float(self.tangent), report=msgs)
                 store.set_geometry_text(obj, text, context, keep_untrimmed=False)
             obj[store.PROP_NATURAL] = 1
         except Exception as exc:

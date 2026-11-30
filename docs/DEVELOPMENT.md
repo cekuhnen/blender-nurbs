@@ -122,7 +122,7 @@ CMake works). A first build takes about 6 minutes on 32 cores, a change to one f
 
 Kernel files written by the add-on use `\n` line endings on every platform. Python on Windows would otherwise write `\r\n` into the B-rep text the C++ reader parses.
 
-`count_missing_uv_trims(brep)` counts edge uses without a UV trim curve (diagnostics, tests). For .3dm files the extension has `read_3dm` / `write_3dm` (openNURBS; `check_3dm_brep` validates a brep as `write_3dm` would write it; points, mesh vertices, faces and UVs go both ways as numpy arrays; `read_3dm(path, group_instances=True)` hands plain block instances as one `(N, 4, 4)` array per layer and block in `instance_groups`, and `write_3dm` takes them back as an `instances` object; `read_3dm` also gives the model's `bbox`, and each brep's (and extrusion's) `saved_mesh`: the render mesh Rhino saved with it, all faces joined, or None; `peek_3dm` keeps the model it read for the `read_3dm` of the same unchanged file, and `forget_3dm` frees it; `write_3dm` writes the file in memory, then to disk in one write), `uv_curve_from_cvs` and `trim_surface_with_uv_curves` (a face trimmed with loops of UV curves, its edges lifted from them: Rhino's trims kept as they are) and `face_trim_loops` (a face's loops with every edge use's edge, direction and UV trim curve). The extension also has `trim_surface_with_3d_curves_tol`: upstream's
+`count_missing_uv_trims(brep)` counts edge uses without a UV trim curve (diagnostics, tests). For .3dm files the extension has `read_3dm` / `write_3dm` (openNURBS; `check_3dm_brep` validates a brep as `write_3dm` would write it; points, mesh vertices, faces and UVs go both ways as numpy arrays; `read_3dm(path, group_instances=True)` hands plain block instances as one `(N, 4, 4)` array per layer and block in `instance_groups`, and `write_3dm` takes them back as an `instances` object; `read_3dm` also gives the model's `bbox`, and each brep's (and extrusion's) `saved_mesh`: the render mesh Rhino saved with it, all faces joined, or None; `peek_3dm` keeps the model it read for the `read_3dm` of the same unchanged file, and `forget_3dm` frees it; `write_3dm` writes the file in memory, then to disk in one write; `read_3dm(path, lazy_breps=True)` hands a brep or extrusion that has a saved mesh as its openNURBS bytes (`on_bytes`, without meshes) with the saved mesh, its face and edge counts, solid and natural flags, edge polylines and control nets for drawing, `rhino_body(on_bytes)` turns the bytes into the brep data `read_3dm` gives, and `write_3dm` writes a `rhino` object (`{"bytes", "xform"}`) as it is, moved, and turned over under a mirroring transform), `uv_curve_from_cvs` and `trim_surface_with_uv_curves` (a face trimmed with loops of UV curves, its edges lifted from them: Rhino's trims kept as they are) and `face_trim_loops` (a face's loops with every edge use's edge, direction and UV trim curve). The extension also has `trim_surface_with_3d_curves_tol`: upstream's
 `trim_surface_with_3d_curves` fits the UV trim curves within a fixed 0.01 model
 units, which on a small part let a UV curve stray up to 0.5 mm from its 3D edge
 (Edit CVs re-lifts edges from the UV curves, so a Patch edge pulled off its
@@ -195,6 +195,15 @@ Across the loft the surface is a Bezier of degree `rows - 1`:
 Along the loft, all rows are refit with one shared cubic knot vector. The
 result is handed to the kernel as an exact B-spline surface.
 
+## Bodies built on demand (unbuilt objects)
+
+A .3dm import with **Exact Bodies: When Needed** makes NURBS objects that hold Rhino's body (`store.PROP_RHINO`, openNURBS bytes) instead of the kernel text, and Rhino's mesh as their display. `store.is_nurbs` is true for them; `store.is_unbuilt` tells them apart. Rules for code that reads a body:
+
+* Read it through `store`: `get_brep`, `brep_text`, `display`, `get_surfaces`, `fresh_surfaces`. These build an unbuilt body first (`ensure_built`, as the import builds one: `rhino_import.build_body`). Never read `obj[store.PROP_BREP]` directly. For a cache or history key use `store.brep_key`, which does not build.
+* Code that runs by itself (drawing, panels, snapping, hover, handlers, timers) must not build every body in view: drawing uses `store.draw_display` (Rhino's edges and nets for an unbuilt body), hover and snapping use `store.live_brep` (None for an unbuilt body of more than `store.LIVE_MAX_EDGES` edges), pickers that only look under the mouse pass `stand_ins=True` to `ops._pick_candidates` (one stand-in per unbuilt body, built when the cursor comes near), and the selection readout leaves unbuilt bodies out.
+* Where Blender allows no writes (a panel or overlay being drawn), `ensure_built` builds in memory only and stores the body the next time it runs elsewhere.
+* Set Origin and Apply Transform on an unbuilt object keep the move in `store.PROP_RHINO_XF` (pivot.py); the build and the export apply it.
+
 ## Known limits
 
 * A G1/G2 loft fits its rows through samples (24 by default). Its boundary matches
@@ -203,6 +212,8 @@ result is handed to the kernel as an exact B-spline surface.
 * Re-exporting McNeel's `v5_teapot.3dm` gives one seam trim openNURBS rejects (`m_iso is not N/E/W/S_iso`) on some
   machines: Linux CI and some Windows PCs, not others, with the same code. `v4_DVDCase_Solid.3dm` and
   `v4_RhinoPhone.3dm` (not among CI's sample files) re-export with one invalid trim each everywhere.
+* Redo after a tool that built an unbuilt body could not be checked by script: in a scripted Blender window Redo
+  does not restore a plain body's tool step either. Undo was checked: it gives the unbuilt body back.
 * B-reps are stored as SMLib ASCII in object custom properties (the extension's `brep_text` / `brep_from_text` write and read it in memory; older kernels go through a temporary file, about 10 ms per object on Windows). There's no USD export yet.
 * Fillet uses each surface's first face, untrimmed underneath.
 * Tessellation repairs (all objects), continued: folds the edge flips can't undo (a sliver strip along a crack in the kernel's mesh, its two sides crossing over) are relaxed on single-face objects -- each inner vertex of a folded triangle moves to the surface point at the average (u, v) of its neighbours, exactly on the surface; folds are also repaired before the long-edge refinement, which would otherwise split one fold into several.

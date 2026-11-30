@@ -5272,7 +5272,7 @@ for _op in set(_in_panels):
         getattr(bpy.ops.nproto, _op.split(".")[1]).get_rna_type()
     except Exception:
         _missing.append(_op)
-_not_tools = {"add_primitive", "cvs_cancel", "cvs_done", "click_continuity", "cycle_continuity", "loft_slide", "delete_history", "collect_inputs", "export_step", "export_3dm", "import_3dm", "file_job", "file_job_no_undo",
+_not_tools = {"add_primitive", "build_exact_bodies", "cvs_cancel", "cvs_done", "click_continuity", "cycle_continuity", "loft_slide", "delete_history", "collect_inputs", "export_step", "export_3dm", "import_3dm", "file_job", "file_job_no_undo",
               "import_step", "open_step", "history_focus", "history_toggle_hide", "tree_step", "step_unfocus", "mute_step", "patch_add_guides",
               "patch_auto_corners", "patch_corner", "patch_remove_guide", "rebuild", "rebuild_waiting", "remove_step",
               "pipe_point_add", "pipe_point_remove",     # Pipe / Sweep points: Feature panel rows' buttons

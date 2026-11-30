@@ -607,7 +607,9 @@ def face_under(context, xy):
     if not store.is_nurbs(ob):
         return None
     sm = _load_kernel()
-    b = store.get_brep(ob)
+    b = store.live_brep(ob)
+    if b is None:                       # a large body not built yet (Build Exact Body in the sidebar)
+        return None
     q = ob.matrix_world.inverted() @ loc
     f = sm.find_face(b, (float(q.x), float(q.y), float(q.z)))
     i = next((k for k, g in enumerate(b.faces()) if g == f), None)
@@ -627,6 +629,17 @@ def edge_under(context, xy, px=10.0):
             continue
         M = np.array(ob.matrix_world)
         T = PM @ M
+        if store.is_unbuilt(ob):
+            # a body not built yet: built only when the mouse is near its box, and not when it is large
+            if store.unbuilt_info(ob).get("edges", 0) > store.LIVE_MAX_EDGES:
+                continue
+            h = np.c_[np.array([tuple(c) for c in ob.bound_box], float), np.ones(8)] @ T.T
+            if not (h[:, 3] > 1e-9).all():
+                continue
+            s = np.c_[(h[:, 0] / h[:, 3] * 0.5 + 0.5) * W, (h[:, 1] / h[:, 3] * 0.5 + 0.5) * H]
+            if (m < s.min(axis=0) - px).any() or (m > s.max(axis=0) + px).any():
+                continue
+            store.ensure_built(ob)
         for i, P in enumerate(_edge_polys(ob)):
             if P is None:
                 continue

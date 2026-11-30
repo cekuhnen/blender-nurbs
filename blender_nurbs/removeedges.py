@@ -122,7 +122,7 @@ class _RemoveEdges:
                 warn = True
                 adjustable |= "Flat Tolerance" in str(exc) or "Fit Tolerance" in str(exc)
                 continue
-            pre = o[store.PROP_BREP]
+            pre = store.brep_text(o)
             if not hist and features.has_history(o):
                 features.clear_history(o)
                 notes.append(f"{o.name}: construction history removed")
@@ -232,7 +232,7 @@ class _RemoveFaces:
                 notes.append(f"{o.name}: {exc} -- Delete Faces (X) opens the body there instead")
                 warn = True
                 continue
-            pre = o[store.PROP_BREP]
+            pre = store.brep_text(o)
             if not hist and features.has_history(o):
                 features.clear_history(o)
                 notes.append(f"{o.name}: construction history removed")

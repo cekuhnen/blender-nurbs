@@ -16,6 +16,7 @@ each object's colour is its viewport display colour. Construction history is
 not written.
 """
 
+import json
 import math
 import os
 
@@ -798,10 +799,22 @@ def export_steps(context, path, objects, unit="MM", version=0, meshes=False, blo
         base = {"name": o.name, "layer": layer, "color": _color(o)}
         out = []
         try:
-            if store.is_nurbs(o):
+            if store.is_unbuilt(o):
+                # imported from a .3dm and never built: Rhino's own body, unchanged, moved to the file's place
+                # and units (its bytes are in the source file's units; f made them Blender units)
+                info = store.unbuilt_info(o)
+                raw = o.get(store.PROP_RHINO_XF)
+                X = np.array(json.loads(raw), float).reshape(4, 4) if raw else np.eye(4)
+                xf = G @ X @ np.diag([info["f"]] * 3 + [1.0])
+                out.append({**base, "kind": "rhino",
+                            "geometry": {"bytes": bytes(o[store.PROP_RHINO]),
+                                         "xform": [list(map(float, r)) for r in xf]}})
+                stats["breps"] += 1
+                stats["faces"] += int(info.get("faces", 0))
+            elif store.is_nurbs(o):
                 # a fresh copy: reading its trims may make UV trim curves an edge lacks, which must not
                 # change the cached brep other tools use
-                b = writer.brep(store.brep_from_text(o[store.PROP_BREP]), A, t)
+                b = writer.brep(store.brep_from_text(store.brep_text(o)), A, t)
                 out.append({**base, "kind": "brep", "geometry": b})
                 stats["breps"] += 1
                 stats["faces"] += len(b["faces"])

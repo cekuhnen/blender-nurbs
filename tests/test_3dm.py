@@ -654,6 +654,152 @@ check("poly_face_ids: one label per triangle, one run per face, every face label
       len(ids) == nf and runs == b.face_count() and set(ids.tolist()) == set(range(b.face_count())),
       f"{len(ids)} {nf} runs {runs} faces {b.face_count()}")
 
+# --- bodies built on demand (Exact Bodies: When Needed) ---------------------------------------------
+# Rhino's sample files carry the meshes Rhino saved: their bodies come in unbuilt and are built when needed
+from blender_nurbs import iojobs, measureinfo, pivot
+from blender_nurbs.ops import STAND_IN, _pick_candidates
+
+ex118 = os.path.join(ROOT, "third_party", "opennurbs", "example_files")
+lazy_files = [p for p in (os.path.join(ex118, *s) for s in (("V5", "v5_ring.3dm"), ("V4", "v4_RhinoPhone.3dm"),
+                                                             ("V4", "v4_Prarie settle.3dm")))
+              if os.path.isfile(p)]
+if not lazy_files:
+    print("SKIP bodies built on demand: no Rhino example files in", ex118)
+small_fp = os.path.join(ex118, "V5", "v5_extrusions.3dm")      # saved without Rhino's meshes
+if os.path.isfile(small_fp):
+    clear()
+    _, rep_s = ri.import_into_scene(ctx, small_fp, exact_bodies='WHEN_NEEDED')
+    check("v5_extrusions.3dm: a file saved without Rhino's meshes: its bodies are built at import (to be meshed)",
+          rep_s["unbuilt"] == 0 and rep_s["bodies"] + rep_s["surfaces"] > 0
+          and not any(store.is_unbuilt(o) for o in bpy.data.objects), str(rep_s["unbuilt"]))
+
+
+def body_counts():
+    """Sorted (faces, closed) of every NURBS object, its body built."""
+    sm = load()
+    out = []
+    for o in bpy.data.objects:
+        if store.is_nurbs(o):
+            b = store.get_brep(o)
+            out.append((b.face_count(), bool(sm.is_manifold_solid(b))))
+    return sorted(out)
+
+
+for fp in lazy_files:
+    nm = os.path.basename(fp)
+    clear()
+    _, rep_e = ri.import_into_scene(ctx, fp, exact_bodies='AT_IMPORT')
+    eager = body_counts()
+    clear()
+    t0 = time.perf_counter()
+    _, rep_l = ri.import_into_scene(ctx, fp, exact_bodies='WHEN_NEEDED')
+    t_lazy = time.perf_counter() - t0
+    un = [o for o in bpy.data.objects if store.is_unbuilt(o)]
+    check(f"{nm}: bodies come in unbuilt, as NURBS objects, with Rhino's mesh and edges",
+          rep_l["unbuilt"] > 0 and len(un) == rep_l["unbuilt"] and all(store.is_nurbs(o) for o in un)
+          and all(len(o.data.polygons) > 0 and store.draw_display(o).get("edges") for o in un),
+          f"{rep_l['unbuilt']} unbuilt in {t_lazy:.2f} s")
+    check(f"{nm}: the lazy report counts the bodies and faces the full import does",
+          (rep_l["bodies"] + rep_l["surfaces"], rep_l["faces"]) == (rep_e["bodies"] + rep_e["surfaces"], rep_e["faces"]),
+          f"{rep_l['bodies']}+{rep_l['surfaces']} / {rep_l['faces']} vs {rep_e['bodies']}+{rep_e['surfaces']} / {rep_e['faces']}")
+    check(f"{nm}: the selection readout leaves unbuilt bodies out (measuring would build them)",
+          not any(measureinfo.measurable(o) for o in un))
+    sc = _pick_candidates(ctx, True, stand_ins=True)
+    check(f"{nm}: a hover picker gets stand-ins and builds nothing",
+          any(c[1] == STAND_IN for c in sc) and all(store.is_unbuilt(o) for o in un))
+    built, failed = iojobs.run_sync(ri.build_steps(un))
+    check(f"{nm}: Build Exact Body builds them all, as the full import does (faces, closed)",
+          not failed and built == len(un) and not any(store.is_unbuilt(o) for o in bpy.data.objects)
+          and body_counts() == eager, f"{failed[:2]}")
+
+if lazy_files:
+    # a tool on an unbuilt body builds it first (Flip Normal, through the history: on an open one, as it
+    # refuses closed solids)
+    o = None
+    for fp in lazy_files:
+        clear()
+        ri.import_into_scene(ctx, fp, exact_bodies='WHEN_NEEDED')
+        o = next((o for o in bpy.data.objects if store.is_unbuilt(o) and not store.unbuilt_info(o)["solid"]), None)
+        if o is not None:
+            break
+    if o is None:
+        print("SKIP a tool on an unbuilt body: no open Rhino body in the sample files")
+    else:
+        nm = os.path.basename(fp)
+        for x in ctx.selected_objects:
+            x.select_set(False)
+        o.select_set(True)
+        ctx.view_layer.objects.active = o
+        try:
+            r = bpy.ops.nproto.flip_normal()
+        except RuntimeError as exc:
+            r = str(exc)
+        check(f"{nm}: a tool on an unbuilt body builds it and runs (Flip Normal)",
+              r == {'FINISHED'} and not store.is_unbuilt(o) and store.PROP_BREP in o
+              and not any(k in o for k in store.RHINO_PROPS), str(r))
+    fp = lazy_files[0]
+    nm = os.path.basename(fp)
+
+    # Apply Scale before it is built: the body follows the mesh when it is built
+    clear()
+    ri.import_into_scene(ctx, fp, exact_bodies='WHEN_NEEDED')
+    o = next(o for o in bpy.data.objects if store.is_unbuilt(o))
+    o.matrix_world = Matrix.Diagonal((2.0, 3.0, 2.0, 1.0)) @ o.matrix_world
+    ctx.view_layer.update()
+    for x in ctx.selected_objects:
+        x.select_set(False)
+    o.select_set(True)
+    ctx.view_layer.objects.active = o
+    bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+    pivot.check(o)
+    V = np.array([v.co[:] for v in o.data.vertices])
+    T = store._tessellate(store.get_brep(o), 0.0005, 5)[0]         # (the kernel's box holds the CVs: looser)
+    lo, hi = T.min(axis=0), T.max(axis=0)
+    size = float(np.ptp(V, axis=0).max())
+    check(f"{nm}: Apply Scale before the build: the body built later lies where the mesh is",
+          np.abs(lo - V.min(axis=0)).max() < 0.01 * size and np.abs(hi - V.max(axis=0)).max() < 0.01 * size,
+          f"{lo} {hi} vs {V.min(axis=0)} {V.max(axis=0)}")
+
+    # export of unbuilt bodies: Rhino's own, unchanged; the same bodies read back
+    clear()
+    ri.import_into_scene(ctx, fp, exact_bodies='WHEN_NEEDED')
+    un = [o for o in bpy.data.objects if store.is_unbuilt(o)]
+    ctx.view_layer.update()                       # (the view layer lists the new objects once it syncs)
+    q = os.path.join(TMP, "lazy_" + nm)
+    st = rx.export_3dm(ctx, q, rx.export_objects(ctx), unit="MM")
+    src = ext.read_3dm(fp)
+    back = ext.read_3dm(q)
+
+    def topo(m):
+        return sorted((len(o["geometry"]["faces"]), len(o["geometry"]["edges"]), bool(o["geometry"]["solid"]))
+                      for o in m["objects"] if o["kind"] == "brep")
+
+    mpu = src["settings"]["meters_per_unit"] or 0.001
+    bb_src = np.array(src["bbox"], float) * mpu
+    bb_back = np.array(back["bbox"], float) * 0.001
+    check(f"{nm}: unbuilt bodies export unchanged (same faces, edges, solids, place) and nothing is built",
+          not st["failed"] and not st["problems"] and topo(back) == topo(src)
+          and np.abs(bb_back - bb_src).max() <= 1e-6 * max(1.0, np.abs(bb_src).max())
+          and all(store.is_unbuilt(o) for o in un), f"{st['failed'][:1]} {bb_src} {bb_back}")
+
+    # a copy (Duplicate) waits too, and builds on its own
+    c = un[0].copy()
+    c.data = un[0].data.copy()
+    ctx.scene.collection.objects.link(c)
+    check(f"{nm}: a copy of an unbuilt body is unbuilt too, and builds on its own",
+          store.is_unbuilt(c) and store.get_brep(c) is not None and not store.is_unbuilt(c) and store.is_unbuilt(un[0]))
+
+    # saved in a .blend, it stays unbuilt (Rhino's body inside the file)
+    blend = os.path.join(TMP, "lazy.blend")
+    keep = un[1] if len(un) > 1 else un[0]
+    bpy.ops.wm.save_as_mainfile(filepath=blend, copy=True)
+    with bpy.data.libraries.load(blend) as (src_lib, dst_lib):
+        dst_lib.objects = [keep.name]
+    got = dst_lib.objects[0]
+    check(f"{nm}: saved in a .blend, an unbuilt body comes back unbuilt with Rhino's body",
+          got is not None and store.is_unbuilt(got) and bytes(got[store.PROP_RHINO]) == bytes(keep[store.PROP_RHINO])
+          and store.unbuilt_info(got) == store.unbuilt_info(keep))
+
 # --- Rhino's own files (optional) ------------------------------------------------------------
 ex = os.path.join(ROOT, "third_party", "opennurbs", "example_files")
 files = sorted(glob.glob(os.path.join(ex, "V[4-8]", "*.3dm")))

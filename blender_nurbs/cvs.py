@@ -113,7 +113,7 @@ def make_cage(context, obj, d=None):
     cage.show_in_front = False
     cage.hide_render = True
     cage[CAGE_OF] = obj.name
-    cage[CAGE_ORIG] = obj[store.PROP_BREP]
+    cage[CAGE_ORIG] = store.brep_text(obj)
     cage["nproto_cage_trimmed"] = 0 if store.is_natural(obj) else 1
     if store.PROP_UNTRIM in obj:
         cage["nproto_cage_orig_untrim"] = obj[store.PROP_UNTRIM]
@@ -219,7 +219,7 @@ class _OriginalBrep:
         self.obj, self.cage = obj, cage
 
     def __enter__(self):
-        self.current = self.obj[store.PROP_BREP]
+        self.current = store.brep_text(self.obj)
         self.obj[store.PROP_BREP] = self.cage[CAGE_ORIG]
 
     def __exit__(self, *exc):

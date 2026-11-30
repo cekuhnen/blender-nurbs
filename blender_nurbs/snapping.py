@@ -1344,6 +1344,8 @@ def collect(objs, cvs_shown=lambda o: False, mesh_elements=None):
         try:
             if o.type == 'CURVE':
                 add_curve(T, o)
+            elif store.is_unbuilt(o):
+                T.mesh(MeshTarget(o))           # not built for snapping: Rhino's mesh snaps as a plain mesh does
             elif store.is_nurbs(o):
                 add_brep(T, o, cvs_shown(o))
                 T.surface(SurfaceTarget(o))

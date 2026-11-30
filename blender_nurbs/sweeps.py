@@ -1517,7 +1517,7 @@ def build_intersect(inputs, p):
 def _world_brep(obj):
     """A world-space copy of an object's brep (in-process: read-only kernel ops)."""
     sm, _ = _k()
-    b = store.brep_from_text(obj[store.PROP_BREP])
+    b = store.brep_from_text(store.brep_text(obj))
     M = geom.world_matrix(obj)
     loc, rot, scale = M.decompose()
     if any(abs(s - 1.0) > 1e-12 for s in scale):

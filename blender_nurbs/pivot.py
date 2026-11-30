@@ -62,6 +62,9 @@ def apply(obj, A):
     """obj's mesh was moved by A (local space, 4x4) with the object staying in
     place: move its B-rep (and the texts it keeps for Untrim / its history
     base) the same way, and its feature's placement."""
+    if store.is_unbuilt(obj):
+        _apply_unbuilt(obj, A)
+        return
     from . import features
     hist = features.has_history(obj)
     C = features.placement(obj)
@@ -80,7 +83,7 @@ def apply(obj, A):
             texts[k] = _transform_text(obj[k], A)        # all of them first: a failure changes nothing
     for k, t in texts.items():
         obj[k] = t
-    brep = store.brep_from_text(obj[store.PROP_BREP])
+    brep = store.brep_from_text(store.brep_text(obj))
     obj[store.PROP_REV] = store._new_rev(obj)
     obj[store.PROP_DISP] = json.dumps(store._display_data(brep))
     store._cache[obj.session_uid] = (obj[store.PROP_REV], brep)
@@ -95,6 +98,24 @@ def apply(obj, A):
     if hist and built:
         obj[features.PROP_KEY] = features.build_key(obj)    # what it holds is still what a rebuild gives
     remember(obj)                                              # (the mesh Blender moved shows it already)
+
+
+def _apply_unbuilt(obj, A):
+    """apply() for a body that waits to be built: the move is kept for the build (rhino_import.build_body), and
+    Rhino's edges and nets drawn meanwhile move now."""
+    raw = obj.get(store.PROP_RHINO_XF)
+    X = np.array(json.loads(raw), float).reshape(4, 4) if raw else np.eye(4)
+    obj[store.PROP_RHINO_XF] = json.dumps((A @ X).ravel().tolist())
+
+    def moved(P):
+        P = np.asarray(P, float).reshape(-1, 3)
+        return (P @ A[:3, :3].T + A[:3, 3]).tolist()
+
+    d = store.draw_display(obj)
+    obj[store.PROP_DISP] = json.dumps({**d, "edges": [moved(pl) for pl in d.get("edges", [])],
+                                       "nets": [{**n, "p": moved(n["p"])} for n in d.get("nets", [])]})
+    obj[store.PROP_REV] = store._new_rev(obj)
+    remember(obj)
 
 
 def check(obj):

@@ -22,7 +22,9 @@
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -449,10 +451,170 @@ py::object saved_mesh(const ON_Geometry* g)
     return d;
 }
 
-// kind + geometry dict of a model object; ("other", class name) when not read
-void geometry_entry(const ON_Geometry* g, py::dict& o)
+// An object as openNURBS bytes, as rhino3dm encodes one (an 8-byte header: the archive's 3dm and openNURBS
+// versions), without render or analysis meshes. The add-on keeps a body this way until a tool needs it, and
+// writes one that was never built back unchanged.
+py::bytes object_bytes(const ON_Object& obj)
+{
+    const int version = ON_BinaryArchive::CurrentArchiveVersion();
+    ON_Write3dmBufferArchive ar(0, 0, version, ON::Version());
+    ar.EnableSave3dmRenderMeshes(0xFFFFFFFFu, false);
+    ar.EnableSave3dmAnalysisMeshes(0xFFFFFFFFu, false);
+    if (!ar.WriteObject(obj))
+        throw std::runtime_error("could not write the object to memory");
+    const std::int32_t v = version;
+    const std::uint32_t on = ON::Version();
+    std::string out(8 + ar.SizeOfArchive(), '\0');
+    std::memcpy(&out[0], &v, 4);
+    std::memcpy(&out[4], &on, 4);
+    std::memcpy(&out[8], ar.Buffer(), ar.SizeOfArchive());
+    return py::bytes(out);
+}
+
+std::unique_ptr<ON_Object> object_from_bytes(const std::string& s)
+{
+    if (s.size() < 8)
+        throw std::invalid_argument("not an object's openNURBS bytes");
+    std::int32_t v = 0;
+    std::uint32_t on = 0;
+    std::memcpy(&v, s.data(), 4);
+    std::memcpy(&on, s.data() + 4, 4);
+    ON_Read3dmBufferArchive ar(s.size() - 8, s.data() + 8, false, v, on);
+    ON_Object* p = nullptr;
+    if (ar.ReadObject(&p) != 1 || p == nullptr)
+    {
+        delete p;
+        throw std::runtime_error("could not read the object's openNURBS bytes");
+    }
+    return std::unique_ptr<ON_Object>(p);
+}
+
+// A brep's edges as polylines, for drawing only: {"points": (n, 3), "counts": (edges,)}. A degree-1 edge is
+// its control points (exact); others 40 even samples plus their corners (knots of full multiplicity).
+py::dict edge_lines(const ON_Brep& b)
+{
+    std::vector<double> P;
+    py::array_t<int> counts(b.m_E.Count());
+    auto cr = counts.mutable_unchecked<1>();
+    for (int ei = 0; ei < b.m_E.Count(); ++ei)
+    {
+        const size_t before = P.size();
+        ON_NurbsCurve nc;
+        if (b.m_E[ei].GetNurbForm(nc) && nc.m_order >= 2)
+        {
+            auto put = [&](const ON_3dPoint& p) { P.push_back(p.x); P.push_back(p.y); P.push_back(p.z); };
+            if (nc.m_order == 2)
+                for (int i = 0; i < nc.m_cv_count; ++i)
+                {
+                    ON_3dPoint p;
+                    nc.GetCV(i, p);
+                    put(p);
+                }
+            else
+            {
+                const ON_Interval dom = nc.Domain();
+                std::vector<double> ts;
+                for (int i = 0; i < 40; ++i)
+                    ts.push_back(dom.ParameterAt(i / 39.0));
+                const int deg = nc.m_order - 1;
+                for (int i = 0; i < nc.KnotCount();)
+                {
+                    const int m = nc.KnotMultiplicity(i);
+                    const double t = nc.m_knot[i];
+                    if (m >= deg && t > dom[0] && t < dom[1])
+                        ts.push_back(t);
+                    i += std::max(m, 1);
+                }
+                std::sort(ts.begin(), ts.end());
+                for (double t : ts)
+                    put(nc.PointAt(t));
+            }
+        }
+        cr(ei) = (int)((P.size() - before) / 3);
+    }
+    py::array_t<double> pts({(py::ssize_t)(P.size() / 3), (py::ssize_t)3});
+    if (!P.empty())
+        std::memcpy(pts.mutable_data(), P.data(), P.size() * sizeof(double));
+    py::dict d;
+    d["points"] = pts;
+    d["counts"] = counts;
+    return d;
+}
+
+// Each face's control net, for drawing only: [{"nu", "nv", "f", "p": (nu * nv, 3)}], u-major.
+py::list face_nets(const ON_Brep& b)
+{
+    py::list nets;
+    for (int fi = 0; fi < b.m_F.Count(); ++fi)
+    {
+        const int si = b.m_F[fi].m_si;
+        const ON_Surface* s = si >= 0 && si < b.m_S.Count() ? b.m_S[si] : nullptr;
+        ON_NurbsSurface ns;
+        if (s == nullptr || !s->GetNurbForm(ns))
+            continue;
+        const int nu = ns.CVCount(0), nv = ns.CVCount(1);
+        py::array_t<double> p({(py::ssize_t)nu * nv, (py::ssize_t)3});
+        auto r = p.mutable_unchecked<2>();
+        for (int i = 0; i < nu; ++i)
+            for (int j = 0; j < nv; ++j)
+            {
+                ON_3dPoint q;
+                ns.GetCV(i, j, q);
+                r(i * nv + j, 0) = q.x;
+                r(i * nv + j, 1) = q.y;
+                r(i * nv + j, 2) = q.z;
+            }
+        py::dict d;
+        d["nu"] = nu;
+        d["nv"] = nv;
+        d["f"] = fi;
+        d["p"] = p;
+        nets.append(d);
+    }
+    return nets;
+}
+
+// A brep or extrusion kept as Rhino wrote it, to be built when a tool needs it: its bytes, Rhino's saved
+// mesh, its edges and control nets for drawing, and what the import and the sidebar say about it. Not for a
+// body without a saved mesh (it has to be meshed, so it is built at once) or one with no brep form.
+bool lazy_entry(const ON_Geometry* g, py::dict& o)
+{
+    if (ON_Brep::Cast(g) == nullptr && ON_Extrusion::Cast(g) == nullptr)
+        return false;
+    py::object mesh = saved_mesh(g);
+    if (mesh.is_none())
+        return false;
+    const ON_Brep* b = ON_Brep::Cast(g);
+    std::unique_ptr<ON_Brep> form;
+    if (b == nullptr)
+    {
+        form.reset(g->BrepForm(nullptr));
+        b = form.get();
+    }
+    if (b == nullptr)
+        return false;
+    py::dict d;
+    d["lazy"] = true;
+    d["on_bytes"] = object_bytes(*g);
+    d["saved_mesh"] = mesh;
+    d["face_count"] = b->m_F.Count();
+    d["edge_count"] = b->m_E.Count();
+    d["solid"] = b->IsSolid();
+    d["natural"] = b->m_F.Count() == 1 && b->FaceIsSurface(0);      // a surface: one untrimmed face
+    d["edge_lines"] = edge_lines(*b);
+    d["nets"] = face_nets(*b);
+    o["kind"] = "brep";
+    o["geometry"] = d;
+    return true;
+}
+
+// kind + geometry dict of a model object; ("other", class name) when not read. lazy: breps and extrusions
+// with a saved mesh as lazy_entry gives them.
+void geometry_entry(const ON_Geometry* g, py::dict& o, bool lazy = false)
 {
     o["class"] = std::string(g->ClassId()->ClassName());
+    if (lazy && lazy_entry(g, o))
+        return;
     if (const ON_Brep* b = ON_Brep::Cast(g))
     {
         o["kind"] = "brep";
@@ -690,7 +852,7 @@ struct GroupKey
     }
 };
 
-py::dict read_3dm(const std::string& path, bool group_instances)
+py::dict read_3dm(const std::string& path, bool group_instances, bool lazy_breps)
 {
     FileKey key;
     std::unique_ptr<ONX_Model> owned = load_model(path, key);
@@ -808,7 +970,7 @@ py::dict read_3dm(const std::string& path, bool group_instances)
                 continue;
             }
             py::dict o;
-            geometry_entry(g, o);
+            geometry_entry(g, o, lazy_breps);
             if (a != nullptr)
             {
                 o["id"] = id_str(a->m_uuid);
@@ -1231,6 +1393,56 @@ py::dict write_3dm(const std::string& path, py::dict data, int version)
                     r->m_xform.m_xform[i][j] = rows.at(i).at(j);
             geom = r;
         }
+        else if (kind == "rhino")
+        {
+            // a body as Rhino wrote it (read with lazy_breps, never built): {"bytes", "xform": 4 x 4 rows}
+            py::dict g = o["geometry"].cast<py::dict>();
+            std::unique_ptr<ON_Object> p = object_from_bytes(std::string(g["bytes"].cast<py::bytes>()));
+            ON_Geometry* gg = ON_Geometry::Cast(p.get());
+            if (gg == nullptr)
+                throw std::invalid_argument("the bytes hold no geometry");
+            ON_Xform x(1.0);
+            if (g.contains("xform"))
+            {
+                auto rows = g["xform"].cast<std::vector<std::vector<double>>>();
+                for (int i = 0; i < 4; ++i)
+                    for (int j = 0; j < 4; ++j)
+                        x.m_xform[i][j] = rows.at(i).at(j);
+            }
+            // a mirroring transform turns the body over as well (openNURBS keeps each face's side, so a
+            // mirrored solid would face inwards): as the add-on's own bodies are turned (pivot, flip_text)
+            const bool mirror = x.Determinant() < 0.0;
+            if (mirror && ON_Brep::Cast(gg) == nullptr)
+            {
+                ON_Brep* b = gg->BrepForm(nullptr);
+                if (b == nullptr)
+                    throw std::runtime_error("could not mirror a body");
+                p.reset(b);
+                gg = b;
+            }
+            if (!x.IsIdentity() && !gg->Transform(x))
+            {
+                // an extrusion that cannot take this transform (a shear, say): its brep can
+                ON_Brep* b = gg->BrepForm(nullptr);
+                if (b == nullptr || !b->Transform(x))
+                {
+                    delete b;
+                    throw std::runtime_error("could not move a body to the file's place and units");
+                }
+                p.reset(b);
+                gg = b;
+            }
+            if (mirror)
+                ON_Brep::Cast(gg)->Flip();
+            if (const ON_Brep* b = ON_Brep::Cast(gg))
+            {
+                ON_wString s;
+                ON_TextLog tl(s);
+                if (!b->IsValid(&tl))
+                    log = text_of(s);
+            }
+            geom = p.release();
+        }
         else
             throw std::invalid_argument("unknown object kind: " + kind);
         if (!log.empty())
@@ -1411,11 +1623,29 @@ void bind_3dm(py::module_& ext)
             "A .3dm file's units, tolerance, object counts by kind, brep face count, layer and block counts and "
             "the overall box of its objects (block instances placed), without converting any geometry.");
     ext.def("read_3dm", &read_3dm, py::arg("path"), py::arg("group_instances") = false,
+            py::arg("lazy_breps") = false,
             "Read a Rhino .3dm file: settings, layers, materials, block definitions and objects as plain data "
             "(breps as topology tables with clamped NURBS geometry; points and mesh data as numpy arrays), and "
             "the overall box (bbox). group_instances: plain block instances (no name, no user strings, shown) "
             "come as instance_groups, one (N, 4, 4) array of transforms per layer, block, colour and material. "
-            "Takes the model peek_3dm kept for this file instead of reading it again.");
+            "lazy_breps: a brep or extrusion with a saved render mesh comes as {lazy, on_bytes, saved_mesh, "
+            "face_count, edge_count, solid, natural, edge_lines, nets} instead of its topology tables (rhino_body turns "
+            "the bytes into those). Takes the model peek_3dm kept for this file instead of reading it again.");
+    ext.def("rhino_body",
+            [](py::bytes b) {
+                std::unique_ptr<ON_Object> p = object_from_bytes(std::string(b));
+                const ON_Geometry* g = ON_Geometry::Cast(p.get());
+                if (g == nullptr)
+                    throw std::invalid_argument("the bytes hold no geometry");
+                py::dict o;
+                geometry_entry(g, o);
+                if (o["kind"].cast<std::string>() != "brep")
+                    throw std::invalid_argument("the bytes hold no brep or extrusion");
+                py::dict d = o["geometry"];         // (a dict, not an accessor into o, which ends here)
+                return d;
+            },
+            py::arg("on_bytes"),
+            "The brep data (as read_3dm gives a brep) of a body read with lazy_breps, from its on_bytes.");
     ext.def("forget_3dm", &forget_3dm, "Free the model peek_3dm kept.");
     ext.def("write_3dm", &write_3dm, py::arg("path"), py::arg("data"), py::arg("version") = 0,
             "Write plain data (settings, layers, block definitions, objects: brep / curve / mesh / instance) as a Rhino .3dm file. version 0 is "

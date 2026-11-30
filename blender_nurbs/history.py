@@ -48,14 +48,19 @@ def _on_depsgraph(scene, depsgraph):
     if s is None or not s.construction_history or not s.live_update:
         return
     changed = set()
+    curves = set()
     for u in depsgraph.updates:
         idb = u.id
         if isinstance(idb, bpy.types.Object) and (u.is_updated_geometry or u.is_updated_transform):
             changed.add(idb.original.name)
         elif isinstance(idb, bpy.types.Curve):
-            for o in scene.objects:
-                if o.data == idb.original:
-                    changed.add(o.name)
+            curves.add(idb.original.as_pointer())
+    if curves:
+        # the objects of the changed curves, in one pass over the scene (one pass per curve took 18 s after a
+        # .3dm import of 17,000 curves)
+        for o in scene.objects:
+            if o.type == 'CURVE' and o.data is not None and o.data.as_pointer() in curves:
+                changed.add(o.name)
     changed -= _just_built
     _just_built.clear()
     if not changed:

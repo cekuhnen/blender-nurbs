@@ -650,7 +650,7 @@ def _trimmed(obj, cuts_u, cuts_v):
     """detach_trimmed() of obj as [None | ("T" | "N", brep text)], cached."""
     import hashlib
     sm, ext = _k()
-    key = hashlib.sha1((obj.get(store.PROP_BREP, "") + json.dumps([list(cuts_u), list(cuts_v)])).encode()).hexdigest()
+    key = hashlib.sha1((store.brep_key(obj) + json.dumps([list(cuts_u), list(cuts_v)])).encode()).hexdigest()
     hit = _trim_cache.get(key)
     if hit is None:
         hit = []

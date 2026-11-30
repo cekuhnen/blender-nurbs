@@ -339,7 +339,7 @@ class NPROTO_OT_remove_fillets(_FacePicking, bpy.types.Operator):
             except jobs.JobError as exc:
                 self.report({'ERROR'}, f"Remove Fillets on {o.name}: {exc}")
                 continue
-            pre = o[store.PROP_BREP]
+            pre = store.brep_text(o)
             if not hist and features.has_history(o):
                 features.clear_history(o)
                 self.report({'INFO'}, f"{o.name}: construction history removed")
