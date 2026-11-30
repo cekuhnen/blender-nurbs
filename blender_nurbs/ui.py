@@ -620,8 +620,9 @@ class VIEW3D_PT_nproto_active(_SidePanel, bpy.types.Panel):
         if obj is None:
             return False
         from . import feature_ui as _fui
+        from . import instancer as _inst
         return (store.is_nurbs(obj) or (obj.type == 'CURVE' and len(obj.data.splines) > 0)
-                or _fui.shows_feature(obj, context))
+                or _fui.shows_feature(obj, context) or _inst.is_instancer(obj))
 
     def draw(self, context):
         lay = self.layout
@@ -652,6 +653,9 @@ class VIEW3D_PT_nproto_active(_SidePanel, bpy.types.Panel):
         if obj is not None and obj.type == 'CURVE':
             from .curvetools import draw_curve_info
             draw_curve_info(lay, context, obj)
+        from . import instancer as _inst
+        if _inst.is_instancer(obj):
+            _inst.draw_panel(lay, obj)
         if store.is_nurbs(obj):
             box = lay.box()
             brep = store.get_brep(obj)

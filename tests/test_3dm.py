@@ -10,6 +10,7 @@ imports and re-exports those."""
 import glob, gzip, json, math, os, sys, tempfile, time
 import bpy
 import numpy as np
+from mathutils import Matrix
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -444,6 +445,158 @@ st = rx.export_3dm(ctx, os.path.join(TMP, "many.3dm"), rx.export_objects(ctx), u
 t_exp = time.perf_counter() - t0
 check(f"{N} block instances: scene update and export each under 6 s", st["instances"] == N and t_upd < 6.0
       and t_exp < 6.0, f"update {t_upd:.1f} s, export {t_exp:.1f} s")
+
+# --- block instancers: many instances of one block on a layer as ONE object (instancer.py) ------------
+from blender_nurbs import instancer as inst
+rng = np.random.default_rng(7)
+
+def random_xforms(n, spread=3.0):
+    """n affine transforms like a particle export's: rotation x non-uniform scale + translation."""
+    q = rng.normal(size=(n, 4)); q /= np.linalg.norm(q, axis=1, keepdims=True)
+    w, x, y, z = q.T
+    R = np.stack([np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], -1),
+                  np.stack([2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], -1),
+                  np.stack([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], -1)], 1)
+    M = np.zeros((n, 4, 4))
+    M[:, :3, :3] = R * rng.uniform(0.05, 0.3, size=(n, 1, 3))
+    M[:, :3, 3] = rng.uniform(-spread, spread, size=(n, 3))
+    M[:, 3, 3] = 1.0
+    return M
+
+def placed(pred):
+    """World matrices of the evaluated collection instances whose instancer passes pred, in a fixed order."""
+    dg = ctx.evaluated_depsgraph_get()
+    W = np.array([np.array(i.matrix_world) for i in dg.object_instances
+                  if i.is_instance and i.parent is not None and pred(i.parent.original)])
+    return W[np.lexsort(np.round(W[:, :3, 3], 4).T)] if len(W) else W
+
+def f32(M):
+    return M.astype(np.float32).astype(float)
+
+clear()
+blk = bpy.data.collections.new("particle")
+blk.objects.link(bpy.data.objects.new("cube", me))
+other = bpy.data.collections.new("other")
+other.objects.link(bpy.data.objects.new("cube2", me))
+lay = bpy.data.collections.new("Particles")
+ctx.scene.collection.children.link(lay)
+N = ri.AUTO_MIN + 500
+M = random_xforms(N)
+big = inst.make("particles", blk, M, lay)
+small = []
+for X in random_xforms(3):                       # a few instances of another block: stay single objects
+    e = bpy.data.objects.new("o", None)
+    e.instance_type, e.instance_collection, e.matrix_world = 'COLLECTION', other, Matrix(X.tolist())
+    lay.objects.link(e)
+    small.append(e)
+ctx.view_layer.update()
+check("instancer: its evaluated instances sit exactly at its transforms",
+      np.abs(placed(inst.is_instancer) - f32(M)[np.lexsort(np.round(f32(M)[:, :3, 3], 4).T)]).max() < 1e-6)
+p = os.path.join(TMP, "instancer.3dm")
+st = rx.export_3dm(ctx, p, rx.export_objects(ctx), unit="MM")
+m = ri.read_3dm(p)
+got = sorted(len([o for o in m["objects"] if o["kind"] == "instance" and o["geometry"]["definition"] == d["id"]])
+             for d in m["definitions"])
+check("export: an instancer's instances are Rhino block instances of one block", st["instances"] == N + 3
+      and st["blocks"] == 2 and got == [3, N] and not st["failed"], f"{st['instances']} {got} {st['failed'][:1]}")
+clear()
+objs, rep = ri.import_into_scene(ctx, p)
+ins = [o for o in bpy.data.objects if inst.is_instancer(o)]
+sep = [o for o in bpy.data.objects if o.instance_type == 'COLLECTION']
+check(f"import (Auto): over {ri.AUTO_MIN} instances of a block on a layer -> one instancer, 3 -> 3 objects",
+      len(ins) == 1 and inst.count(ins[0]) == N and len(sep) == 3 and rep["instances"] == N + 3
+      and len(bpy.data.objects) < 20, f"{len(ins)} {len(sep)} {rep['instances']}")
+if ins:
+    gotm = np.array(ins[0].matrix_world, float)[None] @ inst.matrices(ins[0])
+    want = f32(M)                                 # out in millimetres and back in metres
+    k1, k2 = np.lexsort(np.round(want[:, :3, 3], 4).T), np.lexsort(np.round(gotm[:, :3, 3], 4).T)
+    check("round trip: every instance's transform back as it was", np.abs(want[k1] - gotm[k2]).max() < 1e-5,
+          f"{np.abs(want[k1] - gotm[k2]).max():.1e}")
+    ctx.view_layer.update()
+    A = placed(inst.is_instancer)
+    clear()
+    ri.import_into_scene(ctx, p, block_instances='SEPARATE')
+    ctx.view_layer.update()
+    B = placed(lambda o: o.instance_type == 'COLLECTION' and o.instance_collection.name.startswith("particle"))
+    check("an instancer places its block exactly where separate objects do",
+          A.shape == B.shape and np.abs(A - B).max() < 1e-6, f"{A.shape} {B.shape}")
+    check("Separate Objects: one object per instance",
+          sum(1 for o in bpy.data.objects if o.instance_type == 'COLLECTION') == N + 3)
+clear()
+ri.import_into_scene(ctx, p, block_instances='ONE_OBJECT')
+check("One Object per Block: the 3 instances of the other block are one instancer too",
+      sorted(inst.count(o) for o in bpy.data.objects if inst.is_instancer(o)) == [3, N])
+
+# hidden layer, mixed scene, Separate Instances, points in the viewport
+clear()
+blk = bpy.data.collections.new("particle")
+blk.objects.link(bpy.data.objects.new("cube", me))
+lay, hid = bpy.data.collections.new("Shown"), bpy.data.collections.new("Hidden")
+for c in (lay, hid):
+    ctx.scene.collection.children.link(c)
+hid.hide_viewport = True
+M1, M2 = random_xforms(ri.AUTO_MIN + 10), random_xforms(ri.AUTO_MIN + 20)
+inst.make("a", blk, M1, lay)
+inst.make("b", blk, M2, hid)
+e = bpy.data.objects.new("single", None)
+e.instance_type, e.instance_collection = 'COLLECTION', blk
+lay.objects.link(e)
+ctx.view_layer.update()
+p = os.path.join(TMP, "instancer_hidden.3dm")
+st = rx.export_3dm(ctx, p, rx.export_objects(ctx), unit="MM")
+check("mixed scene: two instancers and a single instance of one block -> one block, all instances",
+      st["blocks"] == 1 and st["instances"] == len(M1) + len(M2) + 1, f"{st['blocks']} {st['instances']}")
+clear()
+ri.import_into_scene(ctx, p)
+hidden = [o for o in bpy.data.objects if inst.is_instancer(o) and any(c.hide_viewport for c in o.users_collection)]
+check("an instancer on a hidden layer comes back on a hidden layer",
+      len(hidden) == 1 and inst.count(hidden[0]) == len(M2))
+shown = next(o for o in bpy.data.objects if inst.is_instancer(o) and o not in hidden)
+inst.set_input(shown, inst.IN_POINTS, True)
+ctx.view_layer.update()
+n_inst = sum(1 for i in ctx.evaluated_depsgraph_get().object_instances if i.is_instance and i.parent
+             and i.parent.original == shown and i.object.type != 'POINTCLOUD')      # (the points are one)
+check("Points in Viewport: the viewport shows points, no block instances", n_inst == 0, f"{n_inst} instances")
+inst.set_input(shown, inst.IN_POINTS, False)
+W0 = np.array(shown.matrix_world, float)[None] @ inst.matrices(shown)
+blockname = inst.block_of(shown).name
+made = inst.separate(shown)
+W1 = np.array([np.array(o.matrix_world) for o in made])
+check("Separate Instances: one collection instance per instance, each where it was",
+      len(made) == len(W0) and all(o.instance_collection.name == blockname for o in made)
+      and np.abs(W0 - W1).max() < 1e-6 and sum(1 for o in bpy.data.objects if inst.is_instancer(o)) == 1)
+
+# n-gons: written as their triangles, triangles and quads as they are
+clear()
+ng_me = bpy.data.meshes.new("ngon")
+ng_me.from_pydata([(0, 0, 0), (1, 0, 0), (1.5, 1, 0), (0.5, 1.6, 0), (-0.5, 1, 0), (2, 0, 0), (2, 1, 0)], [],
+                  [(0, 1, 2, 3, 4), (1, 5, 6, 2), (2, 6, 3)])
+ctx.scene.collection.objects.link(bpy.data.objects.new("ngon", ng_me))
+ctx.view_layer.update()
+p = os.path.join(TMP, "ngon.3dm")
+rx.export_3dm(ctx, p, rx.export_objects(ctx), unit="MM", meshes=True)
+mm = next(o for o in ri.read_3dm(p)["objects"] if o["kind"] == "mesh")["geometry"]
+check("mesh export: a pentagon as 3 triangles, a quad and a triangle as they are",
+      len(mm["vertices"]) == 7 and len(mm["faces"]) == 5, str(mm["faces"]))
+
+# many instances: import and export stay quick
+clear()
+blk = bpy.data.collections.new("particle")
+blk.objects.link(bpy.data.objects.new("cube", me))
+N = 300000
+big = inst.make("many", blk, random_xforms(N, 20.0), ctx.scene.collection)
+ctx.view_layer.update()
+t0 = time.perf_counter()
+st = rx.export_3dm(ctx, os.path.join(TMP, "many_inst.3dm"), rx.export_objects(ctx), unit="MM")
+t_exp = time.perf_counter() - t0
+clear()
+t0 = time.perf_counter()
+objs, rep = ri.import_into_scene(ctx, os.path.join(TMP, "many_inst.3dm"))
+ctx.view_layer.update()
+t_imp = time.perf_counter() - t0
+check(f"{N} instances: export and import (with the first scene update) each under 15 s",
+      st["instances"] == N and rep["instances"] == N and t_exp < 15.0 and t_imp < 15.0,
+      f"export {t_exp:.1f} s, import {t_imp:.1f} s")
 
 check("file tolerance rounded up to 1, 2 or 5 x 10^k",
       [rx._nice_up(x) for x in (0.001, 0.0403, 0.0021)] == [0.001, 0.05, 0.005])

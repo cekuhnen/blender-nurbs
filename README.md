@@ -158,7 +158,8 @@ Open and save Rhino's own files: **File → Import / Export → NURBS (.3dm)**, 
 - **Import:** Rhino 4 to 8 files. Polysurfaces and solids as exact trimmed NURBS on Rhino's own trim curves,
   closed ones as closed solids; untrimmed surfaces as natural surfaces (Edit CVs and every surface tool work on
   them); extrusions; curves with their CVs; meshes; SubD as Subdivision cages ready for SubD to BREP; layers as
-  nested collections, blocks as collection instances, names, colours and units
+  nested collections, blocks as collection instances (many instances of one block as one fast object: a
+  700,000-instance particle export opens in seconds), names, colours and units
 - **Export:** NURBS objects as Rhino breps with their full topology and the kernel's own trims (poles, seams,
   reversed faces, measured edge tolerances), each checked valid by openNURBS as it is written; curves, meshes;
   collections as layers (hidden ones hidden), collection instances as blocks (tens of thousands in seconds); for

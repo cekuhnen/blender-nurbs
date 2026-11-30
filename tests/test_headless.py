@@ -5285,6 +5285,7 @@ _not_tools = {"add_primitive", "cvs_cancel", "cvs_done", "click_continuity", "cy
               "repick_step", "repick_finish",    # Re-pick: an open history step's button, Apply / Cancel
               "move", "rotate", "scale", "transform_hold",   # by Points: hold G / R / S (movetool keymap), no button
               "align_parts",    # Align Parts: Object > Transform and the NURBS Proto menu
+              "separate_instances",   # Separate Instances: a block instancer's box (Active Object) and context menu
               "measure_copy",   # Copy Measurements: the Analyze panel's Selection box
               "measure_pin_remove", "measure_pin_clear", "measure_pin_copy", "measure_pin_selection", "measure_pin_comb",   # Analyze > Measurements
               "measure_to_field",                                                 # a number field's right-click menu

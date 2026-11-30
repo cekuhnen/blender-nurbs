@@ -1108,6 +1108,11 @@ Rhino's own file format, read and written with McNeel's openNURBS (compiled into
 * **SubD** objects come in as their control net with a **Subdivision Surface** modifier, creased edges at crease 1.0 and corners kept: ready for **SubD to BREP**.
 * **Points and point clouds** become vertex-only meshes.
 * **Layers** become collections, nested as the layers are; hidden layers are hidden. **Blocks:** each block definition becomes a collection of its own (not in the scene), placed by collection-instance empties with the block's transform.
+* **Block instancers:** many instances of one block on one layer (a particle export holds tens or hundreds of thousands) become **one** object, a block instancer, instead of one object each. It places the block at every instance's exact transform, draws and renders as the separate objects would, and keeps a file with 700,000 instances quick to open and to turn in the viewport. **Block Instances** (Include) chooses: **Auto** (one instancer when a layer holds more than 1,000 instances of a block, else one object each), **One Object per Block**, or **Separate Objects**. Instances with a name or user strings of their own stay separate under Auto, unless they belong to a group that large.
+  * **In the sidebar** (Active Object), a block instancer shows its block and how many instances it places. **Points in Viewport** shows each instance as a point in the viewport (renders still show the block), for files so large that the view gets slow; **Point Size** sets their size.
+  * **Separate Instances** (sidebar, and the object's right-click menu) turns an instancer into one collection instance per instance, to move single ones by hand. It asks first above 20,000.
+  * Snapping ignores instancers, as it ignores collection-instance empties.
+* **Reading once:** the import options read the file to show its summary; the import then uses what they read instead of reading the file again (kept for ten minutes).
 * **Attributes:** object names; the object's (or its layer's) display colour as the viewport colour; its material's diffuse colour as a material; user strings as the custom property `rhino_user_strings`.
 * **Units:** the file's unit system (millimetres, inches, metres...) is converted to the scene's, with an optional extra **Scale**. Faces are built and sewn in millimetres (the kernel's tolerances suit part-sized numbers) and scaled at the end.
 * **Not read:** annotations (text, dimensions, leaders), hatches, lights, render meshes, history. They are counted in the report.
@@ -1128,7 +1133,8 @@ Rhino's own file format, read and written with McNeel's openNURBS (compiled into
 * **Points:** meshes of vertices only (how Rhino points come in) are written as points, or a point cloud.
 * **Meshes** (option): plain mesh objects with their modifiers applied, quads and triangles (n-gons split). Meshes inside blocks are always written, so a block of a mesh is never empty.
 * **Collections** become layers, nested as the collections are. A hidden collection (its monitor icon, or its eye in the view layer) becomes a hidden layer, and comes back as a hidden collection. Each object's viewport display colour (or, while it is the default white, its material's) is its Rhino colour.
-* **Large scenes:** tens of thousands of block instances (a particle export, for example) export in seconds.
+* **Large scenes:** hundreds of thousands of block instances (a particle export, for example) and meshes of millions of vertices export in seconds. Meshes are written in single precision, as Blender keeps them.
+* **Block instancers** are written as Rhino block instances again, one per instance, of the instancer's block: a particle export goes to Blender and back unchanged.
 * **Units:** the scene's length unit, or millimetres, centimetres, metres, inches or feet. The model's absolute tolerance is 1 µm, or the largest edge tolerance when that is more, rounded up to 1, 2 or 5 times a power of ten.
 * **Blocks** (on by default): each collection instance becomes a Rhino block instance with the empty's transform, and each instanced collection one block definition, its objects placed about the collection's **instance offset** (the block's origin), nested instances as nested blocks. Read back, they are collection instances again, placed exactly.
 * **Not written:** construction history, materials, SubD.

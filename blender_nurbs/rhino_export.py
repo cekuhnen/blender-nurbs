@@ -21,7 +21,7 @@ import os
 
 import numpy as np
 
-from . import geom, store
+from . import geom, instancer, store
 
 # Rhino length units (ON::LengthUnitSystem) and metres per unit
 UNITS = {"MM": (2, 0.001), "CM": (3, 0.01), "M": (4, 1.0), "IN": (8, 0.0254), "FT": (9, 0.3048)}
@@ -668,24 +668,51 @@ def export_objects(context, selected_only=False):
     if selected_only:
         return [o for o in context.selected_objects if o.visible_get()]
     vl = context.view_layer
-    return [o for o in vl.objects if not o.hide_viewport and not o.hide_get(view_layer=vl)]
+    # (right after objects are removed, before the view layer syncs, the list can hold None)
+    return [o for o in vl.objects if o is not None and not o.hide_viewport and not o.hide_get(view_layer=vl)]
+
+
+def _vertex_array(me):
+    co = np.empty(len(me.vertices) * 3, np.float32)      # as the mesh stores them: one copy, not item by item
+    me.vertices.foreach_get("co", co)
+    return co.reshape(-1, 3).astype(float)
 
 
 def _mesh_data(obj, depsgraph, A, t):
+    """Vertices (in file space) and faces: triangles and quads as they are, n-gons as their triangles."""
     ev = obj.evaluated_get(depsgraph)
     me = ev.to_mesh()
     try:
-        V = [tuple(map(float, A @ np.array(v.co) + t)) for v in me.vertices]
-        Fs = []
-        me.calc_loop_triangles()
-        tris_of = {}
-        for lt in me.loop_triangles:
-            tris_of.setdefault(lt.polygon_index, []).append(tuple(lt.vertices))
-        for p in me.polygons:
-            if len(p.vertices) in (3, 4):
-                Fs.append(tuple(p.vertices))
-            else:
-                Fs += tris_of.get(p.index, [])
+        V = np.ascontiguousarray(_vertex_array(me) @ A.T + t)
+        n = len(me.polygons)
+        size, start = np.empty(n, np.int32), np.empty(n, np.int32)
+        me.polygons.foreach_get("loop_total", size)
+        me.polygons.foreach_get("loop_start", start)
+        lv = np.empty(len(me.loops), np.int32)
+        me.loops.foreach_get("vertex_index", lv)
+        if n == 0:
+            Fs = np.zeros((0, 4), np.int32)
+        elif np.all((size == 3) | (size == 4)):
+            # (m, 4), a triangle's 4th index -1
+            Fs = np.full((n, 4), -1, np.int32)
+            k = np.arange(4)[None, :]
+            Fs[:, :] = np.where(k < size[:, None], lv[np.minimum(start[:, None] + k, len(lv) - 1)], -1)
+        else:
+            lv = lv.tolist()
+            me.calc_loop_triangles()
+            nt = len(me.loop_triangles)
+            tv, tp = np.empty(nt * 3, np.int64), np.empty(nt, np.int64)
+            me.loop_triangles.foreach_get("vertices", tv)
+            me.loop_triangles.foreach_get("polygon_index", tp)
+            tris_of = {}
+            for p, tri in zip(tp.tolist(), tv.reshape(-1, 3).tolist()):
+                tris_of.setdefault(p, []).append(tri)
+            Fs = []
+            for i, (s, k) in enumerate(zip(start.tolist(), size.tolist())):
+                if k in (3, 4):
+                    Fs.append(lv[s:s + k])
+                else:
+                    Fs += tris_of.get(i, [])
         return {"vertices": V, "faces": Fs}
     finally:
         ev.to_mesh_clear()
@@ -734,11 +761,13 @@ def export_steps(context, path, objects, unit="MM", version=0, meshes=False, blo
 
     def points_only(o):
         """A mesh of vertices only (how a Rhino point or point cloud comes in): Rhino points."""
-        return (o.type == 'MESH' and not store.is_nurbs(o) and len(o.data.vertices) > 0
-                and len(o.data.edges) == 0 and len(o.data.polygons) == 0)
+        return (o.type == 'MESH' and not store.is_nurbs(o) and not instancer.is_instancer(o)
+                and len(o.data.vertices) > 0 and len(o.data.edges) == 0 and len(o.data.polygons) == 0)
 
     def wanted(o, in_block=False):
         # inside a block, meshes are always written: without them a block of a mesh is empty
+        if instancer.is_instancer(o):
+            return blocks
         return (store.is_nurbs(o) or o.type == 'CURVE' or ((meshes or in_block) and o.type == 'MESH')
                 or points_only(o) or (blocks and _is_block(o)))
 
@@ -785,8 +814,18 @@ def export_steps(context, path, objects, unit="MM", version=0, meshes=False, blo
                     name = o.name if len(o.data.splines) == 1 else f"{o.name}.{i + 1}"
                     out.append({**base, "name": name, "kind": "curve", "geometry": cd})
                     stats["curves"] += 1
+            elif instancer.is_instancer(o):
+                # one Rhino block instance per instance, unnamed (as SpaceMusic writes them)
+                block = instancer.block_of(o)
+                if block is None:
+                    raise ValueError("the block instancer has no block collection")
+                di = define(block)
+                X = np.ascontiguousarray(G[None] @ instancer.matrices(o) @ Sk_inv[None])
+                out.append({"layer": layer, "color": base["color"], "kind": "instances",
+                            "geometry": {"definition": di, "xforms": X}})
+                stats["instances"] += len(X)
             elif points_only(o):
-                P = [tuple(map(float, A @ np.array(v.co) + t)) for v in o.data.vertices]
+                P = np.ascontiguousarray(_vertex_array(o.data) @ A.T + t)
                 out.append({**base, "kind": "points", "geometry": {"points": P}})
                 stats["points"] += 1
             elif o.type == 'MESH':
@@ -835,7 +874,12 @@ def _would_write(context, objs, meshes, blocks):
     """What an export of objs would write, by kind (for the options' summary)."""
     n = {"nurbs": 0, "curves": 0, "meshes": 0, "points": 0, "instances": 0, "left": 0}
     for o in objs:
-        if store.is_nurbs(o):
+        if instancer.is_instancer(o):
+            if blocks:
+                n["instances"] += instancer.count(o)
+            else:
+                n["left"] += 1
+        elif store.is_nurbs(o):
             n["nurbs"] += 1
         elif o.type == 'CURVE':
             n["curves"] += 1

@@ -21,21 +21,23 @@ SubD objects as Subdivision Surface cages, with layers, blocks and units:
   net with a Subdivision Surface modifier, creased edges at crease 1.0: ready
   for SubD to BREP.
 * Layers -- nested collections, hidden layers hidden. Blocks -- one collection
-  per block definition, placed by collection-instance empties. Object names,
-  colours, materials (their diffuse colour) and user strings come along.
+  per block definition, placed by collection-instance empties; many instances
+  of one block on one layer become one block instancer (instancer.py). Object
+  names, colours, materials (their diffuse colour) and user strings come along.
 * Units -- the file's unit system is converted to the scene's.
 
 Faces are built and sewn in millimetres (the kernel's tolerances suit
 part-sized numbers), then each body is scaled to Blender units.
 """
 
+import itertools
 import math
 import os
 import time
 
 import numpy as np
 
-from . import iojobs, store
+from . import instancer, iojobs, store
 
 # --------------------------------------------------------------------------
 # NURBS data (dicts from blender_ext.read_3dm) -> kernel geometry
@@ -363,7 +365,7 @@ def curve_spec(cd, scale):
 # Reading a file
 # --------------------------------------------------------------------------
 
-def read_3dm(path):
+def read_3dm(path, group_instances=False):
     from .kernel import load
     sm = load()
     if sm is None:
@@ -371,11 +373,14 @@ def read_3dm(path):
     if not hasattr(sm.blender_ext, "read_3dm"):
         raise RuntimeError("the kernel loaded in this Blender session is older than the add-on (no .3dm support): "
                            "restart Blender to load the updated kernel")
-    return sm.blender_ext.read_3dm(path)
+    try:
+        return sm.blender_ext.read_3dm(path, group_instances=group_instances)
+    except TypeError:                    # a kernel from before instance groups: one dict per instance
+        return sm.blender_ext.read_3dm(path)
 
 
 import bpy  # noqa: E402
-from bpy.props import BoolProperty, FloatProperty, StringProperty  # noqa: E402
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty  # noqa: E402
 from bpy_extras.io_utils import ImportHelper  # noqa: E402
 from mathutils import Matrix  # noqa: E402
 
@@ -440,11 +445,45 @@ class _Scene:
             obj["rhino_id"] = o["id"]
 
 
+AUTO_MIN = 1000      # Block Instances "Auto": a layer's instances of one block become one object above this many
+
+
 def import_into_scene(context, path, stitch=True, extra_scale=1.0, layers_as_collections=True,
-                      curves=True, meshes=True, subd=True, blocks=True, progress=None):
-    """Import a .3dm file; returns (objects, report). progress(fraction, text), if given, hears each step."""
+                      curves=True, meshes=True, subd=True, blocks=True, progress=None, block_instances='AUTO'):
+    """Import a .3dm file; returns (objects, report). progress(fraction, text), if given, hears each step.
+    block_instances: 'AUTO', 'ONE_OBJECT' (one instancer per layer and block) or 'SEPARATE' (one object each)."""
     return iojobs.run_sync(import_steps(context, path, stitch, extra_scale, layers_as_collections, curves, meshes,
-                                        subd, blocks), progress)
+                                        subd, blocks, block_instances=block_instances), progress)
+
+
+def _instancer_groups(model, def_coll, def_of, mode):
+    """The instances that become one instancer per layer and block, and the plain ones that stay single
+    objects. The kernel hands plain instances (no name, no user strings, shown) as arrays of transforms
+    ("instance_groups"); others come one dict each. Returns ({(layer, definition id): {"xforms": [(n, 4, 4)
+    arrays], "members": [instance dicts], "color"}}, [instance dicts of the plain ones left single])."""
+    by_key = {}
+    for g in model.get("instance_groups", ()):
+        if g["definition"] in def_coll:
+            e = by_key.setdefault((g["layer"], g["definition"]), {"xforms": [], "members": [], "color": g["color"]})
+            e["xforms"].append(np.asarray(g["xforms"], float))
+    if mode != 'SEPARATE':
+        for o in model["objects"]:
+            if (o["kind"] == "instance" and o.get("id") not in def_of and o.get("visible", True)
+                    and o["geometry"]["definition"] in def_coll):
+                e = by_key.setdefault((o.get("layer", -1), o["geometry"]["definition"]),
+                                      {"xforms": [], "members": [], "color": o.get("color")})
+                e["members"].append(o)
+    least = AUTO_MIN + 1 if mode == 'AUTO' else (1 if mode == 'ONE_OBJECT' else float("inf"))
+    groups, singles = {}, []
+    for (layer, did), e in by_key.items():
+        if sum(len(X) for X in e["xforms"]) + len(e["members"]) >= least:
+            groups[(layer, did)] = e
+            continue
+        for X in e["xforms"]:                 # too few for an instancer: one object each, as before
+            singles += [{"kind": "instance", "geometry": {"definition": did, "xform": x}, "layer": layer,
+                         "color": e["color"], "material": -1, "visible": True, "name": "", "id": None,
+                         "user_strings": {}} for x in X]
+    return groups, singles
 
 
 def _weight(o):
@@ -458,12 +497,12 @@ def _weight(o):
 
 
 def import_steps(context, path, stitch=True, extra_scale=1.0, layers_as_collections=True,
-                 curves=True, meshes=True, subd=True, blocks=True, out=None):
+                 curves=True, meshes=True, subd=True, blocks=True, out=None, block_instances='AUTO'):
     """import_into_scene as a job generator (iojobs): yields its progress, returns (objects, report).
     out, a dict if given, holds "objects" and "report" as they grow: what a stopped import keeps."""
     t0 = time.time()
     yield (0.0, f"Reading {os.path.basename(path)}", True)
-    model = read_3dm(path)
+    model = read_3dm(path, group_instances=blocks and block_instances != 'SEPARATE')
     st = model["settings"]
     mpu = st["meters_per_unit"]
     if not mpu or not math.isfinite(mpu) or mpu <= 0:
@@ -483,10 +522,12 @@ def import_steps(context, path, stitch=True, extra_scale=1.0, layers_as_collecti
               "subd": 0, "instances": 0, "skipped": {}, "reasons": builder.reasons, "seconds": 0.0,
               "units": mpu, "unit_system": st.get("unit_system"), "scale": f, "bbox": None,
               "scene_scale": sc}
-    try:                                                  # the model's size, for the report
-        report["bbox"] = builder.ext.peek_3dm(path)["bbox"]
-    except Exception:
-        pass
+    if "bbox" in model:     # the model's size, for the report
+        report["bbox"] = model["bbox"]
+    else:                   # (a kernel from before read_3dm gave it)
+        d = peek(path)
+        if isinstance(d, dict):
+            report["bbox"] = d["bbox"]
     objs = []
     if out is not None:
         out["objects"], out["report"] = objs, report
@@ -508,8 +549,16 @@ def import_steps(context, path, stitch=True, extra_scale=1.0, layers_as_collecti
         if lc is not None:
             lc.exclude = True
 
-    todo = [o for o in model["objects"] if blocks or not o.get("definition_object")]
+    # many instances of one block on one layer: one instancer object for all of them (instancer.py)
+    groups, singles = _instancer_groups(model, def_coll, def_of, block_instances) if blocks else ({}, [])
+    grouped = {id(o) for e in groups.values() for o in e["members"]}
+    todo = [o for o in model["objects"] if (blocks or not o.get("definition_object")) and id(o) not in grouped]
+    todo += singles
     weights = [_weight(o) for o in todo]
+    for (layer, did), e in groups.items():                # after the block definitions' own objects
+        n = sum(len(X) for X in e["xforms"]) + len(e["members"])
+        todo.append({"kind": "instancer", "layer": layer, "definition": did, "count": n, **e})
+        weights.append(0.2 + n / 50000.0)
     total = sum(weights) or 1.0
     done = 0.0
     for o, w in zip(todo, weights):
@@ -520,7 +569,11 @@ def import_steps(context, path, stitch=True, extra_scale=1.0, layers_as_collecti
         coll = def_of.get(o.get("id")) or S.layer_collection(o.get("layer", -1))
         name = o.get("name") or {"brep": "Polysurface", "curve": "Curve", "mesh": "Mesh", "subd": "SubD",
                                  "instance": "Block", "points": "Points"}.get(kind, kind)
-        if kind != "brep":
+        if kind == "instancer":
+            block = def_coll[o["definition"]]
+            name = f"{block.name} ({o['count']:,})"
+            yield (at(0.0), f"Block instances '{name}'", w > 2.0)
+        elif kind != "brep":
             what = {"curve": "Curve", "mesh": "Mesh", "subd": "SubD", "instance": "Block instance",
                     "points": "Points"}.get(kind, "Object")
             yield (at(0.0), f"{what} '{name}'", w > 2.0)
@@ -549,6 +602,16 @@ def import_steps(context, path, stitch=True, extra_scale=1.0, layers_as_collecti
                     obj.matrix_world = Matrix([list(r) for r in X])
                     coll.objects.link(obj)
                     report["instances"] += 1
+            elif kind == "instancer":
+                parts = list(o["xforms"])
+                if o["members"]:
+                    parts.append(np.array([m["geometry"]["xform"] for m in o["members"]], float))
+                X = np.concatenate(parts) if len(parts) > 1 else parts[0].copy()
+                X[:, :3, 3] *= f
+                obj = instancer.make(name, block, X, coll, instancer.point_size(block, X))
+                report["instances"] += len(X)
+                # the instances' shared look (SpaceMusic's all have one colour); no single id or user strings
+                o = {"layer": o["layer"], "color": o["color"], "material": -1, "visible": True}
             elif kind == "points":
                 obj = _points_object(name, o["geometry"], f, coll)
             else:
@@ -639,15 +702,40 @@ def _curve_object(name, cd, f, coll):
 
 def _mesh_object(name, md, f, coll):
     me = bpy.data.meshes.new(name)
-    V = [tuple(float(x) * f for x in p) for p in md["vertices"]]
-    me.from_pydata(V, [], [list(q) for q in md["faces"]])
-    if md["uvs"] and len(md["uvs"]) == len(V):
+    V = np.asarray(md["vertices"], float).reshape(-1, 3) * f
+    faces = md["faces"]
+    clean = False
+    if isinstance(faces, np.ndarray):       # (m, 4) from the kernel, a triangle's 4th index -1
+        F = faces.astype(np.int32).reshape(len(faces), -1)
+        loops = F[F >= 0]
+        size = (F >= 0).sum(axis=1).astype(np.int32)
+        # every index a vertex, no corner twice in a face: nothing for validate() to repair (it takes about
+        # a second on a SpaceMusic export's 5-million-triangle mesh)
+        a, b, c = F[:, 0], F[:, 1], F[:, 2]
+        q = F[:, 3] if F.shape[1] == 4 else np.full(len(F), -1, np.int32)
+        clean = bool(len(F) == 0 or (loops.min() >= 0 and loops.max() < len(V) and np.all(size >= 3)
+                                     and np.all((a != b) & (b != c) & (a != c))
+                                     and np.all((q < 0) | ((q != a) & (q != b) & (q != c)))))
+    else:                                   # a sequence of 3 or 4 indices each
+        size = np.fromiter(map(len, faces), np.int32, len(faces))
+        loops = np.fromiter(itertools.chain.from_iterable(faces), np.int32, int(size.sum()))
+    # 32-bit arrays, as the mesh stores them: Blender copies them in one go (64-bit ones item by item)
+    me.vertices.add(len(V))
+    me.vertices.foreach_set("co", V.astype(np.float32).ravel())
+    me.loops.add(len(loops))
+    me.loops.foreach_set("vertex_index", loops)
+    me.polygons.add(len(size))
+    me.polygons.foreach_set("loop_start", (np.cumsum(size) - size).astype(np.int32))
+    me.update(calc_edges=True)
+    uvs = md.get("uvs")
+    if uvs is not None and len(uvs) and len(uvs) == len(V):
         uv = me.uv_layers.new(name="UVMap")
         loops_v = np.zeros(len(me.loops), dtype=np.int64)
         me.loops.foreach_get("vertex_index", loops_v)
-        T = np.array(md["uvs"], float)[loops_v]
+        T = np.asarray(md["uvs"], np.float32)[loops_v]
         uv.data.foreach_set("uv", T.ravel())
-    me.validate()
+    if not clean:
+        me.validate()
     me.update()
     obj = bpy.data.objects.new(name, me)
     coll.objects.link(obj)
@@ -680,7 +768,10 @@ def _subd_object(name, sd, f, coll):
 
 def _points_object(name, pts, f, coll):
     me = bpy.data.meshes.new(name)
-    me.from_pydata([tuple(float(x) * f for x in p) for p in pts], [], [])
+    P = np.asarray(pts, float).reshape(-1, 3) * f
+    me.vertices.add(len(P))
+    me.vertices.foreach_set("co", P.astype(np.float32).ravel())
+    me.update()
     obj = bpy.data.objects.new(name, me)
     coll.objects.link(obj)
     return obj
@@ -731,6 +822,18 @@ def size_text(bbox, unit_system, scale, scene):
 
 
 _peeks = {}
+KEEP_SECONDS = 600.0     # how long the kernel keeps a model the import options read, waiting for the import
+
+
+def _forget_kept():
+    try:
+        from .kernel import load
+        ext = load().blender_ext
+        if hasattr(ext, "forget_3dm"):
+            ext.forget_3dm()
+    except Exception:
+        pass
+    return None
 
 
 def peek(path):
@@ -748,6 +851,11 @@ def peek(path):
             if len(_peeks) > 64:
                 _peeks.clear()
             _peeks[key] = sm.blender_ext.peek_3dm(path)
+            # the kernel keeps the model it read for the import that usually follows; if none does,
+            # it is freed after a while
+            if bpy.app.timers.is_registered(_forget_kept):
+                bpy.app.timers.unregister(_forget_kept)
+            bpy.app.timers.register(_forget_kept, first_interval=KEEP_SECONDS)
         except Exception as exc:
             _peeks[key] = str(exc).splitlines()[0] if str(exc) else "not a .3dm file it can read"
     return _peeks[key]
@@ -803,6 +911,9 @@ def draw_options(layout, props, context):
         col.prop(props, "meshes")
         col.prop(props, "subd")
         col.prop(props, "blocks")
+        row = body.row()
+        row.active = props.blocks
+        row.prop(props, "block_instances")
     header, body = layout.panel("NPROTO_3dm_import_geometry", default_closed=False)
     header.label(text="Geometry")
     if body:
@@ -833,6 +944,11 @@ class NPROTO_OT_import_3dm(bpy.types.Operator, ImportHelper):
                        description="Import SubD objects as their control net with a Subdivision Surface modifier")
     blocks: BoolProperty(name="Blocks", default=True,
                          description="Import block definitions as collections, placed by collection instances")
+    block_instances: EnumProperty(name="Block Instances", default='AUTO', items=[
+        ('AUTO', "Auto", f"One object for all instances of a block on a layer when there are more than "
+                         f"{AUTO_MIN:,} of them (fast for particle exports), else one object each"),
+        ('ONE_OBJECT', "One Object per Block", "One object for all instances of a block on a layer"),
+        ('SEPARATE', "Separate Objects", "One collection-instance object for each instance (slow for many)")])
     extra_scale: FloatProperty(name="Scale", default=1.0, min=1e-6, soft_max=1000.0,
                                description="Extra scale on top of the file's own units (1: true size in the "
                                            "scene's units)")
@@ -855,12 +971,13 @@ class NPROTO_OT_import_3dm(bpy.types.Operator, ImportHelper):
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
         args = self._args()
+        bi = self.block_instances      # (the job runs after this operator is gone)
         if self.options.is_invoke and iojobs.interactive(context):
             # from the UI: a job with a progress bar (a script calling the operator gets the result at once)
             out = {}
 
             def make(jc):
-                return import_steps(jc, *args, out=out)
+                return import_steps(jc, *args, out=out, block_instances=bi)
 
             def finish(ctx, result, stopped, error):
                 objs, rep = result if result else (out.get("objects", []), out.get("report"))
@@ -877,7 +994,7 @@ class NPROTO_OT_import_3dm(bpy.types.Operator, ImportHelper):
             iojobs.start(context, f"Importing {os.path.basename(self.filepath)}", make, finish, undo=True)
             return {'FINISHED'}
         try:
-            objs, rep = import_into_scene(context, *args)
+            objs, rep = import_into_scene(context, *args, block_instances=bi)
         except Exception as exc:
             self.report({'ERROR'}, f".3dm import failed: {exc}")
             return {'CANCELLED'}

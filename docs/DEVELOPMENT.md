@@ -114,9 +114,15 @@ gh workflow run kernel.yml --ref <branch> -f release=true
 /Applications/Blender.app/Contents/MacOS/Blender --factory-startup --command extension validate dist/nurbs_modeling-0.13.0.zip
 ```
 
+**Building the kernel on Windows by hand:** fetch the sources as the workflow's *Sources* step does (into
+`third_party/`), then `cmake -S kernel_build -B kernel_build/build -A x64 -DPython3_EXECUTABLE=<python.org 3.13
+python.exe>` and `cmake --build kernel_build/build --config Release -j 32` (Visual Studio 2022 or newer; its own
+CMake works). A first build takes about 6 minutes on 32 cores, a change to one file of `kernel_build/ext` about
+15 s. The module is copied into `blender_nurbs/kernel/` unless a running Blender holds it.
+
 Kernel files written by the add-on use `\n` line endings on every platform. Python on Windows would otherwise write `\r\n` into the B-rep text the C++ reader parses.
 
-`count_missing_uv_trims(brep)` counts edge uses without a UV trim curve (diagnostics, tests). For .3dm files the extension has `read_3dm` / `write_3dm` (openNURBS; `check_3dm_brep` validates a brep as `write_3dm` would write it), `uv_curve_from_cvs` and `trim_surface_with_uv_curves` (a face trimmed with loops of UV curves, its edges lifted from them: Rhino's trims kept as they are) and `face_trim_loops` (a face's loops with every edge use's edge, direction and UV trim curve). The extension also has `trim_surface_with_3d_curves_tol`: upstream's
+`count_missing_uv_trims(brep)` counts edge uses without a UV trim curve (diagnostics, tests). For .3dm files the extension has `read_3dm` / `write_3dm` (openNURBS; `check_3dm_brep` validates a brep as `write_3dm` would write it; points, mesh vertices, faces and UVs go both ways as numpy arrays; `read_3dm(path, group_instances=True)` hands plain block instances as one `(N, 4, 4)` array per layer and block in `instance_groups`, and `write_3dm` takes them back as an `instances` object; `read_3dm` also gives the model's `bbox`; `peek_3dm` keeps the model it read for the `read_3dm` of the same unchanged file, and `forget_3dm` frees it; `write_3dm` writes the file in memory, then to disk in one write), `uv_curve_from_cvs` and `trim_surface_with_uv_curves` (a face trimmed with loops of UV curves, its edges lifted from them: Rhino's trims kept as they are) and `face_trim_loops` (a face's loops with every edge use's edge, direction and UV trim curve). The extension also has `trim_surface_with_3d_curves_tol`: upstream's
 `trim_surface_with_3d_curves` fits the UV trim curves within a fixed 0.01 model
 units, which on a small part let a UV curve stray up to 0.5 mm from its 3D edge
 (Edit CVs re-lifts edges from the UV curves, so a Patch edge pulled off its
@@ -194,6 +200,9 @@ result is handed to the kernel as an exact B-spline surface.
 * A G1/G2 loft fits its rows through samples (24 by default). Its boundary matches
   the source to about 1e-3 of the loft size, not exactly.
 * The kernel's Python bindings never free objects (prototype memory leak).
+* Re-exporting McNeel's `v5_teapot.3dm` gives one seam trim openNURBS rejects (`m_iso is not N/E/W/S_iso`) on some
+  machines: Linux CI and some Windows PCs, not others, with the same code. `v4_DVDCase_Solid.3dm` and
+  `v4_RhinoPhone.3dm` (not among CI's sample files) re-export with one invalid trim each everywhere.
 * B-reps are stored as SMLib ASCII in object custom properties. There's no USD export yet.
 * Fillet uses each surface's first face, untrimmed underneath.
 * Tessellation repairs (all objects), continued: folds the edge flips can't undo (a sliver strip along a crack in the kernel's mesh, its two sides crossing over) are relaxed on single-face objects -- each inner vertex of a folded triangle moves to the surface point at the average (u, v) of its neighbours, exactly on the surface; folds are also repaired before the long-edge refinement, which would otherwise split one fold into several.

@@ -17,12 +17,18 @@
 // added at each end on the way out and dropped on the way in. Geometry read
 // for kernel use is clamped (ON_NurbsCurve::ClampEnd), exactly.
 
+#include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <functional>
 #include <map>
+#include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -270,27 +276,45 @@ py::dict brep_dict(const ON_Brep& b)
     return d;
 }
 
+// Large data goes to Python as numpy arrays, not lists of tuples: a SpaceMusic export holds millions of
+// points and mesh vertices, and hundreds of thousands of block instances.
+py::array_t<double> points_array(int n, const std::function<ON_3dPoint(int)>& at)
+{
+    py::array_t<double> a({(py::ssize_t)n, (py::ssize_t)3});
+    auto r = a.mutable_unchecked<2>();
+    for (int i = 0; i < n; ++i)
+    {
+        const ON_3dPoint p = at(i);
+        r(i, 0) = p.x;
+        r(i, 1) = p.y;
+        r(i, 2) = p.z;
+    }
+    return a;
+}
+
+// {"vertices": (n, 3) float64, "faces": (m, 4) int32 (a triangle's 4th index -1), "uvs": (n, 2) or (0, 2)}
 py::dict mesh_dict(const ON_Mesh& m)
 {
     py::dict d;
-    py::list v, f, uv;
-    for (int i = 0; i < m.VertexCount(); ++i)
-    {
-        const ON_3dPoint p = m.Vertex(i);
-        v.append(py::make_tuple(p.x, p.y, p.z));
-    }
+    d["vertices"] = points_array(m.VertexCount(), [&](int i) { return ON_3dPoint(m.Vertex(i)); });
+    py::array_t<int> f({(py::ssize_t)m.FaceCount(), (py::ssize_t)4});
+    auto fr = f.mutable_unchecked<2>();
     for (int i = 0; i < m.FaceCount(); ++i)
     {
         const ON_MeshFace& q = m.m_F[i];
-        if (q.IsTriangle())
-            f.append(py::make_tuple(q.vi[0], q.vi[1], q.vi[2]));
-        else
-            f.append(py::make_tuple(q.vi[0], q.vi[1], q.vi[2], q.vi[3]));
+        fr(i, 0) = q.vi[0];
+        fr(i, 1) = q.vi[1];
+        fr(i, 2) = q.vi[2];
+        fr(i, 3) = q.IsTriangle() ? -1 : q.vi[3];
     }
-    if (m.HasTextureCoordinates())
-        for (int i = 0; i < m.m_T.Count(); ++i)
-            uv.append(py::make_tuple(m.m_T[i].x, m.m_T[i].y));
-    d["vertices"] = v;
+    const int nt = m.HasTextureCoordinates() ? m.m_T.Count() : 0;
+    py::array_t<double> uv({(py::ssize_t)nt, (py::ssize_t)2});
+    auto ur = uv.mutable_unchecked<2>();
+    for (int i = 0; i < nt; ++i)
+    {
+        ur(i, 0) = m.m_T[i].x;
+        ur(i, 1) = m.m_T[i].y;
+    }
     d["faces"] = f;
     d["uvs"] = uv;
     return d;
@@ -405,19 +429,14 @@ void geometry_entry(const ON_Geometry* g, py::dict& o)
     }
     if (const ON_Point* p = ON_Point::Cast(g))
     {
-        o["kind"] = "points";
-        py::list pts;
-        pts.append(py::make_tuple(p->point.x, p->point.y, p->point.z));
-        o["geometry"] = pts;
+        o["kind"] = "points";                    // (n, 3) float64
+        o["geometry"] = points_array(1, [&](int) { return p->point; });
         return;
     }
     if (const ON_PointCloud* pc = ON_PointCloud::Cast(g))
     {
         o["kind"] = "points";
-        py::list pts;
-        for (int i = 0; i < pc->m_P.Count(); ++i)
-            pts.append(py::make_tuple(pc->m_P[i].x, pc->m_P[i].y, pc->m_P[i].z));
-        o["geometry"] = pts;
+        o["geometry"] = points_array(pc->m_P.Count(), [&](int i) { return pc->m_P[i]; });
         return;
     }
     if (const ON_InstanceRef* r = ON_InstanceRef::Cast(g))
@@ -433,18 +452,169 @@ void geometry_entry(const ON_Geometry* g, py::dict& o)
     o["geometry"] = py::none();
 }
 
-py::dict read_3dm(const std::string& path)
+struct UuidLess
 {
-    ONX_Model model;
+    bool operator()(const ON_UUID& a, const ON_UUID& b) const { return ON_UuidCompare(a, b) < 0; }
+};
+
+// The box of each block definition, in definition space (nested blocks to a depth of 8), worked out once
+// per definition: a particle export places one definition hundreds of thousands of times.
+struct DefinitionBoxes
+{
+    const ONX_Model& model;
+    std::map<ON_UUID, ON_BoundingBox, UuidLess> boxes;
+
+    explicit DefinitionBoxes(const ONX_Model& m) : model(m) {}
+
+    ON_BoundingBox get(const ON_UUID& def_id, int depth = 0)
+    {
+        auto it = boxes.find(def_id);
+        if (it != boxes.end())
+            return it->second;
+        ON_BoundingBox box;
+        if (depth <= 8)
+        {
+            const ON_ModelComponentReference r =
+                model.ComponentFromId(ON_ModelComponent::Type::InstanceDefinition, def_id);
+            if (const ON_InstanceDefinition* idef = ON_InstanceDefinition::Cast(r.ModelComponent()))
+            {
+                const ON_SimpleArray<ON_UUID>& ids = idef->InstanceGeometryIdList();
+                for (int k = 0; k < ids.Count(); ++k)
+                {
+                    const ON_ModelComponentReference gr =
+                        model.ComponentFromId(ON_ModelComponent::Type::ModelGeometry, ids[k]);
+                    const ON_ModelGeometryComponent* mg = ON_ModelGeometryComponent::Cast(gr.ModelComponent());
+                    const ON_Geometry* g = mg ? mg->Geometry(nullptr) : nullptr;
+                    if (g == nullptr)
+                        continue;
+                    if (const ON_InstanceRef* ir = ON_InstanceRef::Cast(g))
+                        box.Union(placed(*ir, depth + 1));
+                    else
+                        box.Union(g->BoundingBox());
+                }
+            }
+        }
+        boxes[def_id] = box;
+        return box;
+    }
+
+    ON_BoundingBox placed(const ON_InstanceRef& ir, int depth = 0)
+    {
+        ON_BoundingBox b = get(ir.m_instance_definition_uuid, depth);
+        if (b.IsValid())
+            b.Transform(ir.m_xform);
+        return b;
+    }
+};
+
+// Whether read_3dm reads an object's geometry (the rest is counted as skipped).
+bool is_known(const ON_Geometry* g)
+{
+    return ON_Brep::Cast(g) || ON_Extrusion::Cast(g) || ON_SubD::Cast(g) || ON_Surface::Cast(g) ||
+           ON_Curve::Cast(g) || ON_Mesh::Cast(g) || ON_Point::Cast(g) || ON_PointCloud::Cast(g) ||
+           ON_InstanceRef::Cast(g);
+}
+
+// One read of a file for both calls the import makes: peek_3dm (the import options' summary) keeps the
+// model it read, and a read_3dm of the same unchanged file takes it instead of reading the file again.
+// Only the last file is kept (forget_3dm frees it).
+struct FileKey
+{
+    std::string path;
+    long long mtime = 0;
+    unsigned long long size = 0;
+    bool operator==(const FileKey& o) const { return path == o.path && mtime == o.mtime && size == o.size; }
+};
+
+FileKey file_key(const std::string& path)
+{
+    FileKey k;
+    k.path = path;
+    std::error_code ec;
+    const std::filesystem::path p = std::filesystem::u8path(path);
+    k.size = (unsigned long long)std::filesystem::file_size(p, ec);
+    if (!ec)
+        k.mtime = (long long)std::filesystem::last_write_time(p, ec).time_since_epoch().count();
+    return k;
+}
+
+FileKey g_kept_key;
+ONX_Model* g_kept = nullptr;    // not a static object: freed by forget_3dm, never at exit (openNURBS's own
+                                // statics may be gone by then)
+
+void forget_3dm()
+{
+    delete g_kept;
+    g_kept = nullptr;
+    g_kept_key = FileKey();
+}
+
+// The model of a file: the kept one when it is this file, unchanged; else read now.
+std::unique_ptr<ONX_Model> load_model(const std::string& path, FileKey& key)
+{
+    key = file_key(path);
+    if (g_kept != nullptr && g_kept_key == key)
+    {
+        std::unique_ptr<ONX_Model> m(g_kept);
+        g_kept = nullptr;
+        g_kept_key = FileKey();
+        return m;
+    }
+    forget_3dm();
+    auto m = std::make_unique<ONX_Model>();
     ON_wString log_text;
     ON_TextLog log(log_text);
     bool ok;
     {
         py::gil_scoped_release nogil;
-        ok = model.Read(path.c_str(), &log);
+        ok = m->Read(path.c_str(), &log);
     }
     if (!ok)
         throw std::runtime_error("could not read the .3dm file: " + text_of(log_text));
+    return m;
+}
+
+void keep_model(std::unique_ptr<ONX_Model> m, const FileKey& key)
+{
+    forget_3dm();
+    g_kept = m.release();
+    g_kept_key = key;
+}
+
+py::object box_tuple(const ON_BoundingBox& box)
+{
+    if (!box.IsValid())
+        return py::none();
+    return py::make_tuple(py::make_tuple(box.m_min.x, box.m_min.y, box.m_min.z),
+                          py::make_tuple(box.m_max.x, box.m_max.y, box.m_max.z));
+}
+
+// Plain block instances (no name, no user strings, shown), grouped by layer, block, colour and material:
+// one (N, 4, 4) array of transforms per group instead of one dict per instance.
+struct GroupKey
+{
+    int layer;
+    ON_UUID def;
+    long long color;     // ON_Color value when the colour is the object's own, else -1
+    int material;        // material index when it is the object's own, else -1
+    bool operator<(const GroupKey& o) const
+    {
+        if (layer != o.layer)
+            return layer < o.layer;
+        const int c = ON_UuidCompare(def, o.def);
+        if (c != 0)
+            return c < 0;
+        if (color != o.color)
+            return color < o.color;
+        return material < o.material;
+    }
+};
+
+py::dict read_3dm(const std::string& path, bool group_instances)
+{
+    FileKey key;
+    std::unique_ptr<ONX_Model> owned = load_model(path, key);
+    ONX_Model& model = *owned;
 
     py::dict out;
     const ON_3dmUnitsAndTolerances& ut = model.m_settings.m_ModelUnitsAndTolerances;
@@ -517,6 +687,14 @@ py::dict read_3dm(const std::string& path)
     out["definitions"] = idefs;
 
     py::list objects;
+    DefinitionBoxes boxes(model);
+    ON_BoundingBox box;                                  // the visible model's (block instances placed)
+    struct Group
+    {
+        py::object color;
+        std::vector<double> xf;                          // 16 per instance, row by row
+    };
+    std::map<GroupKey, Group> groups;
     {
         ONX_ModelComponentIterator it(model, ON_ModelComponent::Type::ModelGeometry);
         for (const ON_ModelComponent* c = it.FirstComponent(); c != nullptr; c = it.NextComponent())
@@ -528,6 +706,27 @@ py::dict read_3dm(const std::string& path)
             const ON_3dmObjectAttributes* a = mg->Attributes(nullptr);
             if (g == nullptr)
                 continue;
+            const ON_InstanceRef* ir = ON_InstanceRef::Cast(g);
+            const bool idef_object = a != nullptr && a->IsInstanceDefinitionObject();
+            if (!idef_object && ir != nullptr)
+                box.Union(boxes.placed(*ir));
+            else if (!idef_object && is_known(g))
+                box.Union(g->BoundingBox());
+            if (group_instances && ir != nullptr && a != nullptr && !idef_object && a->IsVisible() &&
+                a->Mode() != ON::hidden_object && a->m_name.IsEmpty() && a->UserStringCount() == 0)
+            {
+                const bool own_color = a->ColorSource() == ON::color_from_object;
+                const GroupKey gk{a->m_layer_index, ir->m_instance_definition_uuid,
+                                  own_color ? (long long)(unsigned int)a->m_color : -1LL,
+                                  a->MaterialSource() == ON::material_from_object ? a->m_material_index : -1};
+                Group& grp = groups[gk];
+                if (grp.xf.empty())
+                    grp.color = own_color ? py::object(color_tuple(a->m_color)) : py::object(py::none());
+                for (int i = 0; i < 4; ++i)
+                    for (int j = 0; j < 4; ++j)
+                        grp.xf.push_back(ir->m_xform.m_xform[i][j]);
+                continue;
+            }
             py::dict o;
             geometry_entry(g, o);
             if (a != nullptr)
@@ -552,6 +751,23 @@ py::dict read_3dm(const std::string& path)
         }
     }
     out["objects"] = objects;
+    // [{"layer", "definition", "color", "material", "xforms": (N, 4, 4) float64}] (empty unless group_instances)
+    py::list instance_groups;
+    for (auto& kv : groups)
+    {
+        const py::ssize_t n = (py::ssize_t)(kv.second.xf.size() / 16);
+        py::array_t<double> xf({n, (py::ssize_t)4, (py::ssize_t)4});
+        std::copy(kv.second.xf.begin(), kv.second.xf.end(), xf.mutable_data());
+        py::dict d;
+        d["layer"] = kv.first.layer;
+        d["definition"] = id_str(kv.first.def);
+        d["color"] = kv.second.color;
+        d["material"] = kv.first.material;
+        d["xforms"] = xf;
+        instance_groups.append(d);
+    }
+    out["instance_groups"] = instance_groups;
+    out["bbox"] = box_tuple(box);
     return out;
 }
 
@@ -562,6 +778,56 @@ py::dict read_3dm(const std::string& path)
 std::vector<double> dvec(py::handle h)
 {
     return h.cast<std::vector<double>>();
+}
+
+// Points as an (n, 3) numpy array (fast) or a sequence of (x, y, z).
+std::vector<ON_3dPoint> points_in(py::handle h)
+{
+    std::vector<ON_3dPoint> out;
+    if (py::isinstance<py::array>(h))
+    {
+        auto a = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(h);
+        if (!a || a.ndim() != 2 || a.shape(1) != 3)
+            throw std::invalid_argument("points: an (n, 3) array is needed");
+        auto r = a.unchecked<2>();
+        out.reserve((size_t)a.shape(0));
+        for (py::ssize_t i = 0; i < a.shape(0); ++i)
+            out.emplace_back(r(i, 0), r(i, 1), r(i, 2));
+        return out;
+    }
+    for (const auto& p : h.cast<std::vector<std::vector<double>>>())
+        out.emplace_back(p.at(0), p.at(1), p.at(2));
+    return out;
+}
+
+// Mesh faces as an (m, 3) or (m, 4) int array (a 4th index < 0: a triangle) or a sequence of 3 or 4 indices.
+std::vector<std::vector<int>> faces_in(py::handle h)
+{
+    if (py::isinstance<py::array>(h))
+    {
+        auto a = py::array_t<int, py::array::c_style | py::array::forcecast>::ensure(h);
+        if (!a || a.ndim() != 2 || (a.shape(1) != 3 && a.shape(1) != 4))
+            throw std::invalid_argument("faces: an (m, 3) or (m, 4) array is needed");
+        auto r = a.unchecked<2>();
+        std::vector<std::vector<int>> out((size_t)a.shape(0));
+        for (py::ssize_t i = 0; i < a.shape(0); ++i)
+        {
+            const bool quad = a.shape(1) == 4 && r(i, 3) >= 0;
+            out[(size_t)i] = quad ? std::vector<int>{r(i, 0), r(i, 1), r(i, 2), r(i, 3)}
+                                  : std::vector<int>{r(i, 0), r(i, 1), r(i, 2)};
+        }
+        return out;
+    }
+    return h.cast<std::vector<std::vector<int>>>();
+}
+
+// Transforms as an (n, 4, 4) or (n, 16) array, row by row.
+py::array_t<double, py::array::c_style | py::array::forcecast> xforms_in(py::handle h)
+{
+    auto a = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(h);
+    if (!a || !((a.ndim() == 3 && a.shape(1) == 4 && a.shape(2) == 4) || (a.ndim() == 2 && a.shape(1) == 16)))
+        throw std::invalid_argument("xforms: an (n, 4, 4) array is needed");
+    return a;
 }
 
 ON_NurbsCurve* make_curve(py::handle hd, int dim)
@@ -720,11 +986,15 @@ ON_Brep* make_brep(py::dict d, std::string& log_out)
 
 ON_Mesh* make_mesh(py::dict d)
 {
-    auto v = d["vertices"].cast<std::vector<std::vector<double>>>();
-    auto f = d["faces"].cast<std::vector<std::vector<int>>>();
+    const std::vector<ON_3dPoint> v = points_in(d["vertices"]);
+    const std::vector<std::vector<int>> f = faces_in(d["faces"]);
     auto* m = new ON_Mesh((int)f.size(), (int)v.size(), false, false);
-    for (auto& p : v)
-        m->SetVertex(m->VertexCount(), ON_3dPoint(p[0], p[1], p[2]));
+    // single precision only, as Blender keeps them: SetVertex with a double point also starts the mesh's
+    // double-precision vertex array, which openNURBS writes as well, compressed at zlib's slowest level
+    // (a 2.75-million-vertex mesh: 11 s)
+    m->m_V.Reserve((int)v.size());
+    for (const auto& p : v)
+        m->m_V.Append(ON_3fPoint(p));
     int fi = 0;
     for (auto& q : f)
     {
@@ -786,10 +1056,67 @@ py::dict write_3dm(const std::string& path, py::dict data, int version)
     int k = -1;
     std::vector<ON_UUID> idef_id;
 
-    // one object (geometry + attributes) into the model; its id
-    auto add_object = [&](py::dict o, bool in_definition) -> ON_UUID {
+    // an object's attributes: name, layer, colour, user strings
+    auto make_attrs = [&](py::dict o, bool in_definition) {
+        ON_3dmObjectAttributes attrs;
+        if (o.contains("name"))
+            attrs.m_name = wide(o["name"].cast<std::string>());
+        const int layer = o.contains("layer") ? o["layer"].cast<int>() : -1;
+        if (layer >= 0 && layer < (int)layer_index.size())
+            attrs.m_layer_index = layer_index[layer];
+        if (o.contains("color") && !o["color"].is_none())
+        {
+            attrs.SetColorSource(ON::color_from_object);
+            attrs.m_color = color_from(o["color"]);
+        }
+        if (o.contains("user_strings"))
+            for (auto kv : o["user_strings"].cast<py::dict>())
+                attrs.SetUserString(wide(kv.first.cast<std::string>()), wide(kv.second.cast<std::string>()));
+        if (in_definition)
+            attrs.SetMode(ON::idef_object);
+        return attrs;
+    };
+    auto add_geometry = [&](ON_Object* geom, const ON_3dmObjectAttributes& attrs, ON_SimpleArray<ON_UUID>* ids) {
+        ON_ModelComponentReference ref = model.AddManagedModelGeometryComponent(geom, new ON_3dmObjectAttributes(attrs));
+        const ON_ModelGeometryComponent* mg = ON_ModelGeometryComponent::Cast(ref.ModelComponent());
+        const ON_3dmObjectAttributes* a = mg ? mg->Attributes(nullptr) : nullptr;
+        if (a == nullptr)
+            throw std::runtime_error("could not add an object");
+        ++written;
+        if (ids != nullptr)
+            ids->Append(a->m_uuid);
+    };
+    auto definition_of = [&](py::dict g) {
+        const int di = g["definition"].cast<int>();
+        if (di < 0 || di >= (int)idef_id.size())
+            throw std::invalid_argument("instance of an unknown block definition");
+        return idef_id[di];
+    };
+
+    // one object (geometry + attributes) into the model, its id appended to ids (if given); an "instances"
+    // object is many block instances of one block: {"definition", "xforms": (n, 4, 4) array}
+    auto add_object = [&](py::dict o, bool in_definition, ON_SimpleArray<ON_UUID>* ids) {
         ++k;
         const std::string kind = o["kind"].cast<std::string>();
+        if (kind == "instances")
+        {
+            py::dict g = o["geometry"].cast<py::dict>();
+            const ON_UUID def = definition_of(g);
+            const auto X = xforms_in(g["xforms"]);
+            const double* x = X.data();
+            const ON_3dmObjectAttributes attrs = make_attrs(o, in_definition);
+            const py::ssize_t n = X.shape(0);
+            for (py::ssize_t i = 0; i < n; ++i, x += 16)
+            {
+                auto* r = new ON_InstanceRef();
+                r->m_instance_definition_uuid = def;
+                for (int a = 0; a < 4; ++a)
+                    for (int b = 0; b < 4; ++b)
+                        r->m_xform.m_xform[a][b] = x[4 * a + b];
+                add_geometry(r, attrs, ids);
+            }
+            return;
+        }
         ON_Object* geom = nullptr;
         std::string log;
         if (kind == "brep")
@@ -800,26 +1127,24 @@ py::dict write_3dm(const std::string& path, py::dict data, int version)
             geom = make_mesh(o["geometry"].cast<py::dict>());
         else if (kind == "points")
         {
-            // {"points": [(x, y, z)]}: one point an ON_Point, more an ON_PointCloud
-            auto P = o["geometry"].cast<py::dict>()["points"].cast<std::vector<std::vector<double>>>();
+            // {"points": (n, 3) array or [(x, y, z)]}: one point an ON_Point, more an ON_PointCloud
+            const std::vector<ON_3dPoint> P = points_in(o["geometry"].cast<py::dict>()["points"]);
             if (P.size() == 1)
-                geom = new ON_Point(ON_3dPoint(P[0].at(0), P[0].at(1), P[0].at(2)));
+                geom = new ON_Point(P[0]);
             else
             {
                 auto* pc = new ON_PointCloud();
+                pc->m_P.Reserve((int)P.size());
                 for (const auto& p : P)
-                    pc->AppendPoint(ON_3dPoint(p.at(0), p.at(1), p.at(2)));
+                    pc->m_P.Append(p);
                 geom = pc;
             }
         }
         else if (kind == "instance")
         {
             py::dict g = o["geometry"].cast<py::dict>();
-            const int di = g["definition"].cast<int>();
-            if (di < 0 || di >= (int)idef_id.size())
-                throw std::invalid_argument("instance of an unknown block definition");
             auto* r = new ON_InstanceRef();
-            r->m_instance_definition_uuid = idef_id[di];
+            r->m_instance_definition_uuid = definition_of(g);
             auto rows = g["xform"].cast<std::vector<std::vector<double>>>();
             for (int i = 0; i < 4; ++i)
                 for (int j = 0; j < 4; ++j)
@@ -836,29 +1161,7 @@ py::dict write_3dm(const std::string& path, py::dict data, int version)
             p["log"] = log;
             problems.append(p);
         }
-        auto* attrs = new ON_3dmObjectAttributes();
-        if (o.contains("name"))
-            attrs->m_name = wide(o["name"].cast<std::string>());
-        const int layer = o.contains("layer") ? o["layer"].cast<int>() : -1;
-        if (layer >= 0 && layer < (int)layer_index.size())
-            attrs->m_layer_index = layer_index[layer];
-        if (o.contains("color") && !o["color"].is_none())
-        {
-            attrs->SetColorSource(ON::color_from_object);
-            attrs->m_color = color_from(o["color"]);
-        }
-        if (o.contains("user_strings"))
-            for (auto kv : o["user_strings"].cast<py::dict>())
-                attrs->SetUserString(wide(kv.first.cast<std::string>()), wide(kv.second.cast<std::string>()));
-        if (in_definition)
-            attrs->SetMode(ON::idef_object);
-        ON_ModelComponentReference ref = model.AddManagedModelGeometryComponent(geom, attrs);
-        const ON_ModelGeometryComponent* mg = ON_ModelGeometryComponent::Cast(ref.ModelComponent());
-        const ON_3dmObjectAttributes* a = mg ? mg->Attributes(nullptr) : nullptr;
-        if (a == nullptr)
-            throw std::runtime_error("could not add an object");
-        ++written;
-        return a->m_uuid;
+        add_geometry(geom, make_attrs(o, in_definition), ids);
     };
 
     // block definitions, in order (a nested block's definition comes before the ones that use it):
@@ -869,7 +1172,7 @@ py::dict write_3dm(const std::string& path, py::dict data, int version)
             py::dict d = hd.cast<py::dict>();
             ON_SimpleArray<ON_UUID> ids;
             for (auto ho : d["objects"].cast<py::list>())
-                ids.Append(add_object(ho.cast<py::dict>(), true));
+                add_object(ho.cast<py::dict>(), true, &ids);
             ON_InstanceDefinition idef;
             idef.SetName(wide(d["name"].cast<std::string>()));
             idef.SetInstanceGeometryIdList(ids);
@@ -880,17 +1183,39 @@ py::dict write_3dm(const std::string& path, py::dict data, int version)
             idef_id.push_back(c->Id());
         }
     for (auto ho : data["objects"].cast<py::list>())
-        add_object(ho.cast<py::dict>(), false);
+        add_object(ho.cast<py::dict>(), false, nullptr);
 
     ON_wString lt;
     ON_TextLog log(lt);
+    // into memory first, then to the file in one write: openNURBS writes a file in small pieces and seeks
+    // back to fill in each chunk's length, one system call each (300,000 block instances: 7 of 8 s)
     bool ok;
+    std::string why;
     {
         py::gil_scoped_release nogil;
-        ok = model.Write(path.c_str(), version, &log);
+        ON_Write3dmBufferArchive archive(0, 0, version, ON::Version());
+        archive.SetArchiveFullPath(static_cast<const wchar_t*>(ON_wString(path.c_str())));
+        ok = model.Write(archive, version, &log);
+        if (ok)
+        {
+            FILE* fp = ON::OpenFile(path.c_str(), "wb");
+            if (fp == nullptr)
+            {
+                ok = false;
+                why = "could not open the file to write";
+            }
+            else
+            {
+                const size_t n = archive.SizeOfArchive();
+                ok = std::fwrite(archive.Buffer(), 1, n, fp) == n;
+                ok = (ON::CloseFile(fp) == 0) && ok;
+                if (!ok)
+                    why = "could not write the whole file (disk full?)";
+            }
+        }
     }
     if (!ok)
-        throw std::runtime_error("could not write the .3dm file: " + text_of(lt));
+        throw std::runtime_error("could not write the .3dm file: " + (why.empty() ? text_of(lt) : why));
     report["objects"] = written;
     report["problems"] = problems;
     return report;
@@ -915,53 +1240,14 @@ py::dict check_brep(py::dict d)
 
 namespace {
 
-// The box of an instance's definition, in definition space (nested blocks to a depth of 8).
-ON_BoundingBox definition_box(const ONX_Model& model, const ON_UUID& def_id, int depth)
-{
-    ON_BoundingBox box;
-    if (depth > 8)
-        return box;
-    const ON_ModelComponentReference r = model.ComponentFromId(ON_ModelComponent::Type::InstanceDefinition, def_id);
-    const ON_InstanceDefinition* idef = ON_InstanceDefinition::Cast(r.ModelComponent());
-    if (idef == nullptr)
-        return box;
-    const ON_SimpleArray<ON_UUID>& ids = idef->InstanceGeometryIdList();
-    for (int k = 0; k < ids.Count(); ++k)
-    {
-        const ON_ModelComponentReference gr = model.ComponentFromId(ON_ModelComponent::Type::ModelGeometry, ids[k]);
-        const ON_ModelGeometryComponent* mg = ON_ModelGeometryComponent::Cast(gr.ModelComponent());
-        const ON_Geometry* g = mg ? mg->Geometry(nullptr) : nullptr;
-        if (g == nullptr)
-            continue;
-        if (const ON_InstanceRef* ir = ON_InstanceRef::Cast(g))
-        {
-            ON_BoundingBox b = definition_box(model, ir->m_instance_definition_uuid, depth + 1);
-            if (b.IsValid())
-            {
-                b.Transform(ir->m_xform);
-                box.Union(b);
-            }
-        }
-        else
-            box.Union(g->BoundingBox());
-    }
-    return box;
-}
-
 // What the import options show before importing: units, object counts by kind,
 // brep faces and the overall box of the visible model (block instances placed).
 py::dict peek_3dm(const std::string& path)
 {
-    ONX_Model model;
-    ON_wString log_text;
-    ON_TextLog log(log_text);
-    bool ok;
-    {
-        py::gil_scoped_release nogil;
-        ok = model.Read(path.c_str(), &log);
-    }
-    if (!ok)
-        throw std::runtime_error("could not read the .3dm file: " + text_of(log_text));
+    FileKey key;
+    std::unique_ptr<ONX_Model> owned = load_model(path, key);
+    const ONX_Model& model = *owned;
+    DefinitionBoxes boxes(model);
     py::dict out;
     const ON_3dmUnitsAndTolerances& ut = model.m_settings.m_ModelUnitsAndTolerances;
     out["unit_system"] = (int)ut.m_unit_system.UnitSystem();
@@ -1021,14 +1307,7 @@ py::dict peek_3dm(const std::string& path)
             kind = "instance";
         counts[kind] += 1;
         if (const ON_InstanceRef* ir = ON_InstanceRef::Cast(g))
-        {
-            ON_BoundingBox b = definition_box(model, ir->m_instance_definition_uuid, 0);
-            if (b.IsValid())
-            {
-                b.Transform(ir->m_xform);
-                box.Union(b);
-            }
-        }
+            box.Union(boxes.placed(*ir));
         else if (kind != "other")
             box.Union(g->BoundingBox());
     }
@@ -1039,11 +1318,8 @@ py::dict peek_3dm(const std::string& path)
     out["faces"] = faces;
     out["layers"] = layers;
     out["blocks"] = blocks;
-    if (box.IsValid())
-        out["bbox"] = py::make_tuple(py::make_tuple(box.m_min.x, box.m_min.y, box.m_min.z),
-                                     py::make_tuple(box.m_max.x, box.m_max.y, box.m_max.z));
-    else
-        out["bbox"] = py::none();
+    out["bbox"] = box_tuple(box);
+    keep_model(std::move(owned), key);           // for the read_3dm that usually follows
     return out;
 }
 
@@ -1054,9 +1330,13 @@ void bind_3dm(py::module_& ext)
     ext.def("peek_3dm", &peek_3dm, py::arg("path"),
             "A .3dm file's units, tolerance, object counts by kind, brep face count, layer and block counts and "
             "the overall box of its objects (block instances placed), without converting any geometry.");
-    ext.def("read_3dm", &read_3dm, py::arg("path"),
+    ext.def("read_3dm", &read_3dm, py::arg("path"), py::arg("group_instances") = false,
             "Read a Rhino .3dm file: settings, layers, materials, block definitions and objects as plain data "
-            "(breps as topology tables with clamped NURBS geometry).");
+            "(breps as topology tables with clamped NURBS geometry; points and mesh data as numpy arrays), and "
+            "the overall box (bbox). group_instances: plain block instances (no name, no user strings, shown) "
+            "come as instance_groups, one (N, 4, 4) array of transforms per layer, block, colour and material. "
+            "Takes the model peek_3dm kept for this file instead of reading it again.");
+    ext.def("forget_3dm", &forget_3dm, "Free the model peek_3dm kept.");
     ext.def("write_3dm", &write_3dm, py::arg("path"), py::arg("data"), py::arg("version") = 0,
             "Write plain data (settings, layers, block definitions, objects: brep / curve / mesh / instance) as a Rhino .3dm file. version 0 is "
             "the newest openNURBS writes (Rhino 8); 7, 6, ... for older Rhinos. Returns a report with any brep "
