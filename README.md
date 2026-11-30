@@ -161,7 +161,8 @@ Open and save Rhino's own files: **File → Import / Export → NURBS (.3dm)**, 
   nested collections, blocks as collection instances, names, colours and units
 - **Export:** NURBS objects as Rhino breps with their full topology and the kernel's own trims (poles, seams,
   reversed faces, measured edge tolerances), each checked valid by openNURBS as it is written; curves, meshes;
-  collections as layers, collection instances as blocks; for Rhino 8, 7 or 6
+  collections as layers (hidden ones hidden), collection instances as blocks (tens of thousands in seconds); for
+  Rhino 8, 7 or 6
 
 ## Learn more
 

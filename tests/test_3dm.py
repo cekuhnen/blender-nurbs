@@ -7,7 +7,7 @@ where it was) and reads Rhino-style data written here (singular trims at a
 sphere's poles, periodic curves, layers, units). With Rhino's own sample files
 in third_party/opennurbs/example_files (see docs/DEVELOPMENT.md) it also
 imports and re-exports those."""
-import glob, gzip, json, math, os, sys, tempfile
+import glob, gzip, json, math, os, sys, tempfile, time
 import bpy
 import numpy as np
 
@@ -29,10 +29,8 @@ ext = load().blender_ext
 TMP = tempfile.mkdtemp()
 
 def clear():
-    for o in list(bpy.data.objects):
-        bpy.data.objects.remove(o)
-    for c in list(bpy.data.collections):
-        bpy.data.collections.remove(c)
+    # one batch: removing objects one by one from a scene of many is slow
+    bpy.data.batch_remove(list(bpy.data.objects) + list(bpy.data.collections))
 
 def add(kind, **kw):
     bpy.ops.nproto.add_primitive(kind=kind, **kw)
@@ -372,6 +370,80 @@ got = {o["name"]: o["geometry"] for o in m["objects"] if o["kind"] == "points"}
 check("points: a point cloud and a single point written as Rhino points, in place", st["points"] == 2 and
       set(got) == {"pt_cloud", "pt_one"} and len(got["pt_cloud"]) == 3 and
       np.abs(np.array(got["pt_cloud"]) - 1000 * np.array(pts)).max() < 1e-3, str(got))
+
+# a block of a mesh keeps its mesh with Meshes off (the File menu's default): SpaceMusic's particle
+# exports are blocks of meshes, and an empty block makes every instance of it invisible in Rhino
+clear()
+me = bpy.data.meshes.new("cube")
+me.from_pydata([(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)], [],
+               [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)])
+part = bpy.data.collections.new("particle")
+part.objects.link(bpy.data.objects.new("cube", me))
+for i in range(3):
+    e = bpy.data.objects.new(f"p{i}", None)
+    e.instance_type, e.instance_collection, e.location = 'COLLECTION', part, (2 * i, 0, 0)
+    ctx.scene.collection.objects.link(e)
+ctx.view_layer.update()
+p = os.path.join(TMP, "mesh_block.3dm")
+st = rx.export_3dm(ctx, p, rx.export_objects(ctx), unit="MM", meshes=False)
+m = ri.read_3dm(p)
+check("block of a mesh with Meshes off: the block holds its mesh, three instances",
+      st["instances"] == 3 and len(m["definitions"]) == 1 and len(m["definitions"][0]["objects"]) == 1
+      and sum(1 for o in m["objects"] if o["kind"] == "mesh" and o.get("definition_object")) == 1,
+      str([len(d["objects"]) for d in m["definitions"]]))
+
+# hidden collections go out as hidden layers and come back hidden; objects hidden on their own
+# and collections excluded from the view layer (where imported blocks live) stay out
+clear()
+def mesh_obj(name, coll):
+    ob = bpy.data.objects.new(name, me)
+    coll.objects.link(ob)
+    return ob
+shown, off, eye, gone = (bpy.data.collections.new(n) for n in ("Shown", "Off", "Eye", "Excluded"))
+for c in (shown, off, eye, gone):
+    ctx.scene.collection.children.link(c)
+off.hide_viewport = True                                   # its own monitor icon
+lcs = rx._layer_collections(ctx.view_layer)
+lcs["Eye"].hide_viewport = True                            # its eye in the view layer
+lcs["Excluded"].exclude = True
+mesh_obj("in_shown", shown); mesh_obj("in_off", off); mesh_obj("in_eye", eye); mesh_obj("in_gone", gone)
+mesh_obj("hidden_self", shown).hide_set(True)
+ctx.view_layer.update()
+names = sorted(o.name for o in rx.export_objects(ctx))
+check("export objects: hidden collections in, excluded collections and hidden objects out",
+      names == ["in_eye", "in_off", "in_shown"], str(names))
+p = os.path.join(TMP, "hidden_layers.3dm")
+st = rx.export_3dm(ctx, p, rx.export_objects(ctx), unit="MM", meshes=True)
+m = ri.read_3dm(p)
+vis = {L["name"]: L["visible"] for L in m["layers"]}
+check("hidden collections are hidden layers, the shown one visible",
+      vis.get("Shown") is True and vis.get("Off") is False and vis.get("Eye") is False and "Excluded" not in vis, str(vis))
+clear()
+ri.import_into_scene(ctx, p)
+back = {c.name.split(".")[0]: c for c in bpy.data.collections}
+check("read back: the hidden layers' collections hidden, their objects there",
+      "Off" in back and back["Off"].hide_viewport and "Eye" in back and back["Eye"].hide_viewport
+      and not back["Shown"].hide_viewport and {"in_off", "in_eye"} <= {o.name.split(".")[0] for o in bpy.data.objects},
+      str({k: c.hide_viewport for k, c in back.items()}))
+
+# many block instances: the export and the scene update after an import stay quick (both used to
+# scan the whole scene once per object: 20k instances took 16 s to export, 9 s to update)
+clear()
+N = 20000
+part = bpy.data.collections.new("particle")
+part.objects.link(bpy.data.objects.new("cube", me))
+for i in range(N):
+    e = bpy.data.objects.new(f"q{i}", None)
+    e.instance_type, e.instance_collection, e.location = 'COLLECTION', part, (i % 200, i // 200, 0)
+    ctx.scene.collection.objects.link(e)
+t0 = time.perf_counter()
+ctx.view_layer.update()
+t_upd = time.perf_counter() - t0
+t0 = time.perf_counter()
+st = rx.export_3dm(ctx, os.path.join(TMP, "many.3dm"), rx.export_objects(ctx), unit="MM")
+t_exp = time.perf_counter() - t0
+check(f"{N} block instances: scene update and export each under 6 s", st["instances"] == N and t_upd < 6.0
+      and t_exp < 6.0, f"update {t_upd:.1f} s, export {t_exp:.1f} s")
 
 check("file tolerance rounded up to 1, 2 or 5 x 10^k",
       [rx._nice_up(x) for x in (0.001, 0.0403, 0.0021)] == [0.001, 0.05, 0.005])

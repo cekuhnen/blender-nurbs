@@ -10,9 +10,10 @@ flag. Edge tolerances are measured (the largest gap between an edge and its
 trims lifted onto their surfaces), as openNURBS cannot compute them itself.
 
 Curve objects are written as NURBS curves (exact, one per spline), plain
-meshes (optional) as meshes with their modifiers applied. Collections become
-layers, nested as the collections are; each object's colour is its
-viewport display colour. Construction history is not written.
+meshes (optional; inside blocks always) as meshes with their modifiers applied.
+Collections become layers, nested as the collections are, hidden ones hidden;
+each object's colour is its viewport display colour. Construction history is
+not written.
 """
 
 import math
@@ -607,9 +608,22 @@ class BrepWriter:
 # Scene -> data
 # --------------------------------------------------------------------------
 
-def _layers(scene, objects):
-    """[{name, parent, color}] for the collections the objects are in (with their
-    parents), and {object name: layer index}."""
+def _layer_collections(view_layer):
+    """{collection name: its LayerCollection} in a view layer."""
+    out = {}
+
+    def walk(lc):
+        out[lc.collection.name] = lc
+        for ch in lc.children:
+            walk(ch)
+    walk(view_layer.layer_collection)
+    return out
+
+
+def _layers(scene, view_layer, objects):
+    """[{name, parent, visible}] for the collections the objects are in (with their
+    parents), and {object name: layer index}. A collection hidden in the viewport
+    (its own monitor icon or its eye in the view layer) is a hidden layer."""
     parent = {}
 
     def walk(c):
@@ -617,6 +631,7 @@ def _layers(scene, objects):
             parent[ch.name] = c
             walk(ch)
     walk(scene.collection)
+    lcs = _layer_collections(view_layer)
     layers, index = [], {}
 
     def layer_of(c):
@@ -625,15 +640,35 @@ def _layers(scene, objects):
         if c.name in index:
             return index[c.name]
         p = layer_of(parent.get(c.name))
+        lc = lcs.get(c.name)
+        hidden = c.hide_viewport or (lc is not None and lc.hide_viewport)
         index[c.name] = len(layers)
-        layers.append({"name": c.name, "parent": p, "visible": not c.hide_viewport})
+        layers.append({"name": c.name, "parent": p, "visible": not hidden})
         return index[c.name]
 
+    # each object's first collection in this scene, in one pass over the collections
+    # (Object.users_collection scans every collection's objects on each call: on 63k
+    # block instances in one collection that took minutes)
+    first = {}
+    for c in [c for c in bpy.data.collections if c.name in parent] + [scene.collection]:
+        for o in c.objects:
+            first.setdefault(o.name, c)
     of = {}
     for o in objects:
-        cs = [c for c in o.users_collection if c == scene.collection or c.name in parent]
-        of[o.name] = layer_of(cs[0]) if cs and cs[0] != scene.collection else -1
+        c = first.get(o.name)
+        of[o.name] = layer_of(c) if c is not None and c != scene.collection else -1
     return layers, of
+
+
+def export_objects(context, selected_only=False):
+    """The objects an export writes: the visible selection, or every object of the view
+    layer that is not hidden on its own. Objects in hidden collections are included
+    (they go on hidden layers); collections excluded from the view layer (block
+    definitions) and objects hidden one by one are left out."""
+    if selected_only:
+        return [o for o in context.selected_objects if o.visible_get()]
+    vl = context.view_layer
+    return [o for o in vl.objects if not o.hide_viewport and not o.hide_get(view_layer=vl)]
 
 
 def _mesh_data(obj, depsgraph, A, t):
@@ -702,9 +737,10 @@ def export_steps(context, path, objects, unit="MM", version=0, meshes=False, blo
         return (o.type == 'MESH' and not store.is_nurbs(o) and len(o.data.vertices) > 0
                 and len(o.data.edges) == 0 and len(o.data.polygons) == 0)
 
-    def wanted(o):
-        return (store.is_nurbs(o) or o.type == 'CURVE' or (meshes and o.type == 'MESH') or points_only(o)
-                or (blocks and _is_block(o)))
+    def wanted(o, in_block=False):
+        # inside a block, meshes are always written: without them a block of a mesh is empty
+        return (store.is_nurbs(o) or o.type == 'CURVE' or ((meshes or in_block) and o.type == 'MESH')
+                or points_only(o) or (blocks and _is_block(o)))
 
     defs, def_index, defining = [], {}, set()
 
@@ -719,7 +755,7 @@ def export_steps(context, path, objects, unit="MM", version=0, meshes=False, blo
         P[:3, 3] = -np.array(coll.instance_offset, float)
         members = []
         for o in coll.all_objects:
-            if wanted(o):
+            if wanted(o, in_block=True):
                 members += entries(o, Sk @ P @ np.array(geom.world_matrix(o), float), -1)
         defining.discard(coll.name)
         def_index[coll.name] = len(defs)
@@ -767,7 +803,7 @@ def export_steps(context, path, objects, unit="MM", version=0, meshes=False, blo
         return out
 
     objs = [o for o in objects if wanted(o)]
-    layers, layer_of = _layers(context.scene, objs)
+    layers, layer_of = _layers(context.scene, context.view_layer, objs)
     out = []
     for i, o in enumerate(objs):
         yield (0.9 * i / max(len(objs), 1), f"Writing '{o.name}' ({i + 1} of {len(objs)})")
@@ -815,8 +851,7 @@ def _would_write(context, objs, meshes, blocks):
 
 
 def _objects(props, context):
-    objs = context.selected_objects if props.use_selection else context.scene.objects
-    return [o for o in objs if o.visible_get()]
+    return export_objects(context, props.use_selection)
 
 
 def _unit(props, context):
@@ -866,7 +901,8 @@ class NPROTO_OT_export_3dm(bpy.types.Operator, ExportHelper):
     filter_glob: StringProperty(default="*.3dm", options={'HIDDEN'})
     use_selection: BoolProperty(name="Selected Only", default=False)
     meshes: BoolProperty(name="Meshes", default=False,
-                         description="Also write plain mesh objects (with their modifiers applied)")
+                         description="Also write plain mesh objects (with their modifiers applied). "
+                                     "Meshes inside blocks are always written")
     blocks: BoolProperty(name="Blocks", default=True,
                          description="Write collection instances as Rhino blocks (one block definition per "
                                      "instanced collection)")

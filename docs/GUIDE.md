@@ -1115,7 +1115,7 @@ Rhino's own file format, read and written with McNeel's openNURBS (compiled into
 
 ### .3dm export
 
-**File → Export → NURBS (.3dm)**. Writes the visible NURBS objects and curves (**Selected Only** for the selection).
+**File → Export → NURBS (.3dm)**. Writes the scene's NURBS objects and curves, those in hidden collections too (**Selected Only** for the selection). Objects hidden one by one, and collections excluded from the view layer, are left out.
 
 * **NURBS objects** become Rhino breps with their full topology: each face's B-spline surface (rational when it has weights), each edge's exact 3D curve shared by the faces that meet there, and each face's trims, which are the kernel's own UV trim curves. Rhino gets the same trims the object has here.
   * Where the kernel keeps no edge at a pole (a sphere has only its seam), a singular trim is added. Seams become seam trims on the sides of the surface's domain.
@@ -1126,8 +1126,9 @@ Rhino's own file format, read and written with McNeel's openNURBS (compiled into
 * **Faces with no CV net** (the kernel's exact offset surfaces) are written as cubic B-splines fitted on a 33 × 33 grid of their own (u, v), so their trims stay valid. The report says how many.
 * **Curves:** every spline is a NURBS curve, exact.
 * **Points:** meshes of vertices only (how Rhino points come in) are written as points, or a point cloud.
-* **Meshes** (option): plain mesh objects with their modifiers applied, quads and triangles (n-gons split).
-* **Collections** become layers, nested as the collections are. Each object's viewport display colour (or, while it is the default white, its material's) is its Rhino colour.
+* **Meshes** (option): plain mesh objects with their modifiers applied, quads and triangles (n-gons split). Meshes inside blocks are always written, so a block of a mesh is never empty.
+* **Collections** become layers, nested as the collections are. A hidden collection (its monitor icon, or its eye in the view layer) becomes a hidden layer, and comes back as a hidden collection. Each object's viewport display colour (or, while it is the default white, its material's) is its Rhino colour.
+* **Large scenes:** tens of thousands of block instances (a particle export, for example) export in seconds.
 * **Units:** the scene's length unit, or millimetres, centimetres, metres, inches or feet. The model's absolute tolerance is 1 µm, or the largest edge tolerance when that is more, rounded up to 1, 2 or 5 times a power of ten.
 * **Blocks** (on by default): each collection instance becomes a Rhino block instance with the empty's transform, and each instanced collection one block definition, its objects placed about the collection's **instance offset** (the block's origin), nested instances as nested blocks. Read back, they are collection instances again, placed exactly.
 * **Not written:** construction history, materials, SubD.

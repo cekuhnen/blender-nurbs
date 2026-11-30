@@ -148,12 +148,17 @@ def check_all(objs):
 
 @persistent
 def _on_depsgraph(scene, depsgraph):
-    names = set()
+    # the updated objects themselves (scene.objects.get(name) scans the whole scene on
+    # each call: after an import of 60k block instances this handler took minutes)
+    objs, seen = [], set()
     for u in depsgraph.updates:
         idb = u.id
         if isinstance(idb, bpy.types.Object) and (u.is_updated_geometry or u.is_updated_transform):
-            names.add(idb.original.name)
-    objs = [o for o in (scene.objects.get(n) for n in names) if o is not None and store.is_nurbs(o)]
+            o = idb.original
+            if o.name not in seen:
+                seen.add(o.name)
+                if store.is_nurbs(o):
+                    objs.append(o)
     if objs:
         check_all(objs)
 

@@ -53,8 +53,7 @@ for path in files:
         ctx.view_layer.update()
         dst = os.path.join(out_dir, name + ".rt.3dm")
         t0 = time.time()
-        st = rhino_export.export_3dm(ctx, dst, [o for o in ctx.scene.objects if o.visible_get()],
-                                     unit="MM", meshes=True)
+        st = rhino_export.export_3dm(ctx, dst, rhino_export.export_objects(ctx), unit="MM", meshes=True)
         print("  export (%.1f s): %d breps (%d faces), %d curves, %d meshes, %d points, %d blocks, %d instances,"
               " largest edge tolerance %.3g mm -> %s"
               % (time.time() - t0, st["breps"], st["faces"], st["curves"], st["meshes"], st["points"],
