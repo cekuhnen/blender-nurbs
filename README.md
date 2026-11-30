@@ -153,7 +153,7 @@ Exchange exact geometry with your CAD app: **File → Import / Export → NURBS 
 
 ### Rhino (.3dm) Import and Export
 
-Open and save Rhino's own files: **File → Import / Export → NURBS (.3dm)**, through McNeel's openNURBS.
+Open and save Rhino's own files: **File → Import / Export → Rhino (.3dm)**, through McNeel's openNURBS.
 
 - **Import:** Rhino 4 to 8 files. Polysurfaces and solids as exact trimmed NURBS on Rhino's own trim curves,
   closed ones as closed solids; untrimmed surfaces as natural surfaces (Edit CVs and every surface tool work on

@@ -3,7 +3,7 @@
     blender -b --factory-startup --python tools/roundtrip_3dm.py -- OUT_DIR a.3dm [b.3dm ...]
 
 Each file goes through the same import and export as File > Import / Export >
-NURBS (.3dm), in an empty scene, and comes out as OUT_DIR/<name>.rt.3dm in
+Rhino (.3dm), in an empty scene, and comes out as OUT_DIR/<name>.rt.3dm in
 millimetres, meshes and blocks included. For each file it prints the import report,
 what the export wrote and any brep that openNURBS's own check rejected. Then let a
 real Rhino compare the pairs:

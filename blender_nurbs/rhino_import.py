@@ -1060,7 +1060,7 @@ def report_message(rep):
 
 
 def menu_import(self, context):
-    self.layout.operator(NPROTO_OT_import_3dm.bl_idname, text="NURBS (.3dm)")
+    self.layout.operator(NPROTO_OT_import_3dm.bl_idname, text="Rhino (.3dm)")
 
 
 classes = (NPROTO_OT_import_3dm, NPROTO_FH_3dm)

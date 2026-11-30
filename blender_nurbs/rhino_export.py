@@ -1011,7 +1011,7 @@ def _export_message(st, path):
 
 
 def menu_export(self, context):
-    self.layout.operator(NPROTO_OT_export_3dm.bl_idname, text="NURBS (.3dm)")
+    self.layout.operator(NPROTO_OT_export_3dm.bl_idname, text="Rhino (.3dm)")
 
 
 classes = (NPROTO_OT_export_3dm,)

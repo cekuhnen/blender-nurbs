@@ -1087,7 +1087,7 @@ ISO 10303-21, AP214. Exact geometry: every surface is a B-spline surface (ration
 
 ## Rhino (.3dm) Import and Export
 
-Rhino's own file format, read and written with McNeel's openNURBS (compiled into the kernel module): **File → Import / Export → NURBS (.3dm)**. Files from Rhino 4 to 8 open; files are written for Rhino 8 (or 7 or 6).
+Rhino's own file format, read and written with McNeel's openNURBS (compiled into the kernel module): **File → Import / Export → Rhino (.3dm)**. Files from Rhino 4 to 8 open; files are written for Rhino 8 (or 7 or 6).
 
 **Options and progress.** The options are in the file browser's side panel (the gear icon shows it), grouped as Include, Geometry and Transform for import, Include and File for export.
 * **Import summary:** at the top of the import options, the selected file's Rhino version and units, what it holds (polysurfaces and their faces, curves, meshes, block instances...) and its overall size. The size is given twice: in the file's units, and as it will land in this scene. A part drawn 40 cm tall in Rhino reads *Size … x 40 cm, In this scene: … x 0.4 m*. Blender's default cube is 2 m on a side, so a 40 cm model imported at the origin sits inside it, hidden.
@@ -1120,7 +1120,7 @@ Rhino's own file format, read and written with McNeel's openNURBS (compiled into
 
 ### .3dm export
 
-**File → Export → NURBS (.3dm)**. Writes the scene's NURBS objects and curves, those in hidden collections too (**Selected Only** for the selection). Objects hidden one by one, and collections excluded from the view layer, are left out.
+**File → Export → Rhino (.3dm)**. Writes the scene's NURBS objects and curves, those in hidden collections too (**Selected Only** for the selection). Objects hidden one by one, and collections excluded from the view layer, are left out.
 
 * **NURBS objects** become Rhino breps with their full topology: each face's B-spline surface (rational when it has weights), each edge's exact 3D curve shared by the faces that meet there, and each face's trims, which are the kernel's own UV trim curves. Rhino gets the same trims the object has here.
   * Where the kernel keeps no edge at a pole (a sphere has only its seam), a singular trim is added. Seams become seam trims on the sides of the surface's domain.
