@@ -152,11 +152,16 @@ def _scatter(idx, vals, n):
     return np.stack([np.bincount(idx, weights=vals[:, c], minlength=n) for c in range(3)], 1)
 
 
-def cc_step(V, F, sharp_keys, UV, pin=None):
+def cc_step(V, F, sharp_keys, UV, pin=None, semi=None):
     """One Catmull-Clark step on quads. sharp_keys: sorted keys a * len(V) + b
     (a < b) of the creased edges (open borders count as creased too); UV: each
     quad's corners in its cage face's (u, v); pin: per vertex, a corner that
-    stays put (Keep Corners), or None. Returns the same for the result."""
+    stays put (Keep Corners), or None. Returns the same for the result.
+    semi: (sorted keys, sharpness) of semi-sharp edges (0 < s < 10, Blender's
+    10 crease^2), OpenSubdiv's uniform rules: an edge point leans to the middle
+    by min(s, 1), a vertex point goes from its rule before to its rule after
+    the step by the mean sharpness of the edges that turn smooth now, each
+    child edge keeps s - 1; then (semi of the result) is returned as well."""
     nv, m = len(V), len(F)
     fp = V[F].mean(1)
     lo, hi = np.minimum(F, np.roll(F, -1, axis=1)), np.maximum(F, np.roll(F, -1, axis=1))
@@ -169,18 +174,38 @@ def cc_step(V, F, sharp_keys, UV, pin=None):
     fsum = _scatter(inv.ravel(), fp4, ne)
     crease = np.isin(uk, sharp_keys)
     hard = crease | (cnt != 2)
+    sh = np.zeros(ne)                                              # each edge's finite sharpness (semi)
+    if semi is not None and len(semi[0]):
+        pos = np.searchsorted(uk, semi[0])
+        ok = (pos < ne) & (uk[np.minimum(pos, ne - 1)] == semi[0])
+        sh[pos[ok]] = np.asarray(semi[1], float)[ok]
+        sh[hard] = 0.0
     mid = 0.5 * (V[ea] + V[eb])
-    ep = np.where(hard[:, None], mid, 0.25 * (V[ea] + V[eb] + fsum))
+    w = np.where(hard, 1.0, np.minimum(sh, 1.0))[:, None]
+    ep = w * mid + (1.0 - w) * 0.25 * (V[ea] + V[eb] + fsum)
     val = np.bincount(ea, minlength=nv) + np.bincount(eb, minlength=nv)
     nf = np.bincount(F.ravel(), minlength=nv)
     Q = _scatter(F.ravel(), fp4, nv)
     R = _scatter(np.r_[ea, eb], np.vstack([mid, mid]), nv)
-    ns = np.bincount(ea[hard], minlength=nv) + np.bincount(eb[hard], minlength=nv)
-    sv = _scatter(np.r_[ea[hard], eb[hard]], np.vstack([V[eb[hard]], V[ea[hard]]]), nv)
     n = np.maximum(val, 1).astype(float)[:, None]
     smooth = (Q / np.maximum(nf, 1)[:, None] + 2 * R / n + (n - 3) * V) / n      # (Q + 2R + (n-3)S) / n
-    still = (ns >= 3) | (val == 0) if pin is None else (ns >= 3) | (val == 0) | pin
-    vp = np.where(still[:, None], V, np.where((ns == 2)[:, None], (sv + 6 * V) / 8, smooth))
+
+    def rule(sel):
+        """Each vertex by the sharp edges in sel: corner (3 or more), crease (2), smooth."""
+        ns = np.bincount(ea[sel], minlength=nv) + np.bincount(eb[sel], minlength=nv)
+        sv = _scatter(np.r_[ea[sel], eb[sel]], np.vstack([V[eb[sel]], V[ea[sel]]]), nv)
+        still = (ns >= 3) | (val == 0) if pin is None else (ns >= 3) | (val == 0) | pin
+        return np.where(still[:, None], V, np.where((ns == 2)[:, None], (sv + 6 * V) / 8, smooth)), ns
+    vp, ns_p = rule(hard | (sh > 0))
+    if np.any(sh > 0):
+        cp, ns_c = rule(hard | (sh > 1))
+        turn = (sh > 0) & (sh <= 1)                                # the edges that turn smooth in this step
+        tsum = np.bincount(ea[turn], sh[turn], nv) + np.bincount(eb[turn], sh[turn], nv)
+        tcnt = np.bincount(ea[turn], minlength=nv) + np.bincount(eb[turn], minlength=nv)
+        kind = lambda c: np.where(c >= 3, 2, np.where(c == 2, 1, 0))
+        blend = (kind(ns_p) != kind(ns_c)) & (ns_p >= 2) & (tcnt > 0)
+        wv = np.where(blend, np.minimum(tsum / np.maximum(tcnt, 1), 1.0), 1.0)[:, None]
+        vp = wv * vp + (1.0 - wv) * cp
     V2 = np.vstack([vp, ep, fp])
     fc = (np.arange(m) + nv + ne)[:, None].repeat(4, 1)
     F2 = np.stack([F, inv + nv, fc, np.roll(inv, 1, axis=1) + nv], -1).reshape(-1, 4)
@@ -191,7 +216,14 @@ def cc_step(V, F, sharp_keys, UV, pin=None):
     st = np.vstack([np.c_[np.minimum(ea[ce], nv + ce), np.maximum(ea[ce], nv + ce)],
                     np.c_[np.minimum(eb[ce], nv + ce), np.maximum(eb[ce], nv + ce)]]).astype(np.int64)
     pin2 = None if pin is None else np.r_[pin, np.zeros(nv2 - nv, bool)]   # the vertex points keep their indices
-    return V2, F2, np.sort(st[:, 0] * nv2 + st[:, 1]), UV2, pin2
+    if semi is None:
+        return V2, F2, np.sort(st[:, 0] * nv2 + st[:, 1]), UV2, pin2
+    go = np.nonzero(sh > 1)[0]                                     # each child edge keeps s - 1
+    sk = np.r_[np.minimum(ea[go], nv + go) * nv2 + np.maximum(ea[go], nv + go),
+               np.minimum(eb[go], nv + go) * nv2 + np.maximum(eb[go], nv + go)].astype(np.int64)
+    sval = np.r_[sh[go] - 1.0, sh[go] - 1.0]
+    o = np.argsort(sk)
+    return V2, F2, np.sort(st[:, 0] * nv2 + st[:, 1]), UV2, pin2, (sk[o], sval[o])
 
 
 def cc_limit(V, F, sharp_keys, pin=None):
@@ -225,14 +257,21 @@ class Levels:
 
     WINDOW = PRUNE_CELLS + 1                                       # a corner window's last grid index
 
-    def __init__(self, V, F, sharp, top, base=0, near=(), pin=None):
+    def __init__(self, V, F, sharp, top, base=0, near=(), pin=None, semi=None):
         """near: (face, corner index, level) at irregular vertices -- beyond
         level `base` only the cells around them are subdivided further, each
         corner down to its level (the surface elsewhere is known exactly from
         level base). pin: per cage vertex, a corner that stays put (Keep
-        Corners), or None."""
+        Corners), or None. semi: {edge: sharpness} of semi-sharp edges, gone
+        smooth by level base (base >= ceil(sharpness): the grids there are
+        then the surface exactly)."""
         nv = len(V)
         keys = np.sort(np.array([a * nv + b for a, b in sharp], np.int64))
+        Sk = None
+        if semi:
+            sk = np.array([min(a, b) * nv + max(a, b) for a, b in semi], np.int64)
+            o = np.argsort(sk)
+            Sk = (sk[o], np.array(list(semi.values()), float)[o])
         m = len(F)
         UV = np.tile(np.array([[0, 0], [1, 0], [1, 1], [0, 1]], float), (m, 1, 1))
         orig = np.arange(m)
@@ -246,7 +285,12 @@ class Levels:
         Pk = None if pin is None or not np.any(pin) else np.asarray(pin, bool).copy()
         for lev in range(top + 1):
             if lev:
-                Vk, Fk, Kk, UV, Pk = cc_step(Vk, Fk, Kk, UV, Pk)
+                if Sk is None:
+                    Vk, Fk, Kk, UV, Pk = cc_step(Vk, Fk, Kk, UV, Pk)
+                else:
+                    Vk, Fk, Kk, UV, Pk, Sk = cc_step(Vk, Fk, Kk, UV, Pk, Sk)
+                    if not len(Sk[0]):
+                        Sk = None
                 orig = np.repeat(orig, 4)
             N = 2 ** lev
             if lev > base:                                         # keep the cells near irregular corners only
@@ -267,6 +311,13 @@ class Levels:
                 ok = (remap[a_] >= 0) & (remap[b_] >= 0)
                 na, nb = remap[a_[ok]], remap[b_[ok]]
                 Kk = np.sort(np.minimum(na, nb).astype(np.int64) * len(used) + np.maximum(na, nb))
+                if Sk is not None:                                 # (below the base level only when it is not
+                    a_, b_ = Sk[0] // len(Vk), Sk[0] % len(Vk)     # gone by then: kept, a little off then)
+                    ok = (remap[a_] >= 0) & (remap[b_] >= 0)
+                    na, nb = remap[a_[ok]], remap[b_[ok]]
+                    sk = np.minimum(na, nb).astype(np.int64) * len(used) + np.maximum(na, nb)
+                    o = np.argsort(sk)
+                    Sk = (sk[o], Sk[1][ok][o]) if len(sk) else None
                 Vk, Fk = Vk[used], remap[Fk]
                 Pk = None if Pk is None else Pk[used]
                 # per irregular corner a window of the grid, turned so that the corner is its (0, 0)
@@ -490,9 +541,16 @@ def _side_cells(N, s, M=None):
 
 # -- the conversion ------------------------------------------------------------------
 class Converter:
-    def __init__(self, V, F, sharp, angle_tol=0.05, curv_tol=0.02, keep_corners=False):
+    def __init__(self, V, F, sharp, angle_tol=0.05, curv_tol=0.02, keep_corners=False, semi=None):
         self.V, self.F, self.sharp = V, F, sharp
         self.keep_corners = keep_corners
+        # semi-sharp edges {edge: sharpness} (0 < s < 10): gone smooth after ceil(s) levels; the faces touching
+        # one get knots that fine, sampled at that level -- the SubD surface exactly there
+        self.semi = {(min(a, b), max(a, b)): float(v) for (a, b), v in (semi or {}).items()
+                     if 0.0 < float(v) and (min(a, b), max(a, b)) not in sharp}
+        self.semi_level = int(math.ceil(max(self.semi.values()))) if self.semi else 0
+        on = {x for e in self.semi for x in e}
+        self.semi_faces = {k for k, f in enumerate(F) if on.intersection(f)}
         self.angle_tol, self.curv_tol = angle_tol, curv_tol
         self.size = float(np.linalg.norm(np.ptp(V, 0))) or 1.0
         self.edges, self.vf = {}, [[] for _ in V]
@@ -641,14 +699,14 @@ class Converter:
         G2 (and its G1 start) ask for the same levels again."""
         cache = self.__dict__.setdefault("_fresh", {})
         if L not in cache:
-            c = Converter(self.V, self.F, self.sharp, keep_corners=self.keep_corners)
+            c = Converter(self.V, self.F, self.sharp, keep_corners=self.keep_corners, semi=self.semi)
             nets = c.natural(L, sliver=False)
             cache[L] = (nets, list(c.fk), c.levels.corners)
         return cache[L]
 
     def limit_grid(self, level):
         """Per face its SubD limit points at (i, j) / 2^level (level 2 or more)."""
-        c = Converter(self.V, self.F, self.sharp, keep_corners=self.keep_corners)
+        c = Converter(self.V, self.F, self.sharp, keep_corners=self.keep_corners, semi=self.semi)
         c.natural(level, sliver=False)
         return list(c.levels.limit)
 
@@ -784,6 +842,12 @@ class Converter:
         span at irregular vertices."""
         self.layout(L, sliver)
         Lb = max(L, 2) if self.irr else L
+        if self.semi:
+            Lb = max(Lb, self.semi_level)
+            grid = np.arange(1, 2 ** self.semi_level) / 2 ** self.semi_level
+            for f in self.semi_faces:                              # a face by a semi-sharp edge: its knots fine
+                self.fk[f] = tuple(np.r_[[0.0] * 4, np.unique(np.r_[k[4:-4], grid]), [1.0] * 4]
+                                   for k in self.fk[f])
         self.L = Lb
         deep = {}                                                  # per vertex the deepest any face there needs
         for f, ts in enumerate(self.stop):
@@ -792,7 +856,8 @@ class Converter:
         self.deep = deep
         near = [(f, i, deep[x]) for f, fv in enumerate(self.F) for i, x in enumerate(fv) if deep.get(x)]
         self.top = max([Lb] + [t for _, _, t in near])
-        self.levels = Levels(self.V, self.F, self.sharp, self.top, base=Lb, near=near, pin=self.pin)
+        self.levels = Levels(self.V, self.F, self.sharp, self.top, base=Lb, near=near, pin=self.pin,
+                             semi=self.semi or None)
         N = 2 ** Lb
         C, kL = _clamping(N)
         proj = {}
@@ -1413,7 +1478,7 @@ class MacroConverter(Converter):
 
 
 def build(V, F, sharp, g2=True, angle_tol=0.05, curv_tol=0.02, degree=None, keep_corners=False, fast=False,
-          prev=None, checks=True):
+          prev=None, checks=True, semi=None):
     """(nets, knots, stats, conv) for a cage: faces without a star corner bicubic
     (the SubD exactly), the others 2 x 2 pieces joined exactly, of degree 6 in
     G2, 5 in G1 (subd_g2); the joins measured as Continuity Check would. A cage
@@ -1436,7 +1501,8 @@ def build(V, F, sharp, g2=True, angle_tol=0.05, curv_tol=0.02, degree=None, keep
                                            g2, degree=degree, fast=fast, checks=checks)
             st["layout_fallback"] = str(exc)
             return nets, knots, st, conv
-    return _build(Converter(V, F, sharp, angle_tol, curv_tol, keep_corners), g2, degree=degree, fast=fast, prev=prev,
+    return _build(Converter(V, F, sharp, angle_tol, curv_tol, keep_corners, semi=semi), g2, degree=degree, fast=fast,
+                  prev=prev,
                   checks=checks)
 
 
