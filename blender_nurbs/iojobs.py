@@ -18,7 +18,9 @@ import traceback
 import bpy
 from bpy.props import StringProperty
 
-SLICE = 0.1          # seconds of work between redraws
+SLICE = 0.1          # seconds of work between redraws (at least)
+MAX_SLICE = 2.0      # ... and at most, however slow the redraws get
+WORK_PER_REDRAW = 3.0  # a slice works this many times as long as the last redraw took
 _JOBS = {}           # token -> Job
 _NAV = {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'WHEELINMOUSE', 'WHEELOUTMOUSE', 'TRACKPADPAN',
         'TRACKPADZOOM', 'MOUSEROTATE', 'MOUSESMARTZOOM', 'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE', 'WINDOW_DEACTIVATE',
@@ -86,6 +88,8 @@ class Job:
         self.text = ""
         self.t0 = time.perf_counter()
         self.gen = None
+        self.slice_end = None   # when the last slice of work ended (the redraw starts then)
+        self.slice = SLICE      # length of the next slice
 
     def draw(self, header, context):
         layout = header.layout
@@ -152,7 +156,13 @@ class _Runner:
             return self._end(context, None, stopped=True)
         if event.type != 'TIMER':
             return {'PASS_THROUGH'} if event.type in _NAV else {'RUNNING_MODAL'}
-        end = time.perf_counter() + SLICE
+        now = time.perf_counter()
+        if job.slice_end is not None:
+            # the time since the last slice is what drawing and updating the scene took: in a scene of
+            # tens of thousands of objects that is longer than 0.1 s of work, and fixed slices spent most
+            # of an import redrawing. Work at least WORK_PER_REDRAW times as long as the redraw took.
+            job.slice = min(MAX_SLICE, max(SLICE, WORK_PER_REDRAW * (now - job.slice_end)))
+        end = now + job.slice
         try:
             while True:
                 step = next(job.gen)
@@ -166,6 +176,7 @@ class _Runner:
             return self._end(context, None, error=exc)
         context.workspace.status_text_set(_draw_status)      # (also redraws the status bar)
         _redraw(context)
+        job.slice_end = time.perf_counter()
         return {'RUNNING_MODAL'}
 
     def _end(self, context, result, stopped=False, error=None):
