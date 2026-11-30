@@ -981,6 +981,41 @@ def scene_bodies(sf):
             names[rep] = sf.args(prod)[0] or sf.args(prod)[1]
         except Exception:
             pass
+    # product definition per representation (SHAPE_DEFINITION_REPRESENTATION)
+    rep_pd = {}
+    for sdr in sf.of_type("SHAPE_DEFINITION_REPRESENTATION"):
+        try:
+            pds, rep = sf.args(sdr)[:2]
+            d = sf.args(pds)[2]
+            if sf.type(d) == "PRODUCT_DEFINITION":
+                rep_pd[rep] = d
+        except Exception:
+            pass
+    # assembly occurrence (relating = parent, related = child) per relationship,
+    # from CONTEXT_DEPENDENT_SHAPE_REPRESENTATION -> PDS -> NAUO
+    occ = {}
+    for c in sf.of_type("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION"):
+        try:
+            rel, pds = sf.args(c)[:2]
+            nauo = sf.args(pds)[2]
+            na = sf.args(nauo)
+            occ[rel] = (na[3], na[4])
+        except Exception:
+            pass
+
+    def child_first(rel, r1, r2):
+        """True when rep_1 is the child. Writers differ: SolidWorks puts the
+        assembly in rep_1, others the component. The NAUO decides; without one,
+        the representation a product points at is the parent."""
+        if rel in occ:
+            parent_pd, child_pd = occ[rel]
+            if rep_pd.get(r1) == parent_pd or rep_pd.get(r2) == child_pd:
+                return False
+            return True
+        if r1 in rep_pd and r2 not in rep_pd:
+            return False
+        return True
+
     # parent links: child rep -> [(parent rep, transform child -> parent)]
     parents = {}
     for r in sf.of_type("SHAPE_REPRESENTATION_RELATIONSHIP", "REPRESENTATION_RELATIONSHIP"):
@@ -991,14 +1026,20 @@ def scene_bodies(sf):
             if not rr:
                 continue
             r1, r2 = rr[2], rr[3]
-            T = np.eye(4)
+            P1 = P2 = np.eye(4)
             if tr and sf.type(tr[0]) == "ITEM_DEFINED_TRANSFORMATION":
-                ia = sf.args(tr[0])
-                T = placement_matrix(sf, ia[3]) @ np.linalg.inv(placement_matrix(sf, ia[2]))
-            parents.setdefault(r1, []).append((r2, T))
+                ia = sf.args(tr[0])                  # item 1 lies in rep_1, item 2 in rep_2
+                P1, P2 = placement_matrix(sf, ia[2]), placement_matrix(sf, ia[3])
+            if child_first(r, r1, r2):
+                parents.setdefault(r1, []).append((r2, P2 @ np.linalg.inv(P1)))
+            else:
+                parents.setdefault(r2, []).append((r1, P1 @ np.linalg.inv(P2)))
         else:
-            a = e.args
-            parents.setdefault(a[2], []).append((a[3], np.eye(4)))      # same part, no transform
+            a = e.args                               # same part, no transform
+            if child_first(r, a[2], a[3]):
+                parents.setdefault(a[2], []).append((a[3], np.eye(4)))
+            else:
+                parents.setdefault(a[3], []).append((a[2], np.eye(4)))
     # mapped items: rep R contains MAPPED_ITEM(source rep) at a target placement
     for r, (items, ctx) in reps.items():
         for it in items:
