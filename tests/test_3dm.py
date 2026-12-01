@@ -892,7 +892,10 @@ else:
     check("look: the report names materials, lights and cameras",
           "6 materials" in msg and "4 lights" in msg and "3 cameras" in msg, msg)
 
-    # named views: where Rhino shows each point is where the camera shows it, in a wide and a tall scene frame
+    # named views: where Rhino shows each point is where the camera shows it, in a wide and a tall scene frame.
+    # Rhino shows a view in a frame of another shape with the angle of its shorter side on the frame's shorter
+    # side (ON_Viewport::SetFrustumAspect): a, b = the view's width and height, fw, fh = the frame's, in units
+    # of that side
     VN = json.load(open(os.path.join(LOOK, "views_ndc.json")))
     for res in ((1920, 1080), (900, 1600)):
         clear_look()
@@ -903,9 +906,11 @@ else:
         for name, v in VN["views"].items():
             cam = obj_named(name)
             ra = v["aspect"]
+            a, b = max(ra, 1.0), max(1.0 / ra, 1.0)
+            fw, fh = max(asp, 1.0), max(1.0 / asp, 1.0)
             for p, (nx, ny) in zip(VN["points"], v["ndc"]):
                 q = world_to_camera_view(ctx.scene, cam, Vector(p) * 0.001)
-                bx, by = (nx, 0.5 + (ny - 0.5) * asp / ra) if ra >= asp else (0.5 + (nx - 0.5) * ra / asp, ny)
+                bx, by = 0.5 + (nx - 0.5) * a / fw, 0.5 + (ny - 0.5) * b / fh
                 worst = max(worst, abs(q.x - bx), abs(q.y - by))
         check(f"look: named views as cameras, {res[0]} x {res[1]} frame (worst {worst:.1e})", worst < 1e-5)
     ctx.scene.render.resolution_x, ctx.scene.render.resolution_y = 1920, 1080
@@ -959,6 +964,8 @@ else:
               sorted(round(L["intensity"], 6) for L in m["lights"]) == [0.5, 0.8, 1.0, 1.5])
         check(f"round trip ({mode}): named views", sorted(v["name"] for v in m["views"])
               == ["Front Parallel", "Persp 50", "Two Point"])
+        pv = next(v for v in m["views"] if v["name"] == "Persp 50")
+        check(f"round trip ({mode}): a named view keeps its lens", abs(pv["lens"] - 50.0) < 1e-3, str(pv["lens"]))
         mo = next(o for o in m["objects"] if o["kind"] == "mesh")
         check(f"round trip ({mode}): a mesh keeps its texture coordinates", len(mo["geometry"]["uvs"]) > 0)
     clear_look()

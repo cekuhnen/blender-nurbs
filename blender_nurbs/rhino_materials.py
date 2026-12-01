@@ -410,17 +410,17 @@ SENSOR = 36.0
 def make_camera(V, f, aspect=16.0 / 9.0):
     """A Blender camera object from a named view of read_3dm: the same camera frame and field of view (from
     Rhino's frustum, not its lens number: Rhino's 35 mm lens fits the view's shorter side to 24 mm). aspect: the
-    scene's frame (width / height). The camera shows all of Rhino's view: a view wider than the scene's frame
-    keeps its width (and shows more above and below), a narrower one its height (and shows more at the sides)."""
+    scene's frame (width / height). A view of another shape than the scene's frame is shown as Rhino shows it in
+    a viewport of that shape: the scene frame's shorter side gets the angle of the view's shorter side
+    (ON_Viewport::SetFrustumAspect), so the lens stays the same."""
     name = V.get("name") or "Named View"
     left, right, bottom, top, near, far = (float(x) for x in V["frustum"])
     cam = bpy.data.cameras.new(name)
     w, h = right - left, top - bottom
-    wide = w / max(h, 1e-12) >= aspect
-    cam.sensor_fit = 'HORIZONTAL' if wide else 'VERTICAL'
+    cam.sensor_fit = 'VERTICAL' if aspect >= 1.0 else 'HORIZONTAL'
     cam.sensor_width = SENSOR
     cam.sensor_height = SENSOR
-    span = w if wide else h                  # the frame's fitted side, at the near plane
+    span = min(w, h)                         # the frame's shorter side, at the near plane
     if V["projection"] == "parallel":
         cam.type = 'ORTHO'
         cam.ortho_scale = span * f
