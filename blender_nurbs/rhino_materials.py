@@ -61,8 +61,9 @@ def basename(path):
 # --------------------------------------------------------------------------
 
 class TextureFinder:
-    """Images for the textures of one import: from inside the .3dm, from their path, next to the .3dm, or by the
-    end of their path under a folder above the .3dm. Each image is made once (per colour space)."""
+    """Images for the textures of one import: from inside the .3dm, from their path (full, else relative to the
+    .3dm, as Rhino tries them), next to the .3dm, or by the end of their path under a folder above the .3dm. Each
+    image is made once (per colour space)."""
 
     def __init__(self, path_3dm, files):
         self.base = os.path.dirname(os.path.abspath(path_3dm))
@@ -90,8 +91,10 @@ class TextureFinder:
                 return out
             d = up
 
-    def locate(self, path):
-        """("inside", name, bytes), ("disk", path), ("moved", path) or None."""
+    def locate(self, path, relative=""):
+        """("inside", name, bytes), ("disk", path), ("moved", path) or None. ``relative`` is the path the .3dm saved
+        relative to itself (openNURBS' RelativePath, e.g. ``.\\maps\\wood.png``): a full path from another computer
+        (``C:\\Users\\...`` on a Mac) is missing there, but the relative one still names the file."""
         name = basename(path)
         if not name:
             return None
@@ -100,6 +103,11 @@ class TextureFinder:
             return ("inside", hit[0], hit[1])
         if os.path.isfile(path):
             return ("disk", path)
+        rel = [p for p in re.split(r"[\\/]", relative or "") if p]
+        if rel and not rel[0].endswith(":"):
+            cand = os.path.normpath(os.path.join(self.base, *rel))
+            if os.path.isfile(cand):
+                return ("disk", cand)
         for d in (self.base, os.path.join(self.base, self.stem + "_embedded_files"),
                   os.path.join(self.base, "Textures"), os.path.join(self.base, "maps")):
             real = self._listing(d).get(name.lower())
@@ -117,12 +125,12 @@ class TextureFinder:
                     return ("moved", cand)
         return None
 
-    def image(self, path, non_color=False):
+    def image(self, path, non_color=False, relative=""):
         key = (path.lower(), non_color)
         if key in self.images:
             return self.images[key]
         img = None
-        loc = self.locate(path)
+        loc = self.locate(path, relative)
         try:
             if loc is None:
                 pass
@@ -301,7 +309,7 @@ def _textures(nt, bsdf, md, finder):
             continue
         if target in used or bsdf.inputs.get(target) is None:
             continue
-        img = finder.image(tex["path"], non_color=typ not in (T_COLOR, T_EMISSION))
+        img = finder.image(tex["path"], non_color=typ not in (T_COLOR, T_EMISSION), relative=tex.get("relative", ""))
         if img is None:
             continue
         used.add(target)
