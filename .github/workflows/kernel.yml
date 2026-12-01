@@ -18,6 +18,12 @@
 # it in the cache; packaging runs after the tests and reuses the Linux one. Only a
 # new BLENDER_VERSION downloads again (download.blender.org at times refuses
 # downloads with a 403; the download retries a few times before giving up).
+#
+# Your own Mac: the macOS jobs run on GitHub's macos-15 unless the repository
+# variable MACOS_RUNNER holds the labels of a self-hosted Apple Silicon runner as
+# JSON, for example ["self-hosted","macOS","ARM64"]. That Mac needs Python 3.13
+# (python3.13 on its PATH, e.g. from Homebrew) and CMake; the jobs leave nothing
+# behind on it (the workspace is cleaned, Blender's disk image unmounted).
 
 name: Kernel
 
@@ -49,7 +55,7 @@ env:
 
 jobs:
   build-macos:
-    runs-on: macos-15
+    runs-on: ${{ vars.MACOS_RUNNER && fromJSON(vars.MACOS_RUNNER) || 'macos-15' }}
     steps:
       - uses: actions/checkout@v4
       - id: cache
@@ -58,19 +64,33 @@ jobs:
         with:
           path: blender_nurbs/kernel/_nproto_kernel.*
           key: kernel-macos-${{ env.KERNEL_CACHE }}-${{ env.USD_BREP_COMMIT }}-${{ env.PYBIND11_VERSION }}-${{ env.EIGEN_VERSION }}-${{ env.OPENNURBS_COMMIT }}-${{ hashFiles('kernel_build/CMakeLists.txt', 'kernel_build/ext/**') }}
+      # GitHub's Mac: setup-python. Your own Mac: its python3.13 (setup-python installs with sudo there).
       - id: py
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.cache.outputs.cache-hit != 'true' && !vars.MACOS_RUNNER
         uses: actions/setup-python@v5
         with: { python-version: "3.13" }
+      - name: Python 3.13
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          py="${{ steps.py.outputs.python-path }}"
+          if [ -z "$py" ]; then
+            [ -d /opt/homebrew/bin ] && echo /opt/homebrew/bin >> "$GITHUB_PATH" && export PATH="/opt/homebrew/bin:$PATH"
+            py=$(command -v python3.13) || { echo "no python3.13 on this Mac"; exit 1; }
+          fi
+          "$py" --version
+          echo "PY=$py" >> "$GITHUB_ENV"
       - name: Sources
         if: steps.cache.outputs.cache-hit != 'true'
         shell: bash
+        env:
+          PIP_USER: "0"   # a Mac's own pip may be set to --user, which --target refuses
         run: |
           git init -q third_party/usd-brep
           git -C third_party/usd-brep remote add origin https://github.com/NVIDIA-Omniverse/usd-brep.git
           git -C third_party/usd-brep fetch -q --depth 1 origin "$USD_BREP_COMMIT"
           git -C third_party/usd-brep checkout -q FETCH_HEAD
-          python -m pip install --target third_party/pybind11_pkg "pybind11==$PYBIND11_VERSION"
+          "$PY" -m pip install --target third_party/pybind11_pkg "pybind11==$PYBIND11_VERSION"
           git clone -q --depth 1 --branch "$EIGEN_VERSION" https://gitlab.com/libeigen/eigen.git third_party/eigen
           git init -q third_party/opennurbs
           git -C third_party/opennurbs remote add origin https://github.com/mcneel/opennurbs.git
@@ -81,7 +101,7 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           cmake -S kernel_build -B kernel_build/build -DCMAKE_BUILD_TYPE=Release \
-                -DPython3_EXECUTABLE="${{ steps.py.outputs.python-path }}" \
+                -DPython3_EXECUTABLE="$PY" \
                 -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.2
           cmake --build kernel_build/build -j4
           file blender_nurbs/kernel/_nproto_kernel.*
@@ -193,7 +213,7 @@ jobs:
           - { os: macos-15, kernel: kernel-macos, blender: macos-arm64.dmg }
           - { os: windows-2022, kernel: kernel-windows, blender: windows-x64.zip }
           - { os: ubuntu-24.04, kernel: kernel-linux, blender: linux-x64.tar.xz }
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.kernel == 'kernel-macos' && vars.MACOS_RUNNER && fromJSON(vars.MACOS_RUNNER) || matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -223,8 +243,10 @@ jobs:
         run: |
           f="blender-$BLENDER_VERSION-${{ matrix.blender }}"
           case "$f" in
-            *.dmg)    hdiutil attach -quiet -nobrowse -mountpoint /tmp/bl ".blender/$f"
-                      echo "BLENDER=/tmp/bl/Blender.app/Contents/MacOS/Blender" >> "$GITHUB_ENV" ;;
+            *.dmg)    mnt="$RUNNER_TEMP/blender-dmg"
+                      hdiutil detach -quiet "$mnt" 2>/dev/null || true
+                      hdiutil attach -quiet -nobrowse -mountpoint "$mnt" ".blender/$f"
+                      echo "BLENDER=$mnt/Blender.app/Contents/MacOS/Blender" >> "$GITHUB_ENV" ;;
             *.zip)    unzip -q ".blender/$f"; echo "BLENDER=$PWD/${f%.zip}/blender.exe" >> "$GITHUB_ENV" ;;
             *.tar.xz) tar xf ".blender/$f"; echo "BLENDER=$PWD/${f%.tar.xz}/blender" >> "$GITHUB_ENV"
                       sudo apt-get update -qq
@@ -312,6 +334,11 @@ jobs:
           "$BLENDER" -b --factory-startup --python tests/test_emboss.py 2>&1 | tee emboss.log
           grep -E "^FAIL" emboss.log || true
           grep -q "^ALL OK" emboss.log
+      # A self-hosted Mac keeps running after the job: leave Blender's disk image unmounted.
+      - name: Unmount Blender
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: hdiutil detach -quiet "$RUNNER_TEMP/blender-dmg" || true
 
   # After the tests, so the Linux test job has put Blender in the cache.
   package:
