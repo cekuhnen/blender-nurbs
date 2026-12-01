@@ -72,6 +72,51 @@ def _eval(surf, uv):
     return surf.evaluate(min(max(float(uv[0]), u0), u1), min(max(float(uv[1]), v0), v1))
 
 
+def _unwrap_seam(c, surf, size):
+    """A UV trim curve on a closed surface whose first or last points lie on the far side of the
+    seam (at u = 1 where the curve runs on from u = 0: the same points in space) with those points
+    moved to the near side, so the curve does not jump across the face."""
+    P = [list(p) for p in c["points"]]
+    n = len(P)
+    if n < 3:
+        return c
+    doms = (surf.u_domain(), surf.v_domain())
+    moved = False
+    for k in (0, 1):
+        lo, hi = map(float, doms[k])
+        span = hi - lo
+        if span <= 0.0:
+            continue
+        tol = 1e-4 * span
+        for order in (range(n), range(n - 1, -1, -1)):          # the run at the start, then at the end
+            idx = list(order)
+            x = P[idx[0]][k]
+            if abs(x - lo) <= tol:
+                side, other = lo, hi
+            elif abs(x - hi) <= tol:
+                side, other = hi, lo
+            else:
+                continue
+            m = 0
+            while m < n and abs(P[idx[m]][k] - side) <= tol:
+                m += 1
+            if m >= n:
+                break                                         # all of it on that side: a seam trim itself
+            nxt = P[idx[m]][k]
+            if abs(nxt - other) >= abs(nxt - side) or abs(nxt - other) > 0.25 * span:
+                continue                                      # the curve runs on from this side
+            run = idx[:m]
+            far = [list(P[j]) for j in run]
+            for q in far:
+                q[k] = other
+            if all(np.linalg.norm(np.array(_eval(surf, P[j]), float) - np.array(_eval(surf, q), float))
+                   <= 1e-7 * size for j, q in zip(run, far)):
+                for j, q in zip(run, far):
+                    P[j] = q
+                moved = True
+    return {**c, "points": [tuple(p) for p in P]} if moved else c
+
+
 def _nearest_on(at, p, lo, hi, n=257):
     """(t, distance) of the point at(t) of a curve nearest p, for t in [lo, hi]:
     the best of n samples, refined by golden section between its neighbours."""
@@ -221,7 +266,7 @@ class BrepWriter:
                 for u in L["uses"]:
                     if u["uv"] is None:
                         raise ValueError("an edge has no UV trim curve")
-                    c = _curve_dict(u["uv"], dim=2)
+                    c = _unwrap_seam(_curve_dict(u["uv"], dim=2), surf, size)
                     if not u["same"]:
                         c = _reverse(c)
                     ei = u["edge"]

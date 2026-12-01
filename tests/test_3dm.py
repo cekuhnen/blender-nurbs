@@ -1000,10 +1000,16 @@ else:
 
 # --- Rhino's own files (optional) ------------------------------------------------------------
 ex = os.path.join(ROOT, "third_party", "opennurbs", "example_files")
-files = sorted(glob.glob(os.path.join(ex, "V[4-8]", "*.3dm")))
+# the twelve the workflow fetches (.github/workflows/kernel.yml), so a full checkout tests the same files
+CI_FILES = ["V4/v4_Gear.3dm", "V4/v4_SolidHandle.3dm", "V4/v4_MechPartA.3dm", "V4/v4_DinerMug.3dm",
+            "V5/v5_extrusions.3dm", "V5/v5_teapot.3dm", "V5/v5_ring.3dm", "V5/v5_teacup.3dm",
+            "V7/v7_rhino_logo_nurbs.3dm", "V7/v7_my_brep.3dm", "V7/v7_rhino_logo_subd.3dm", "V7/v7_my_curves.3dm"]
+files = sorted(p for p in (os.path.join(ex, *f.split("/")) for f in CI_FILES) if os.path.isfile(p))
+if not files:
+    files = sorted(glob.glob(os.path.join(ex, "V[4-8]", "*.3dm")))[:12]
 if not files:
     print("SKIP Rhino example files: none in", ex)
-for fp in files[:12]:
+for fp in files:
     clear()
     try:
         objs, rep = ri.import_into_scene(ctx, fp)
