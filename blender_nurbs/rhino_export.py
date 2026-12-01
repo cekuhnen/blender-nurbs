@@ -12,17 +12,20 @@ trims lifted onto their surfaces), as openNURBS cannot compute them itself.
 Curve objects are written as NURBS curves (exact, one per spline), plain
 meshes (optional; inside blocks always) as meshes with their modifiers applied.
 Collections become layers, nested as the collections are, hidden ones hidden;
-each object's colour is its viewport display colour. Construction history is
-not written.
+each object's colour is its viewport display colour. Materials (with their
+textures and per-face materials), lights and cameras (as named views) are
+written too (rhino_materials). Construction history is not written.
 """
 
+import base64
 import json
 import math
 import os
 
 import numpy as np
 
-from . import geom, instancer, store
+from . import facetex, geom, instancer, store
+from . import rhino_materials as rmat
 
 # Rhino length units (ON::LengthUnitSystem) and metres per unit
 UNITS = {"MM": (2, 0.001), "CM": (3, 0.01), "M": (4, 1.0), "IN": (8, 0.0254), "FT": (9, 0.3048)}
@@ -186,7 +189,8 @@ class BrepWriter:
             E.append({"v": (i0, i1), "tol": 0.0, "_edge": e, "_local": d, "_moved": None})
 
         S, F = [], []
-        for f, face_loop in zip(faces, face_loops):
+        kept = self.kept = []                  # the kernel face each written face is (per-face materials)
+        for fi, (f, face_loop) in enumerate(zip(faces, face_loops)):
             surf = f.surface()
             try:
                 sd = ext.surface_cvs(surf)
@@ -246,6 +250,7 @@ class BrepWriter:
                 continue
             F.append({"surface": len(S), "rev": rev, "loops": loops})
             S.append(sdict)
+            kept.append(fi)
 
         # consecutive trims of a loop share their vertex in Rhino: two vertices the kernel
         # keeps apart there (at one point, where an edge was left unstitched) become one
@@ -679,8 +684,10 @@ def _vertex_array(me):
     return co.reshape(-1, 3).astype(float)
 
 
-def _mesh_data(obj, depsgraph, A, t):
-    """Vertices (in file space) and faces: triangles and quads as they are, n-gons as their triangles."""
+def _mesh_data(obj, depsgraph, A, t, uvs=False):
+    """Vertices (in file space) and faces: triangles and quads as they are, n-gons as their triangles. uvs: with
+    the active UV map's coordinates, one per vertex ("uvs"): a vertex with other coordinates in different faces
+    (on a UV seam) is written once for each."""
     ev = obj.evaluated_get(depsgraph)
     me = ev.to_mesh()
     try:
@@ -691,6 +698,18 @@ def _mesh_data(obj, depsgraph, A, t):
         me.polygons.foreach_get("loop_start", start)
         lv = np.empty(len(me.loops), np.int32)
         me.loops.foreach_get("vertex_index", lv)
+        UV = None
+        layer = me.uv_layers.active if uvs else None
+        if layer is not None and len(me.loops):
+            uv = np.empty(len(me.loops) * 2, np.float32)
+            layer.data.foreach_get("uv", uv)
+            uv = uv.reshape(-1, 2)
+            keys = np.empty(len(lv), dtype=[("v", np.int64), ("u", np.float32), ("w", np.float32)])
+            keys["v"], keys["u"], keys["w"] = lv, uv[:, 0], uv[:, 1]
+            uniq, first, inv = np.unique(keys, return_index=True, return_inverse=True)
+            V = np.ascontiguousarray(V[lv[first]])
+            UV = np.ascontiguousarray(uv[first], float)
+            lv = inv.astype(np.int32).ravel()
         if n == 0:
             Fs = np.zeros((0, 4), np.int32)
         elif np.all((size == 3) | (size == 4)):
@@ -702,19 +721,22 @@ def _mesh_data(obj, depsgraph, A, t):
             lv = lv.tolist()
             me.calc_loop_triangles()
             nt = len(me.loop_triangles)
-            tv, tp = np.empty(nt * 3, np.int64), np.empty(nt, np.int64)
-            me.loop_triangles.foreach_get("vertices", tv)
+            tl, tp = np.empty(nt * 3, np.int64), np.empty(nt, np.int64)
+            me.loop_triangles.foreach_get("loops", tl)          # (corners: the vertices written for them)
             me.loop_triangles.foreach_get("polygon_index", tp)
             tris_of = {}
-            for p, tri in zip(tp.tolist(), tv.reshape(-1, 3).tolist()):
-                tris_of.setdefault(p, []).append(tri)
+            for p, tri in zip(tp.tolist(), tl.reshape(-1, 3).tolist()):
+                tris_of.setdefault(p, []).append([lv[c] for c in tri])
             Fs = []
             for i, (s, k) in enumerate(zip(start.tolist(), size.tolist())):
                 if k in (3, 4):
                     Fs.append(lv[s:s + k])
                 else:
                     Fs += tris_of.get(i, [])
-        return {"vertices": V, "faces": Fs}
+        out = {"vertices": V, "faces": Fs}
+        if UV is not None:
+            out["uvs"] = UV
+        return out
     finally:
         ev.to_mesh_clear()
 
@@ -724,26 +746,58 @@ def _color(obj):
     if all(abs(x - 1.0) < 1e-6 for x in c):          # Blender's default (white): Rhino's layer colour
         mat = obj.active_material
         if mat is not None:
-            return tuple(mat.diffuse_color[:3])
+            return rmat.srgb3(mat.diffuse_color)      # (Blender's colours are linear, Rhino's sRGB)
         return None
     return c
+
+
+def _material(obj):
+    """The object's material: its first slot's."""
+    for s in getattr(obj, "material_slots", ()):
+        if s.material is not None:
+            return s.material
+    return None
+
+
+def _has_image(mat):
+    b = rmat.principled(mat)
+    return b is not None and any(rmat._image_into(b.inputs[n])[0] is not None
+                                 for n, _ in rmat.TEXTURE_INPUTS if b.inputs.get(n) is not None)
+
+
+def _face_slots(obj, brep):
+    """The material slot of each face of a NURBS object's B-rep (None without per-face materials): the faces
+    Face Material (or the import) gave a slot, found again by their points."""
+    d = facetex.get(obj) or {}
+    if not d.get("faces"):
+        return None
+    slots = [0] * brep.face_count()
+    for s, k in facetex._anchor_faces(facetex._Faces(brep), d["faces"]):
+        if k is not None:
+            slots[k] = s
+    return slots
 
 
 def _is_block(o):
     return o.type == 'EMPTY' and o.instance_type == 'COLLECTION' and o.instance_collection is not None
 
 
-def export_3dm(context, path, objects, unit="MM", version=0, meshes=False, blocks=True, progress=None):
+def export_3dm(context, path, objects, unit="MM", version=0, meshes=False, blocks=True, progress=None,
+               materials=True, lights=True, cameras=True, textures='EMBED'):
     """Write objects to path; returns a report dict. With blocks, collection
     instances become Rhino blocks: one block definition per instanced
     collection (its objects about the collection's instance offset), placed
-    by block instances with the empty's transform. progress(fraction, text),
-    if given, hears each step."""
+    by block instances with the empty's transform. materials: the objects'
+    materials, with their textures (inside the .3dm with textures 'EMBED', by
+    their path with 'LINK'; packed images always inside); lights; cameras (as
+    named views). progress(fraction, text), if given, hears each step."""
     from . import iojobs
-    return iojobs.run_sync(export_steps(context, path, objects, unit, version, meshes, blocks), progress)
+    return iojobs.run_sync(export_steps(context, path, objects, unit, version, meshes, blocks, materials=materials,
+                                        lights=lights, cameras=cameras, textures=textures), progress)
 
 
-def export_steps(context, path, objects, unit="MM", version=0, meshes=False, blocks=True):
+def export_steps(context, path, objects, unit="MM", version=0, meshes=False, blocks=True, materials=True,
+                 lights=True, cameras=True, textures='EMBED'):
     """export_3dm as a job generator (iojobs): yields its progress, returns the report."""
     from .kernel import load
     sm = load()
@@ -758,7 +812,38 @@ def export_steps(context, path, objects, unit="MM", version=0, meshes=False, blo
     writer = BrepWriter(ext)
     depsgraph = context.evaluated_depsgraph_get()
     stats = {"breps": 0, "faces": 0, "curves": 0, "meshes": 0, "points": 0, "blocks": 0, "instances": 0, "failed": [],
-             "approximated": 0}
+             "approximated": 0, "materials": 0, "lights": 0, "views": 0, "textures_missing": []}
+    mw = (rmat.MaterialWriter(embed=textures == 'EMBED', folder=os.path.dirname(os.path.abspath(path)))
+          if materials else None)
+
+    def look(o, base, G):
+        """The material of an object's entry, and its per-face materials and texture mapping."""
+        if mw is None:
+            return
+        mat = _material(o)
+        mi = mw.of(mat)
+        if mi < 0:
+            return
+        base["material"] = mi
+        d = facetex.get(o) or {}
+        m = (d.get("rhino") or {}).get("mapping")
+        if m and m.get("plugin") is not None:
+            # the planar, box... mapping Rhino gave the object, moved as the object moved since the import
+            T = np.array(m["to_file"], float).reshape(4, 4)
+            X0 = np.array(m["xform"], float).reshape(4, 4)
+            base["mapping"] = {"bytes": base64.b64decode(m["bytes"]), "plugin": m["plugin"],
+                               "channel": int(m.get("channel", 1)),
+                               "xform": (np.asarray(G, float) @ np.linalg.inv(T) @ X0).tolist()}
+
+    def face_channels(o, slots, base):
+        """write_3dm's per-face materials (a material channel per face) from the material slot of each written
+        face."""
+        if mw is None or slots is None or "material" not in base:
+            return None
+        mats = [s.material for s in o.material_slots]
+        out = [mw.face_channel(base["material"], mw.of(mats[s]) if 0 < s < len(mats) and mats[s] is not None
+                               else -1) for s in slots]
+        return out if any(out) else None
 
     def points_only(o):
         """A mesh of vertices only (how a Rhino point or point cloud comes in): Rhino points."""
@@ -799,6 +884,8 @@ def export_steps(context, path, objects, unit="MM", version=0, meshes=False, blo
         base = {"name": o.name, "layer": layer, "color": _color(o)}
         out = []
         try:
+            if o.type in ('MESH', 'CURVE'):
+                look(o, base, G)
             if store.is_unbuilt(o):
                 # imported from a .3dm and never built: Rhino's own body, unchanged, moved to the file's place
                 # and units (its bytes are in the source file's units; f made them Blender units)
@@ -806,7 +893,9 @@ def export_steps(context, path, objects, unit="MM", version=0, meshes=False, blo
                 raw = o.get(store.PROP_RHINO_XF)
                 X = np.array(json.loads(raw), float).reshape(4, 4) if raw else np.eye(4)
                 xf = G @ X @ np.diag([info["f"]] * 3 + [1.0])
-                out.append({**base, "kind": "rhino",
+                fm = face_channels(o, json.loads(o[store.PROP_RHINO_FACES]), base) \
+                    if store.PROP_RHINO_FACES in o else None
+                out.append({**base, "kind": "rhino", "face_channels": fm,
                             "geometry": {"bytes": bytes(o[store.PROP_RHINO]),
                                          "xform": [list(map(float, r)) for r in xf]}})
                 stats["breps"] += 1
@@ -814,8 +903,11 @@ def export_steps(context, path, objects, unit="MM", version=0, meshes=False, blo
             elif store.is_nurbs(o):
                 # a fresh copy: reading its trims may make UV trim curves an edge lacks, which must not
                 # change the cached brep other tools use
-                b = writer.brep(store.brep_from_text(store.brep_text(o)), A, t)
-                out.append({**base, "kind": "brep", "geometry": b})
+                kb = store.brep_from_text(store.brep_text(o))
+                slots = _face_slots(o, kb) if "material" in base else None
+                b = writer.brep(kb, A, t)
+                fm = face_channels(o, [slots[k] for k in writer.kept], base) if slots else None
+                out.append({**base, "kind": "brep", "geometry": b, "face_channels": fm})
                 stats["breps"] += 1
                 stats["faces"] += len(b["faces"])
             elif o.type == 'CURVE':
@@ -842,8 +934,14 @@ def export_steps(context, path, objects, unit="MM", version=0, meshes=False, blo
                 out.append({**base, "kind": "points", "geometry": {"points": P}})
                 stats["points"] += 1
             elif o.type == 'MESH':
-                out.append({**base, "kind": "mesh", "geometry": _mesh_data(o, depsgraph, A, t)})
+                uv = mw is not None and any(_has_image(s.material) for s in o.material_slots if s.material)
+                out.append({**base, "kind": "mesh", "geometry": _mesh_data(o, depsgraph, A, t, uvs=uv)})
                 stats["meshes"] += 1
+            elif o.type == 'LIGHT' and lights:
+                g = rmat.light_dict(o, Sk, k, light_center, sc)
+                if g is not None:
+                    out.append({"name": o.name, "layer": layer, "kind": "light", "geometry": g})
+                    stats["lights"] += 1
             elif _is_block(o):
                 di = define(o.instance_collection)
                 X = G @ Sk_inv                    # block space (file units) -> file space
@@ -854,7 +952,12 @@ def export_steps(context, path, objects, unit="MM", version=0, meshes=False, blo
             stats["failed"].append(f"{o.name}: {str(exc).splitlines()[0][:80]}")
         return out
 
-    objs = [o for o in objects if wanted(o)]
+    from mathutils import Vector
+    objs = [o for o in objects if wanted(o) or (lights and o.type == 'LIGHT')]
+    # where the import matched a light's brightness: the middle of the objects (the median of their centres)
+    C = [np.mean(np.array([o.matrix_world @ Vector(c) for c in o.bound_box], float), axis=0)
+         for o in objs if o.type == 'MESH' and len(o.data.vertices)]
+    light_center = tuple(np.median(np.array(C), axis=0)) if C else (0.0, 0.0, 0.0)
     layers, layer_of = _layers(context.scene, context.view_layer, objs)
     out = []
     for i, o in enumerate(objs):
@@ -863,6 +966,13 @@ def export_steps(context, path, objects, unit="MM", version=0, meshes=False, blo
     tol = 1e-6 / mpu                                         # one micrometre, in file units
     data = {"settings": {"unit_system": code, "tolerance": _nice_up(max(tol, writer.max_edge_tol))},
             "layers": layers, "definitions": defs, "objects": out}
+    if mw is not None:
+        data["materials"], data["files"] = mw.result()
+        stats["materials"] = len(data["materials"])
+        stats["textures_missing"] = list(mw.missing)
+    if cameras:
+        data["views"] = [rmat.view_dict(o, context.scene, Sk, k) for o in objects if o.type == 'CAMERA']
+        stats["views"] = len(data["views"])
     yield (0.9, f"Saving {os.path.basename(path)}", True)
     rep = ext.write_3dm(path, data, int(version))
     stats["problems"] = list(rep["problems"])
@@ -883,10 +993,16 @@ from bpy_extras.io_utils import ExportHelper  # noqa: E402
 from . import iojobs  # noqa: E402
 
 
-def _would_write(context, objs, meshes, blocks):
+def _would_write(context, objs, meshes, blocks, lights=True, cameras=True):
     """What an export of objs would write, by kind (for the options' summary)."""
-    n = {"nurbs": 0, "curves": 0, "meshes": 0, "points": 0, "instances": 0, "left": 0}
+    n = {"nurbs": 0, "curves": 0, "meshes": 0, "points": 0, "instances": 0, "left": 0, "lights": 0, "cameras": 0}
     for o in objs:
+        if o.type == 'LIGHT' and lights:
+            n["lights"] += 1
+            continue
+        if o.type == 'CAMERA' and cameras:
+            n["cameras"] += 1
+            continue
         if instancer.is_instancer(o):
             if blocks:
                 n["instances"] += instancer.count(o)
@@ -922,11 +1038,12 @@ def draw_options(layout, props, context):
     in panels. props: the operator (or its properties)."""
     layout.use_property_split = True
     layout.use_property_decorate = False
-    n = _would_write(context, _objects(props, context), props.meshes, props.blocks)
+    n = _would_write(context, _objects(props, context), props.meshes, props.blocks, props.lights, props.cameras)
     box = layout.box().column(align=True)
     parts = [f"{v} {k}" for k, v in (("NURBS objects", n["nurbs"]), ("curves", n["curves"]),
                                       ("meshes", n["meshes"]), ("point sets", n["points"]),
-                                      ("block instances", n["instances"])) if v]
+                                      ("block instances", n["instances"]), ("lights", n["lights"]),
+                                      ("cameras as named views", n["cameras"])) if v]
     box.label(text="Writes " + (", ".join(parts) if parts else "nothing"), icon='EXPORT')
     if n["left"]:
         box.label(text=f"{n['left']} other objects are left out (see Include)")
@@ -941,6 +1058,13 @@ def draw_options(layout, props, context):
         col = body.column(heading="Also", align=True)
         col.prop(props, "meshes")
         col.prop(props, "blocks")
+        col = body.column(heading="Look", align=True)
+        col.prop(props, "materials")
+        col.prop(props, "lights")
+        col.prop(props, "cameras")
+        row = body.row()
+        row.active = props.materials
+        row.prop(props, "textures")
     header, body = layout.panel("NPROTO_3dm_export_file", default_closed=False)
     header.label(text="File")
     if body:
@@ -969,6 +1093,13 @@ class NPROTO_OT_export_3dm(bpy.types.Operator, ExportHelper):
         ('IN', "Inches", ""), ('FT', "Feet", "")], default='SCENE')
     version: EnumProperty(name="Rhino Version", items=[
         ('0', "Rhino 8", "Rhino 8 and newer"), ('70', "Rhino 7", ""), ('60', "Rhino 6", "")], default='0')
+    materials: BoolProperty(name="Materials", default=True,
+                            description="Write the objects' materials, their image textures and per-face materials")
+    lights: BoolProperty(name="Lights", default=True, description="Write lights as Rhino lights")
+    cameras: BoolProperty(name="Cameras", default=True, description="Write cameras as Rhino named views")
+    textures: EnumProperty(name="Textures", default='EMBED', items=[
+        ('EMBED', "Inside the File", "Keep texture images inside the .3dm, as Rhino's Save Textures does"),
+        ('LINK', "By Path", "Name texture images by their path on this computer (packed images stay inside)")])
 
     def draw(self, context):
         draw_options(self.layout, self, context)
@@ -977,6 +1108,8 @@ class NPROTO_OT_export_3dm(bpy.types.Operator, ExportHelper):
         objs = _objects(self, context)
         unit = _unit(self, context)
         args = (self.filepath, objs, unit, int(self.version), self.meshes, self.blocks)
+        look = {"materials": self.materials, "lights": self.lights, "cameras": self.cameras,
+                "textures": self.textures}
         if self.options.is_invoke and iojobs.interactive(context):
             # from the UI: a job with a progress bar (a script calling the operator gets the file at once)
             names = [o.name for o in objs]
@@ -984,7 +1117,7 @@ class NPROTO_OT_export_3dm(bpy.types.Operator, ExportHelper):
 
             def make(jc):
                 return export_steps(jc, self_path, [bpy.data.objects[n] for n in names if n in bpy.data.objects],
-                                    *args[2:])
+                                    *args[2:], **look)
 
             def finish(ctx, result, stopped, error):
                 if stopped:
@@ -996,7 +1129,7 @@ class NPROTO_OT_export_3dm(bpy.types.Operator, ExportHelper):
             iojobs.start(context, f"Exporting {os.path.basename(self_path)}", make, finish, undo=False)
             return {'FINISHED'}
         try:
-            st = export_3dm(context, *args)
+            st = export_3dm(context, *args, **look)
         except Exception as exc:
             self.report({'ERROR'}, f".3dm export failed: {exc}")
             return {'CANCELLED'}
@@ -1009,10 +1142,16 @@ def _export_message(st, path):
            + (f", {st['meshes']} meshes" if st["meshes"] else "")
            + (f", {st['points']} point sets" if st.get("points") else "")
            + (f", {st['instances']} block instances of {st['blocks']} blocks" if st["instances"] else "")
+           + (f", {st['materials']} materials" if st.get("materials") else "")
+           + (f", {st['lights']} lights" if st.get("lights") else "")
+           + (f", {st['views']} named views" if st.get("views") else "")
            + f" to {os.path.basename(path)}")
     level = {'INFO'}
     if st["approximated"]:
         msg += f" -- {st['approximated']} faces with no CV net written as fitted B-splines"
+    if st.get("textures_missing"):
+        level = {'WARNING'}
+        msg += f" -- {len(st['textures_missing'])} texture images not found: " + ", ".join(st["textures_missing"][:3])
     if st["failed"] or st["problems"]:
         level = {'WARNING'}
         if st["failed"]:

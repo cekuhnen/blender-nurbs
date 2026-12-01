@@ -97,6 +97,8 @@ def apply(obj, A):
             features._swap_own(obj, entries)        # its own steps naming its edges (Match, Extend)
     if hist and built:
         obj[features.PROP_KEY] = features.build_key(obj)    # what it holds is still what a rebuild gives
+    from . import facetex
+    facetex.follow(obj, A)                                     # (its per-face materials and texture placement)
     remember(obj)                                              # (the mesh Blender moved shows it already)
 
 
@@ -115,6 +117,8 @@ def _apply_unbuilt(obj, A):
     obj[store.PROP_DISP] = json.dumps({**d, "edges": [moved(pl) for pl in d.get("edges", [])],
                                        "nets": [{**n, "p": moved(n["p"])} for n in d.get("nets", [])]})
     obj[store.PROP_REV] = store._new_rev(obj)
+    from . import facetex
+    facetex.follow(obj, A)
     remember(obj)
 
 

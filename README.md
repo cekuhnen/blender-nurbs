@@ -160,11 +160,13 @@ Open and save Rhino's own files: **File → Import / Export → Rhino (.3dm)**, 
   them); extrusions; curves with their CVs; meshes; SubD as Subdivision cages ready for SubD to BREP; layers as
   nested collections, blocks as collection instances (many instances of one block as one fast object: a
   700,000-instance particle export opens in seconds), names, colours and units. Large design files open in
-  seconds: each polysurface shows the mesh Rhino saved and is built exactly when a tool first needs it
+  seconds: each polysurface shows the mesh Rhino saved and is built exactly when a tool first needs it.
+  Materials come in as Blender materials with their textures and Rhino's texture placement (also V-Ray's and
+  Octane's, as Rhino shows them), per-face materials too; lights as lights; named views as cameras with the same view
 - **Export:** NURBS objects as Rhino breps with their full topology and the kernel's own trims (poles, seams,
   reversed faces, measured edge tolerances), each checked valid by openNURBS as it is written; curves, meshes;
-  collections as layers (hidden ones hidden), collection instances as blocks (tens of thousands in seconds); for
-  Rhino 8, 7 or 6
+  collections as layers (hidden ones hidden), collection instances as blocks (tens of thousands in seconds);
+  materials with their textures inside the file, lights, cameras as named views; for Rhino 8, 7 or 6
 
 ## Learn more
 

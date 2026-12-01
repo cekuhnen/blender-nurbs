@@ -204,6 +204,16 @@ A .3dm import with **Exact Bodies: When Needed** makes NURBS objects that hold R
 * Where Blender allows no writes (a panel or overlay being drawn), `ensure_built` builds in memory only and stores the body the next time it runs elsewhere.
 * Set Origin and Apply Transform on an unbuilt object keep the move in `store.PROP_RHINO_XF` (pivot.py); the build and the export apply it.
 
+## Materials, lights and named views (.3dm)
+
+`rhino_materials.py` turns Rhino's materials, lights and named views into Blender's and back; `rhino_import` and `rhino_export` call it. The kernel side (`Sm3dm.cpp`):
+
+* `read_3dm` gives each material's simple form, its physically based form (`pbr`) when it has one, its textures and its material channels; each layer's material; each object's material as Rhino renders it (its own or its layer's) with `material_source`; `files`, the texture images inside the .3dm by the path the textures name; `lights` and `views` (named views: camera frame and frustum). An object whose material has a texture also gets the texture coordinates Rhino computes for it (`saved_mesh["uvs"]`, or a mesh's `uvs`), its custom `mapping` (planar, box...: openNURBS bytes, its object transform, plug-in and channel) and, for a brep, `face_info` (a point inside each face, the part of the texture square Rhino gave it, whether it is reversed). A brep with per-face materials gets `face_materials`. `texture_coords(mapping, xform, vertices, normals)` maps points as Rhino does.
+* `write_3dm` takes `materials`, `files` (embedded images), `views`, `light` objects, an object's `material` and `mapping`, and `face_channels` (per face, a channel of the object's material).
+* Rhino numbers a material's channels 1, 2, 3... in list order and reads other numbers by position: write them that way (`MaterialWriter.face_channel`).
+* Per-face materials and Rhino's texture placement survive rebuilds through facetex.py (the `faces` and `rhino` entries of `nproto_tex`); Set Origin moves their points (`facetex.follow`). An unbuilt body's per-face materials are also kept per Rhino face (`store.PROP_RHINO_FACES`) for its export.
+* Colours: Rhino's are sRGB, Blender's linear; `rhino_materials` converts both ways.
+
 ## Known limits
 
 * A G1/G2 loft fits its rows through samples (24 by default). Its boundary matches

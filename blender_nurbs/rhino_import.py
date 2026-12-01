@@ -23,13 +23,16 @@ SubD objects as Subdivision Surface cages, with layers, blocks and units:
 * Layers -- nested collections, hidden layers hidden. Blocks -- one collection
   per block definition, placed by collection-instance empties; many instances
   of one block on one layer become one block instancer (instancer.py). Object
-  names, colours, materials (their diffuse colour) and user strings come along.
+  names, colours and user strings come along.
+* Materials -- Blender materials with their textures, per-face materials and
+  Rhino's texture coordinates; lights; named views as cameras (rhino_materials).
 * Units -- the file's unit system is converted to the scene's.
 
 Faces are built and sewn in millimetres (the kernel's tolerances suit
 part-sized numbers), then each body is scaled to Blender units.
 """
 
+import base64
 import json
 import math
 import os
@@ -37,7 +40,8 @@ import time
 
 import numpy as np
 
-from . import instancer, iojobs, store
+from . import facetex, instancer, iojobs, store
+from . import rhino_materials as rmat
 
 # --------------------------------------------------------------------------
 # NURBS data (dicts from blender_ext.read_3dm) -> kernel geometry
@@ -449,13 +453,13 @@ def _rhino_display(b, f):
 import bpy  # noqa: E402
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty  # noqa: E402
 from bpy_extras.io_utils import ImportHelper  # noqa: E402
-from mathutils import Matrix  # noqa: E402
+from mathutils import Matrix, Vector  # noqa: E402
 
 
 class _Scene:
     """Collections, materials and objects of one import."""
 
-    def __init__(self, context, model, root, layers_as_collections):
+    def __init__(self, context, model, root, layers_as_collections, path="", f=1.0, materials=True):
         self.context = context
         self.model = model
         self.root = root
@@ -464,6 +468,11 @@ class _Scene:
         self.layer_coll = {}
         self.use_layers = layers_as_collections
         self.materials = {}
+        self._by_content = {}
+        self.mat_dicts = {m["index"]: m for m in model["materials"]}
+        self.f = f
+        self.use_materials = materials
+        self.finder = rmat.TextureFinder(path, model.get("files")) if materials else None
 
     def layer_collection(self, index):
         if not self.use_layers or index not in self.layers:
@@ -477,21 +486,28 @@ class _Scene:
         pc.children.link(c)
         if not L["visible"]:
             c.hide_viewport = True
+            c.hide_render = True             # (Rhino renders no hidden layer either)
         c.color_tag = 'NONE'
         self.layer_coll[index] = c
         return c
 
     def material(self, index):
+        """The Blender material of a Rhino material (made once per import)."""
         if index in self.materials:
             return self.materials[index]
+        md = self.mat_dicts.get(index)
         mat = None
-        for m in self.model["materials"]:
-            if m["index"] == index:
-                mat = bpy.data.materials.new(m["name"] or "Rhino Material")
-                r, g, b, _ = m["color"]
-                a = 1.0 - float(m.get("transparency", 0.0))
-                mat.diffuse_color = (r, g, b, a)
-                break
+        if md is not None:
+            # Rhino often keeps copies of one material (one per object that uses it): one Blender material for all
+            key = json.dumps({k: v for k, v in md.items() if k not in ("index", "id")}, sort_keys=True, default=str)
+            mat = self._by_content.get(key)
+            if mat is None:
+                if self.use_materials:
+                    mat = rmat.make_material(md, self.finder)
+                else:                    # Materials off: only the colour, for the Solid view
+                    mat = bpy.data.materials.new(md["name"] or "Rhino Material")
+                    mat.diffuse_color = (*rmat.linear3(md["color"]), 1.0 - float(md.get("transparency", 0.0)))
+                self._by_content[key] = mat
         self.materials[index] = mat
         return mat
 
@@ -506,10 +522,71 @@ class _Scene:
             mat = self.material(o["material"])
             if mat is not None:
                 obj.data.materials.append(mat)
+                if obj.type == 'MESH' and self.use_materials:
+                    try:
+                        self.surface_look(obj, o)
+                    except Exception as exc:
+                        print(f"NURBS .3dm: {obj.name}: texture coordinates skipped ({exc})")
         if o.get("user_strings"):
             obj["rhino_user_strings"] = dict(o["user_strings"])
         if o.get("id"):
             obj["rhino_id"] = o["id"]
+
+    def surface_look(self, obj, o):
+        """Per-face materials and texture coordinates of a polysurface or mesh, as Rhino shows them: on the mesh
+        it shows now (Rhino's saved mesh), and kept for the body's later meshes (facetex: once it is built and
+        edited)."""
+        g = o.get("geometry")
+        if not isinstance(g, dict):
+            return
+        me = obj.data
+        md = self.mat_dicts.get(o["material"], {})
+        textured = rmat.material_has_textures(md)
+        if o["kind"] == "mesh":
+            return                                  # (its UVs came with it: _mesh_object)
+        fmats = o.get("face_materials")
+        slots = {}
+        for mi in sorted({m for m in (fmats or ()) if m >= 0}):
+            m2 = self.material(mi)
+            if m2 is not None:
+                me.materials.append(m2)
+                slots[mi] = len(me.materials) - 1
+        if fmats and store.is_unbuilt(obj):          # (the export writes them with Rhino's own body)
+            obj[store.PROP_RHINO_FACES] = json.dumps([slots.get(m, 0) for m in fmats])
+        sm = g.get("saved_mesh")
+        if isinstance(sm, dict):
+            fi = np.asarray(sm.get("face_index", ()), np.int64)
+            if fmats and len(fi) == len(me.polygons):
+                per_face = np.array([slots.get(m, 0) for m in fmats], np.int32)
+                me.polygons.foreach_set("material_index", per_face[fi])
+            uv = sm.get("uvs")
+            if textured and uv is not None and len(uv) == len(me.vertices):
+                set_vertex_uvs(me, np.asarray(uv, np.float32))
+        # for the meshes the body gets once it is built (facetex): each face found again by a point inside it
+        info = g.get("face_info")
+        d = {}
+        f = self.f
+        if info and fmats:
+            d["faces"] = [[slots[m], [c * f for c in info[k]["anchor"]]]
+                          for k, m in enumerate(fmats) if m in slots and k < len(info)]
+        if textured:
+            r = {}
+            if info:
+                r["pack"] = [[[c * f for c in x["anchor"]], list(x["pack"][:4]), bool(x["pack"][4]), bool(x["rev"])]
+                             for x in info]
+            mp = o.get("mapping")
+            if mp is not None:
+                to_file = np.diag([1.0 / f, 1.0 / f, 1.0 / f, 1.0])
+                r["mapping"] = {"bytes": base64.b64encode(bytes(mp["bytes"])).decode("ascii"),
+                                "xform": [list(map(float, row)) for row in mp["xform"]],
+                                "to_file": to_file.ravel().tolist(), "plugin": mp.get("plugin", ""),
+                                "channel": int(mp.get("channel", 1))}
+            d["rhino"] = r
+        if d:
+            obj[facetex.PROP] = json.dumps(d)
+            if not isinstance(sm, dict) and not store.is_unbuilt(obj):
+                # meshed here (the file has no mesh of it): mesh it again, now with its materials and UVs
+                facetex.rewrite(obj, self.context)
 
 
 AUTO_MIN = 1000      # Block Instances "Auto": a layer's instances of one block become one object above this many
@@ -517,13 +594,15 @@ AUTO_MIN = 1000      # Block Instances "Auto": a layer's instances of one block 
 
 def import_into_scene(context, path, stitch=True, extra_scale=1.0, layers_as_collections=True,
                       curves=True, meshes=True, subd=True, blocks=True, progress=None, block_instances='AUTO',
-                      exact_bodies='AT_IMPORT'):
+                      exact_bodies='AT_IMPORT', materials=True, lights=True, cameras=True):
     """Import a .3dm file; returns (objects, report). progress(fraction, text), if given, hears each step.
     block_instances: 'AUTO', 'ONE_OBJECT' (one instancer per layer and block) or 'SEPARATE' (one object each).
     exact_bodies: 'AT_IMPORT' (every body built now) or 'WHEN_NEEDED' (bodies with a mesh saved in the file
-    wait unbuilt, showing that mesh, until something reads their B-rep: store.ensure_built)."""
+    wait unbuilt, showing that mesh, until something reads their B-rep: store.ensure_built).
+    materials: Blender materials with textures (else only their colour); lights; cameras (named views)."""
     return iojobs.run_sync(import_steps(context, path, stitch, extra_scale, layers_as_collections, curves, meshes,
-                                        subd, blocks, block_instances=block_instances, exact_bodies=exact_bodies),
+                                        subd, blocks, block_instances=block_instances, exact_bodies=exact_bodies,
+                                        materials=materials, lights=lights, cameras=cameras),
                            progress)
 
 
@@ -571,7 +650,7 @@ def _weight(o):
 
 def import_steps(context, path, stitch=True, extra_scale=1.0, layers_as_collections=True,
                  curves=True, meshes=True, subd=True, blocks=True, out=None, block_instances='AUTO',
-                 exact_bodies='AT_IMPORT'):
+                 exact_bodies='AT_IMPORT', materials=True, lights=True, cameras=True):
     """import_into_scene as a job generator (iojobs): yields its progress, returns (objects, report).
     out, a dict if given, holds "objects" and "report" as they grow: what a stopped import keeps."""
     t0 = time.time()
@@ -591,12 +670,13 @@ def import_steps(context, path, stitch=True, extra_scale=1.0, layers_as_collecti
     stem = os.path.splitext(os.path.basename(path))[0]
     root = bpy.data.collections.new(stem)
     (context.collection or context.scene.collection).children.link(root)
-    S = _Scene(context, model, root, layers_as_collections)
+    S = _Scene(context, model, root, layers_as_collections, path=path, f=f, materials=materials)
     builder = BrepBuilder(fk, tol_mm)
     report = {"bodies": 0, "surfaces": 0, "faces": 0, "failed": 0, "solids": 0, "curves": 0, "meshes": 0,
               "subd": 0, "instances": 0, "unbuilt": 0, "skipped": {}, "reasons": builder.reasons, "seconds": 0.0,
               "units": mpu, "unit_system": st.get("unit_system"), "scale": f, "bbox": None,
-              "scene_scale": sc}
+              "scene_scale": sc, "materials": 0, "textures": 0, "textures_missing": [], "lights": 0,
+              "cameras": 0}
     if "bbox" in model:     # the model's size, for the report
         report["bbox"] = model["bbox"]
     else:                   # (a kernel from before read_3dm gave it)
@@ -699,13 +779,66 @@ def import_steps(context, path, stitch=True, extra_scale=1.0, layers_as_collecti
         if obj is None:
             continue
         S.dress(obj, o)
-        if not o.get("visible", True) and obj.name in context.view_layer.objects:
-            obj.hide_set(True)
+        if not o.get("visible", True):
+            obj.hide_render = True
+            if obj.name in context.view_layer.objects:
+                obj.hide_set(True)
         obj["nproto_3dm_source"] = os.path.basename(path)
         if coll is root or coll in S.layer_coll.values():
             objs.append(obj)
+    if (lights and model.get("lights")) or (cameras and model.get("views")):
+        yield (0.99, "Lights and named views", False)
+        objs += _lights_and_cameras(context, model, S, root, f, report, lights, cameras)
+    report["materials"] = len({m.name for m in S.materials.values() if m is not None})
+    if S.finder is not None:
+        report["textures"] = sum(S.finder.where.values())
+        report["textures_missing"] = list(S.finder.missing)
+        report["textures_where"] = dict(S.finder.where)
     report["seconds"] = time.time() - t0
     return objs, report
+
+
+def _lights_and_cameras(context, model, S, root, f, report, lights, cameras):
+    """Rhino's lights (on their layers) and named views (cameras, in a "Named Views" collection)."""
+    made = []
+    # where a light's brightness is matched: the middle of the objects (the median of their centres, so a huge
+    # surrounding sphere or ground does not move it), else of the model's box
+    C = [np.mean(np.array([o.matrix_world @ Vector(c) for c in o.bound_box], float), axis=0)
+         for o in root.all_objects if o.type == 'MESH' and len(o.data.vertices)]
+    bb = report.get("bbox")
+    if C:
+        center = tuple(float(x) for x in np.median(np.array(C), axis=0))
+    elif bb:
+        center = tuple(0.5 * (float(bb[0][i]) + float(bb[1][i])) * f for i in range(3))
+    else:
+        center = (0.0, 0.0, 0.0)
+    sl = context.scene.unit_settings.scale_length or 1.0
+    if lights:
+        for L in model.get("lights", ()):
+            obj = rmat.make_light(L, f, center, sl)
+            if obj is None:
+                continue
+            S.layer_collection(L.get("layer", -1)).objects.link(obj)
+            if not L.get("visible", True):
+                obj.hide_render = True
+                if obj.name in context.view_layer.objects:
+                    obj.hide_set(True)
+            report["lights"] += 1
+            made.append(obj)
+    views = model.get("views", ()) if cameras else ()
+    if views:
+        coll = bpy.data.collections.new("Named Views")
+        root.children.link(coll)
+        r = context.scene.render
+        aspect = (r.resolution_x * r.pixel_aspect_x) / max(r.resolution_y * r.pixel_aspect_y, 1e-9)
+        for V in views:
+            obj = rmat.make_camera(V, f, aspect)
+            coll.objects.link(obj)
+            report["cameras"] += 1
+            made.append(obj)
+        if context.scene.camera is None and made:
+            context.scene.camera = next(o for o in made if o.type == 'CAMERA')
+    return made
 
 
 def _layer_collection(lc, coll):
@@ -716,6 +849,14 @@ def _layer_collection(lc, coll):
         if r is not None:
             return r
     return None
+
+
+def set_vertex_uvs(me, uv):
+    """A "UVMap" from texture coordinates per vertex (n, 2)."""
+    lv = np.zeros(len(me.loops), dtype=np.int64)
+    me.loops.foreach_get("vertex_index", lv)
+    layer = me.uv_layers.get(facetex.UV_NAME) or me.uv_layers.new(name=facetex.UV_NAME)
+    layer.data.foreach_set("uv", np.ascontiguousarray(uv[lv], np.float32).ravel())
 
 
 def _new_mesh_object(name, coll):
@@ -811,11 +952,7 @@ def _mesh_object(name, md, f, coll):
     clean = store.fill_mesh(me, V, md["faces"])     # faces: (m, 4) from the kernel, or a sequence of 3 or 4 each
     uvs = md.get("uvs")
     if uvs is not None and len(uvs) and len(uvs) == len(V):
-        uv = me.uv_layers.new(name="UVMap")
-        loops_v = np.zeros(len(me.loops), dtype=np.int64)
-        me.loops.foreach_get("vertex_index", loops_v)
-        T = np.asarray(md["uvs"], np.float32)[loops_v]
-        uv.data.foreach_set("uv", T.ravel())
+        set_vertex_uvs(me, np.asarray(uvs, np.float32))
     if not clean:
         me.validate()
     me.update()
@@ -972,6 +1109,11 @@ def draw_summary(layout, context, path, extra_scale=1.0):
               ("other", "other object (skipped)", "other objects (skipped)")) if c.get(k)]
     if parts or not c.get("brep"):
         col.label(text=", ".join(parts) or "No objects")
+    look = [n(v, one, many) for v, one, many in ((d.get("materials", 0), "material", "materials"),
+                                                (c.get("light", 0), "light", "lights"),
+                                                (d.get("views", 0), "named view", "named views")) if v]
+    if look:
+        col.label(text=", ".join(look))
     sc = context.scene.unit_settings.scale_length or 1.0
     sz = size_text(d.get("bbox"), d["unit_system"], mpu / sc * extra_scale, context.scene)
     if sz:
@@ -996,6 +1138,10 @@ def draw_options(layout, props, context):
         row = body.row()
         row.active = props.blocks
         row.prop(props, "block_instances")
+        col = body.column(heading="Look", align=True)
+        col.prop(props, "materials")
+        col.prop(props, "lights")
+        col.prop(props, "cameras")
     header, body = layout.panel("NPROTO_3dm_import_geometry", default_closed=False)
     header.label(text="Geometry")
     if body:
@@ -1035,6 +1181,12 @@ class NPROTO_OT_import_3dm(bpy.types.Operator, ImportHelper):
     extra_scale: FloatProperty(name="Scale", default=1.0, min=1e-6, soft_max=1000.0,
                                description="Extra scale on top of the file's own units (1: true size in the "
                                            "scene's units)")
+    materials: BoolProperty(name="Materials", default=True,
+                            description="Rhino's materials as Blender materials, with their textures, per-face "
+                                        "materials and Rhino's texture coordinates (off: only their colour)")
+    lights: BoolProperty(name="Lights", default=True, description="Rhino's lights as Blender lights")
+    cameras: BoolProperty(name="Named Views", default=True,
+                          description="Rhino's named views as cameras, with the same view")
     exact_bodies: EnumProperty(name="Exact Bodies", default='WHEN_NEEDED', items=[
         ('WHEN_NEEDED', "When Needed", "Show each polysurface with the mesh Rhino saved for it, and build its exact "
                                        "body when a tool first needs it (large files open in seconds)"),
@@ -1059,12 +1211,13 @@ class NPROTO_OT_import_3dm(bpy.types.Operator, ImportHelper):
             bpy.ops.object.mode_set(mode='OBJECT')
         args = self._args()
         bi, eb = self.block_instances, self.exact_bodies      # (the job runs after this operator is gone)
+        look = {"materials": self.materials, "lights": self.lights, "cameras": self.cameras}
         if self.options.is_invoke and iojobs.interactive(context):
             # from the UI: a job with a progress bar (a script calling the operator gets the result at once)
             out = {}
 
             def make(jc):
-                return import_steps(jc, *args, out=out, block_instances=bi, exact_bodies=eb)
+                return import_steps(jc, *args, out=out, block_instances=bi, exact_bodies=eb, **look)
 
             def finish(ctx, result, stopped, error):
                 objs, rep = result if result else (out.get("objects", []), out.get("report"))
@@ -1081,7 +1234,7 @@ class NPROTO_OT_import_3dm(bpy.types.Operator, ImportHelper):
             iojobs.start(context, f"Importing {os.path.basename(self.filepath)}", make, finish, undo=True)
             return {'FINISHED'}
         try:
-            objs, rep = import_into_scene(context, *args, block_instances=bi, exact_bodies=eb)
+            objs, rep = import_into_scene(context, *args, block_instances=bi, exact_bodies=eb, **look)
         except Exception as exc:
             self.report({'ERROR'}, f".3dm import failed: {exc}")
             return {'CANCELLED'}
@@ -1123,8 +1276,9 @@ def report_message(rep):
         parts.append(n("bodies", "polysurface", "polysurfaces") + f" ({rep['solids']} closed)")
     for k, one, many in (("surfaces", "surface", "surfaces"), ("curves", "curve", "curves"),
                          ("meshes", "mesh", "meshes"), ("subd", "SubD", "SubD"),
-                         ("instances", "block instance", "block instances")):
-        if rep[k]:
+                         ("instances", "block instance", "block instances"), ("materials", "material", "materials"),
+                         ("lights", "light", "lights"), ("cameras", "camera", "cameras")):
+        if rep.get(k):
             parts.append(n(k, one, many))
     msg = "Imported " + (", ".join(parts) or "nothing") + ", " + n("faces", "face", "faces")
     name = UNIT_NAMES.get(rep.get("unit_system"), (None,))[0]
@@ -1141,11 +1295,15 @@ def report_message(rep):
         msg += f" ({rep['unbuilt']} built when a tool needs them)"
     if rep["skipped"]:
         msg += " -- skipped: " + ", ".join(f"{k} ({v})" for k, v in sorted(rep["skipped"].items()))
+    missing = rep.get("textures_missing") or []
+    if missing:
+        names = ", ".join(rmat.basename(p) for p in missing[:3]) + (", ..." if len(missing) > 3 else "")
+        msg += f" -- {len(missing)} texture{'' if len(missing) == 1 else 's'} not found: {names}"
     if rep["failed"]:
         top = sorted(rep["reasons"].items(), key=lambda kv: -kv[1])[:3]
         msg += f" -- {rep['failed']} could not be built: " + "; ".join(f"{k} ({v})" for k, v in top)
         return {'WARNING'}, msg
-    return {'INFO'}, msg
+    return ({'WARNING'} if missing else {'INFO'}), msg
 
 
 def menu_import(self, context):

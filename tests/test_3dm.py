@@ -800,6 +800,197 @@ if lazy_files:
           got is not None and store.is_unbuilt(got) and bytes(got[store.PROP_RHINO]) == bytes(keep[store.PROP_RHINO])
           and store.unbuilt_info(got) == store.unbuilt_info(keep))
 
+# --- materials, textures, lights and named views -------------------------------------------------------
+# tests/data/3dm_look: a scene made in Rhino 8 (look_*.3dm: the same file with its textures inside and by
+# path), and where Rhino projects eight points in each named view (views_ndc.json)
+from blender_nurbs import facetex, pivot, rhino_materials as rmat
+from bpy_extras.object_utils import world_to_camera_view
+from mathutils import Vector
+LOOK = os.path.join(ROOT, "tests", "data", "3dm_look")
+
+
+def clear_look():
+    clear()
+    for c in (bpy.data.materials, bpy.data.images, bpy.data.lights, bpy.data.cameras, bpy.data.meshes):
+        bpy.data.batch_remove(list(c))
+
+
+def obj_named(name):
+    return next((o for o in bpy.data.objects if o.name.split(".")[0] == name), None)
+
+
+def links_into(mat, socket):
+    b = rmat.principled(mat)
+    return [l.from_node.type for l in b.inputs[socket].links] if b else []
+
+
+def poly_materials(o):
+    mi = np.zeros(len(o.data.polygons), np.int32)
+    o.data.polygons.foreach_get("material_index", mi)
+    return {o.data.materials[i].name.split(".")[0] for i in set(mi.tolist())}
+
+
+def corner_uvs(o):
+    me = o.data
+    uv = np.zeros(len(me.loops) * 2, np.float32)
+    me.uv_layers["UVMap"].data.foreach_get("uv", uv)
+    return uv.reshape(-1, 2)
+
+
+def mapped_uvs(o):
+    """What Rhino's mapping gives the object's corners now (in the .3dm's coordinates, through the kernel)."""
+    import base64
+    m = json.loads(o[facetex.PROP])["rhino"]["mapping"]
+    me = o.data
+    lv = np.zeros(len(me.loops), np.int64)
+    me.loops.foreach_get("vertex_index", lv)
+    co = np.zeros(len(me.vertices) * 3)
+    me.vertices.foreach_get("co", co)
+    N = np.zeros(len(me.loops) * 3, np.float32)
+    me.corner_normals.foreach_get("vector", N)
+    M = np.array(o.matrix_world, float)
+    W = co.reshape(-1, 3)[lv] @ M[:3, :3].T + M[:3, 3]
+    f = 0.001 / (ctx.scene.unit_settings.scale_length or 1.0)
+    NW = N.reshape(-1, 3).astype(float) @ np.linalg.inv(M[:3, :3])
+    NW /= np.linalg.norm(NW, axis=1)[:, None]
+    return np.asarray(ext.texture_coords(base64.b64decode(m["bytes"]), m["xform"], W / f, NW))
+
+
+if not os.path.isfile(os.path.join(LOOK, "look_embedded.3dm")):
+    print("SKIP materials, lights and named views: no", LOOK)
+else:
+    clear_look()
+    objs, rep = ri.import_into_scene(ctx, os.path.join(LOOK, "look_embedded.3dm"), exact_bodies='WHEN_NEEDED')
+    names = sorted({m.name.split(".")[0] for m in bpy.data.materials})
+    check("look: one material per Rhino material (copies of one become one)",
+          names == ["Base Grey", "Blue Metal", "Checker", "Glass", "Green", "Red Paint"] and len(bpy.data.materials) == 6,
+          str(names))
+    chk = bpy.data.materials.get("Checker")
+    check("look: colour texture and bump map in the material", chk is not None
+          and links_into(chk, "Base Color") == ['TEX_IMAGE'] and links_into(chk, "Normal") == ['BUMP'])
+    check("look: textures inside the .3dm packed into the .blend",
+          rep.get("textures_where", {}).get("inside") == 2 and all(i.packed_file for i in bpy.data.images),
+          str(rep.get("textures_where")))
+    pb = {m.name.split(".")[0]: rmat.principled(m).inputs for m in bpy.data.materials}
+    check("look: glass lets light through, metal is metal, varnish is a coat",
+          abs(pb["Glass"]["Transmission Weight"].default_value - 0.9) < 1e-6
+          and abs(pb["Glass"]["IOR"].default_value - 1.5) < 1e-6
+          and abs(pb["Blue Metal"]["Metallic"].default_value - 0.8) < 1e-6
+          and abs(pb["Red Paint"]["Coat Weight"].default_value - 0.3) < 1e-6)
+    ext_obj = obj_named("Extrusion")
+    check("look: a layer's material on its objects", ext_obj is not None and ext_obj.active_material is not None
+          and ext_obj.active_material.name.startswith("Blue Metal"))
+    check("look: Rhino's texture coordinates on textured bodies and meshes",
+          all(obj_named(n) is not None and "UVMap" in obj_named(n).data.uv_layers
+              for n in ("Box", "Sphere", "Cylinder", "Mesh")))
+    faces_obj = obj_named("Faces")
+    check("look: per-face materials", faces_obj is not None
+          and poly_materials(faces_obj) == {"Base Grey", "Red Paint", "Green"}, str(poly_materials(faces_obj)))
+    kinds = sorted(o.data.type for o in bpy.data.objects if o.type == 'LIGHT')
+    check("look: lights", kinds == ['AREA', 'POINT', 'SPOT', 'SUN'], str(kinds))
+    msg = ri.report_message(rep)[1]
+    check("look: the report names materials, lights and cameras",
+          "6 materials" in msg and "4 lights" in msg and "3 cameras" in msg, msg)
+
+    # named views: where Rhino shows each point is where the camera shows it, in a wide and a tall scene frame
+    VN = json.load(open(os.path.join(LOOK, "views_ndc.json")))
+    for res in ((1920, 1080), (900, 1600)):
+        clear_look()
+        ctx.scene.render.resolution_x, ctx.scene.render.resolution_y = res
+        ri.import_into_scene(ctx, os.path.join(LOOK, "look_embedded.3dm"), exact_bodies='WHEN_NEEDED')
+        asp = res[0] / res[1]
+        worst = 0.0
+        for name, v in VN["views"].items():
+            cam = obj_named(name)
+            ra = v["aspect"]
+            for p, (nx, ny) in zip(VN["points"], v["ndc"]):
+                q = world_to_camera_view(ctx.scene, cam, Vector(p) * 0.001)
+                bx, by = (nx, 0.5 + (ny - 0.5) * asp / ra) if ra >= asp else (0.5 + (nx - 0.5) * ra / asp, ny)
+                worst = max(worst, abs(q.x - bx), abs(q.y - by))
+        check(f"look: named views as cameras, {res[0]} x {res[1]} frame (worst {worst:.1e})", worst < 1e-5)
+    ctx.scene.render.resolution_x, ctx.scene.render.resolution_y = 1920, 1080
+
+    # bodies built later keep Rhino's look: the sphere's planar mapping, also after Set Origin; per-face
+    # materials; the box's faces in their parts of the texture square
+    sph = obj_named("Sphere")
+    sph.select_set(True)
+    ctx.view_layer.objects.active = sph
+    bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY')
+    pivot.check(sph)
+    store.ensure_built(sph)
+    facetex.rewrite(sph)
+    check("look: a built body keeps its planar mapping after Set Origin",
+          np.abs(corner_uvs(sph) - mapped_uvs(sph)).max() < 1e-5)
+    faces_obj = obj_named("Faces")
+    store.ensure_built(faces_obj)
+    facetex.rewrite(faces_obj)
+    check("look: per-face materials on the built body", poly_materials(faces_obj) == {"Base Grey", "Red Paint", "Green"})
+    box = obj_named("Box")
+    store.ensure_built(box)
+    facetex.rewrite(box)
+    uv = corner_uvs(box)
+    check("look: a built body's faces in Rhino's texture square", uv.min() > -1e-6 and uv.max() < 1 + 1e-6
+          and np.ptp(uv, axis=0).min() > 0.5, f"{uv.min(axis=0)} {uv.max(axis=0)}")
+
+    # back to Rhino: materials (physically based), textures inside, per-face materials, mapping, lights,
+    # named views
+    clear_look()
+    ri.import_into_scene(ctx, os.path.join(LOOK, "look_embedded.3dm"), exact_bodies='WHEN_NEEDED')
+    ctx.view_layer.update()
+    for mode in ('WHEN_NEEDED', 'BUILT'):
+        if mode == 'BUILT':
+            for o in bpy.data.objects:
+                if store.is_unbuilt(o):
+                    store.ensure_built(o)
+        q = os.path.join(TMP, f"look_rt_{mode}.3dm")
+        st = rx.export_3dm(ctx, q, rx.export_objects(ctx), unit="MM", meshes=True)
+        m = ext.read_3dm(q, lazy_breps=True)
+        mats = {x["index"]: x for x in m["materials"]}
+        chk_d = next(x for x in m["materials"] if x["name"] == "Checker")
+        check(f"round trip ({mode}): materials physically based, textures inside the file",
+              "pbr" in chk_d and sorted(t["type"] for t in chk_d["textures"]) == [1, 2] and len(m["files"]) == 2,
+              f"{sorted(t['type'] for t in chk_d['textures'])} {list(m['files'])}")
+        fo = next(o for o in m["objects"] if o["name"].startswith("Faces"))
+        fm = sorted({mats[i]["name"] for i in fo.get("face_materials") or [] if i >= 0})
+        check(f"round trip ({mode}): per-face materials", fm == ["Green", "Red Paint"], str(fm))
+        so = next(o for o in m["objects"] if o["name"].startswith("Sphere"))
+        check(f"round trip ({mode}): the planar mapping", (so.get("mapping") or {}).get("type") == 2)
+        check(f"round trip ({mode}): lights with Rhino's intensities",
+              sorted(round(L["intensity"], 6) for L in m["lights"]) == [0.5, 0.8, 1.0, 1.5])
+        check(f"round trip ({mode}): named views", sorted(v["name"] for v in m["views"])
+              == ["Front Parallel", "Persp 50", "Two Point"])
+        mo = next(o for o in m["objects"] if o["kind"] == "mesh")
+        check(f"round trip ({mode}): a mesh keeps its texture coordinates", len(mo["geometry"]["uvs"]) > 0)
+    clear_look()
+    objs, rep = ri.import_into_scene(ctx, q, exact_bodies='WHEN_NEEDED')
+    check("round trip: read back, per-face materials and packed textures again",
+          poly_materials(obj_named("Faces")) == {"Base Grey", "Red Paint", "Green"}
+          and rep.get("textures_where", {}).get("inside") == 2)
+
+    # Materials off: colours only; textures by path; a texture whose folder moved
+    clear_look()
+    ri.import_into_scene(ctx, os.path.join(LOOK, "look_embedded.3dm"), materials=False, lights=False, cameras=False)
+    check("look off: colours only, no textures, lights or cameras",
+          not bpy.data.images and not any(o.type in ('LIGHT', 'CAMERA') for o in bpy.data.objects)
+          and all(rmat.principled(m) is None or not rmat.principled(m).inputs["Base Color"].links
+                  for m in bpy.data.materials))
+    clear_look()
+    objs, rep = ri.import_into_scene(ctx, os.path.join(LOOK, "look_linked.3dm"))
+    check("textures by path: loaded from disk", rep.get("textures_where", {}).get("disk") == 2
+          and not any(i.packed_file for i in bpy.data.images), str(rep.get("textures_where")))
+    proj = os.path.join(TMP, "proj")
+    os.makedirs(os.path.join(proj, "textures"), exist_ok=True)
+    os.makedirs(os.path.join(proj, "rhino"), exist_ok=True)
+    import shutil
+    shutil.copy(os.path.join(LOOK, "look_color.png"), os.path.join(proj, "textures", "look_color.png"))
+    finder = rmat.TextureFinder(os.path.join(proj, "rhino", "model.3dm"), {})
+    hit = finder.locate(r"J:\Studio Dropbox\SERVER\proj\textures\look_color.png")
+    check("textures: found by the end of their path under a folder above the .3dm (a moved drive)",
+          hit is not None and hit[0] == "moved" and os.path.samefile(hit[1], os.path.join(proj, "textures",
+                                                                                         "look_color.png")))
+    clear_look()
+
+
 # --- Rhino's own files (optional) ------------------------------------------------------------
 ex = os.path.join(ROOT, "third_party", "opennurbs", "example_files")
 files = sorted(glob.glob(os.path.join(ex, "V[4-8]", "*.3dm")))

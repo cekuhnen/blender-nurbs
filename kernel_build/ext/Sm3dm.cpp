@@ -28,7 +28,9 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <cwctype>
 #include <memory>
+#include <set>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -375,13 +377,9 @@ py::list xform_rows(const ON_Xform& x)
     return rows;
 }
 
-// The display mesh Rhino saved with a brep or extrusion (its render mesh), all faces joined:
-// {"vertices": (n, 3) float64, "normals": (n, 3) float32 or (0, 3), "faces": (m, 4) int32 (a triangle's
-// 4th index -1)}; None when a face has none (a file saved without them). Rhino draws these on open:
-// meshing the exact faces again takes far longer (minutes for a file with thousands of bodies).
-py::object saved_mesh(const ON_Geometry* g)
+// The render meshes Rhino saved with a brep (one per face) or an extrusion (one); false when one is missing.
+bool saved_parts(const ON_Geometry* g, std::vector<const ON_Mesh*>& parts)
 {
-    std::vector<const ON_Mesh*> parts;
     auto take = [&](const ON_Mesh* m) {
         if (m == nullptr || m->VertexCount() == 0 || m->FaceCount() == 0)
             return false;
@@ -392,14 +390,25 @@ py::object saved_mesh(const ON_Geometry* g)
     {
         for (int fi = 0; fi < b->m_F.Count(); ++fi)
             if (!take(b->m_F[fi].Mesh(ON::render_mesh)))
-                return py::none();
+                return false;
     }
     else if (const ON_Extrusion* x = ON_Extrusion::Cast(g))
     {
         if (!take(x->Mesh(ON::render_mesh)))
-            return py::none();
+            return false;
     }
-    if (parts.empty())
+    return !parts.empty();
+}
+
+// The display mesh Rhino saved with a brep or extrusion (its render mesh), all faces joined:
+// {"vertices": (n, 3) float64, "normals": (n, 3) float32 or (0, 3), "faces": (m, 4) int32 (a triangle's
+// 4th index -1), "face_index": (m,) int32 (the brep face of each polygon; 0 for an extrusion)}; None when a
+// face has none (a file saved without them). Rhino draws these on open: meshing the exact faces again takes
+// far longer (minutes for a file with thousands of bodies).
+py::object saved_mesh(const ON_Geometry* g)
+{
+    std::vector<const ON_Mesh*> parts;
+    if (!saved_parts(g, parts))
         return py::none();
     py::ssize_t nv = 0, nf = 0;
     bool normals = true;
@@ -412,12 +421,18 @@ py::object saved_mesh(const ON_Geometry* g)
     py::array_t<double> V({nv, (py::ssize_t)3});
     py::array_t<float> N({normals ? nv : (py::ssize_t)0, (py::ssize_t)3});
     py::array_t<int> F({nf, (py::ssize_t)4});
+    py::array_t<int> FI(nf);
     auto vr = V.mutable_unchecked<2>();
     auto nr = N.mutable_unchecked<2>();
     auto fr = F.mutable_unchecked<2>();
+    auto fir = FI.mutable_unchecked<1>();
+    const bool brep = ON_Brep::Cast(g) != nullptr;
     py::ssize_t vo = 0, fo = 0;
-    for (const ON_Mesh* m : parts)
+    for (size_t pi = 0; pi < parts.size(); ++pi)
     {
+        const ON_Mesh* m = parts[pi];
+        for (int i = 0; i < m->FaceCount(); ++i)
+            fir(fo + i) = brep ? (int)pi : 0;
         const int n = m->VertexCount();
         for (int i = 0; i < n; ++i)
         {
@@ -448,6 +463,7 @@ py::object saved_mesh(const ON_Geometry* g)
     d["vertices"] = V;
     d["normals"] = N;
     d["faces"] = F;
+    d["face_index"] = FI;
     return d;
 }
 
@@ -694,6 +710,422 @@ void geometry_entry(const ON_Geometry* g, py::dict& o, bool lazy = false)
     o["geometry"] = py::none();
 }
 
+// ---------------------------------------------------------------------------
+// Materials, textures, files inside the .3dm, texture mappings, lights and named views
+// ---------------------------------------------------------------------------
+
+py::tuple point_tuple(const ON_3dPoint& p)
+{
+    return py::make_tuple(p.x, p.y, p.z);
+}
+
+py::tuple vector_tuple(const ON_3dVector& v)
+{
+    return py::make_tuple(v.x, v.y, v.z);
+}
+
+py::tuple color4f(const ON_4fColor& c)
+{
+    return py::make_tuple(c.Red(), c.Green(), c.Blue(), c.Alpha());
+}
+
+// {"type": ON_Texture::TYPE, "on", "path" (as Rhino saved it), "relative", "channel" (mapping channel),
+//  "uvw": 4 x 4 rows, "amount" (blend constant), "mode", "bump": (lo, hi), "linear", "clamp"}
+py::dict texture_dict(const ON_Texture& t)
+{
+    py::dict d;
+    d["type"] = (int)t.m_type;
+    d["on"] = t.m_bOn;
+    d["path"] = utf8(t.m_image_file_reference.FullPath());
+    d["relative"] = utf8(t.m_image_file_reference.RelativePath());
+    d["channel"] = (int)t.m_mapping_channel_id;
+    d["uvw"] = xform_rows(t.m_uvw);
+    d["amount"] = t.m_blend_constant_A;
+    d["mode"] = (int)t.m_mode;
+    d["bump"] = py::make_tuple(t.m_bump_scale[0], t.m_bump_scale[1]);
+    d["linear"] = t.m_bTreatAsLinear;
+    d["clamp"] = t.m_wrapu == ON_Texture::WRAP::clamp_wrap;
+    return d;
+}
+
+// A material as Rhino keeps its simple form (what Rhino's own viewport shows, for every render engine), its
+// physically based form when it has one, its textures, and its material channels ({channel: material
+// index}: the materials single faces of a polysurface use).
+py::dict material_dict(const ON_Material& m, const ONX_Model& model)
+{
+    py::dict d;
+    d["index"] = m.Index();
+    d["id"] = id_str(m.Id());
+    d["name"] = utf8(m.Name());
+    d["color"] = color_tuple(m.Diffuse());
+    d["ambient"] = color_tuple(m.Ambient());
+    d["emission"] = color_tuple(m.Emission());
+    d["specular"] = color_tuple(m.Specular());
+    d["reflection"] = color_tuple(m.m_reflection);
+    d["transparent"] = color_tuple(m.m_transparent);
+    d["transparency"] = m.Transparency();
+    d["reflectivity"] = m.Reflectivity();
+    d["shine"] = m.Shine() / ON_Material::MaxShine;
+    d["ior"] = m.m_index_of_refraction;
+    d["fresnel"] = m.FresnelReflections();
+    d["reflection_glossiness"] = m.m_reflection_glossiness;
+    d["refraction_glossiness"] = m.m_refraction_glossiness;
+    d["unlit"] = m.DisableLighting();
+    if (m.IsPhysicallyBased())
+    {
+        const std::shared_ptr<ON_PhysicallyBasedMaterial> p = m.PhysicallyBased();
+        if (p)
+        {
+            py::dict q;
+            q["base_color"] = color4f(p->BaseColor());
+            q["metallic"] = p->Metallic();
+            q["roughness"] = p->Roughness();
+            q["specular"] = p->Specular();
+            q["opacity"] = p->Opacity();
+            q["opacity_ior"] = p->OpacityIOR();
+            q["opacity_roughness"] = p->OpacityRoughness();
+            q["emission"] = color4f(p->Emission());
+            q["clearcoat"] = p->Clearcoat();
+            q["clearcoat_roughness"] = p->ClearcoatRoughness();
+            q["sheen"] = p->Sheen();
+            q["subsurface"] = p->Subsurface();
+            q["anisotropic"] = p->Anisotropic();
+            q["alpha"] = p->Alpha();
+            d["pbr"] = q;
+        }
+    }
+    py::list tex;
+    for (int i = 0; i < m.m_textures.Count(); ++i)
+        tex.append(texture_dict(m.m_textures[i]));
+    d["textures"] = tex;
+    py::dict ch;
+    for (int i = 0; i < m.m_material_channel.Count(); ++i)
+    {
+        const ON_UuidIndex& ui = m.m_material_channel[i];
+        const ON_ModelComponentReference r = model.MaterialFromId(ui.m_id);
+        if (const ON_Material* cm = ON_Material::Cast(r.ModelComponent()))
+            ch[py::int_(ui.m_i)] = cm->Index();
+    }
+    d["channels"] = ch;
+    return d;
+}
+
+// The texture whose coordinates the import computes for an object: the material's colour texture, else its
+// first texture that is on.
+const ON_Texture* main_texture(const ON_Material& m)
+{
+    const ON_Texture* best = nullptr;
+    for (int i = 0; i < m.m_textures.Count(); ++i)
+    {
+        const ON_Texture& t = m.m_textures[i];
+        if (!t.m_bOn || t.m_image_file_reference.FullPath().IsEmpty())
+            continue;
+        if (t.m_type == ON_Texture::TYPE::bitmap_texture)
+            return &t;
+        if (best == nullptr)
+            best = &t;
+    }
+    return best;
+}
+
+// The object's texture mapping channels (Rhino keeps them per render plug-in: the first set that has any).
+const ON_MappingRef* mapping_ref_of(const ON_3dmObjectAttributes& a)
+{
+    const ON_ClassArray<ON_MappingRef>& refs = a.m_rendering_attributes.m_mappings;
+    for (int i = 0; i < refs.Count(); ++i)
+        if (refs[i].m_mapping_channels.Count() > 0)
+            return &refs[i];
+    return nullptr;
+}
+
+// Texture coordinates (u, v per vertex, appended to out) of a mesh, as Rhino computes them for this texture
+// of this material: through the object's mapping on the texture's channel (planar, box, cylinder, sphere...),
+// or from the surface parameters by default. Falls back to the mesh's own; false when it has none.
+bool mesh_tcs(const ON_Mesh& m, const ONX_Model& model, const ON_Material& mat, const ON_Texture& tex,
+              const ON_MappingRef* ref, std::vector<float>& out)
+{
+    const int n = m.VertexCount();
+    const ON_TextureCoordinates* tc = nullptr;
+    if (m.SetCachedTextureCoordinatesFromMaterial(model, mat, ref))
+        tc = m.GetCachedTextureCoordinates(model, tex, ref);
+    if (tc != nullptr && tc->m_T.Count() == n)
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            out.push_back(tc->m_T[i].x);
+            out.push_back(tc->m_T[i].y);
+        }
+        return true;
+    }
+    if (m.m_T.Count() == n)
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            out.push_back((float)m.m_T[i].x);
+            out.push_back((float)m.m_T[i].y);
+        }
+        return true;
+    }
+    return false;
+}
+
+py::array_t<float> uv_array(const std::vector<float>& uv)
+{
+    py::array_t<float> a({(py::ssize_t)(uv.size() / 2), (py::ssize_t)2});
+    std::copy(uv.begin(), uv.end(), a.mutable_data());
+    return a;
+}
+
+// The custom mapping (planar, box, cylinder, sphere...) a texture uses on an object, for texture coordinates
+// of meshes made later (a body built when a tool needs it): {"type", "bytes", "xform" (the object's moves
+// since the mapping was set)}; None for the default surface mapping.
+py::object custom_mapping(const ONX_Model& model, const ON_Texture& tex, const ON_MappingRef* ref)
+{
+    if (ref == nullptr)
+        return py::none();
+    const ON_MappingChannel* mc = ref->MappingChannel(tex.m_mapping_channel_id);
+    if (mc == nullptr)
+        return py::none();
+    const ON_ModelComponentReference r =
+        model.ComponentFromId(ON_ModelComponent::Type::TextureMapping, mc->m_mapping_id);
+    const ON_TextureMapping* tm = ON_TextureMapping::Cast(r.ModelComponent());
+    if (tm == nullptr || tm->m_type == ON_TextureMapping::TYPE::srfp_mapping ||
+        tm->m_type == ON_TextureMapping::TYPE::no_mapping)
+        return py::none();
+    py::dict d;
+    d["type"] = (int)tm->m_type;
+    d["bytes"] = object_bytes(*tm);
+    d["xform"] = xform_rows(mc->m_object_xform.IsZero() ? ON_Xform::IdentityTransformation : mc->m_object_xform);
+    d["plugin"] = id_str(ref->m_plugin_id);
+    d["channel"] = (int)tex.m_mapping_channel_id;
+    return d;
+}
+
+// Per face of a brep: a point inside it (where the import finds the face again once the body is built), the
+// part of the texture square Rhino gave it ("pack": (u0, u1, v0, v1, rotated), from its saved mesh; the
+// whole square without one), whether it is reversed ("rev") and its material channel.
+py::list face_info(const ON_Brep& b)
+{
+    py::list out;
+    for (int fi = 0; fi < b.m_F.Count(); ++fi)
+    {
+        const ON_BrepFace& f = b.m_F[fi];
+        const ON_Mesh* m = f.Mesh(ON::render_mesh);
+        py::dict d;
+        d["channel"] = f.MaterialChannelIndex();
+        d["rev"] = f.m_bRev;          // the import's face runs its surface's u the other way then
+        ON_3dPoint anchor = ON_3dPoint::UnsetPoint;
+        py::object pack = py::make_tuple(0.0, 1.0, 0.0, 1.0, false);
+        if (m != nullptr && m->FaceCount() > 0)
+        {
+            const ON_MeshFace& q = m->m_F[m->FaceCount() / 2];
+            const int k = q.IsTriangle() ? 3 : 4;
+            if (m->m_S.Count() == m->VertexCount())
+            {
+                double s = 0.0, t = 0.0;
+                for (int j = 0; j < k; ++j)
+                {
+                    s += m->m_S[q.vi[j]].x;
+                    t += m->m_S[q.vi[j]].y;
+                }
+                anchor = f.PointAt(s / k, t / k);
+            }
+            else
+            {
+                ON_3dPoint c(0.0, 0.0, 0.0);
+                for (int j = 0; j < k; ++j)
+                    c += ON_3dPoint(m->Vertex(q.vi[j]));
+                anchor = c / k;
+            }
+            if (m->HasPackedTextureRegion())
+                pack = py::make_tuple(m->m_packed_tex_domain[0][0], m->m_packed_tex_domain[0][1],
+                                      m->m_packed_tex_domain[1][0], m->m_packed_tex_domain[1][1],
+                                      m->m_packed_tex_rotate);
+        }
+        if (!anchor.IsValid())
+            anchor = f.PointAt(f.Domain(0).Mid(), f.Domain(1).Mid());
+        d["anchor"] = point_tuple(anchor);
+        d["pack"] = pack;
+        out.append(d);
+    }
+    return out;
+}
+
+// Rhino's lights: [{"name", "id", "style" (ON::light_style), "location", "direction", "length", "width",
+// "color", "intensity", "watts", "spot_angle" (radians, half the cone), "hot_spot", "spot_exponent",
+// "shadow", "enabled", "layer", "visible"}]
+py::list read_lights(const ONX_Model& model)
+{
+    py::list out;
+    ONX_ModelComponentIterator it(model, ON_ModelComponent::Type::RenderLight);
+    for (const ON_ModelComponent* c = it.FirstComponent(); c != nullptr; c = it.NextComponent())
+    {
+        const ON_ModelGeometryComponent* mg = ON_ModelGeometryComponent::Cast(c);
+        const ON_Light* L = mg ? ON_Light::Cast(mg->Geometry(nullptr)) : nullptr;
+        if (L == nullptr)
+            continue;
+        const ON_3dmObjectAttributes* a = mg->Attributes(nullptr);
+        py::dict d;
+        d["name"] = utf8(a != nullptr && !a->m_name.IsEmpty() ? a->m_name : L->LightName());
+        d["id"] = id_str(a != nullptr ? a->m_uuid : L->m_light_id);
+        d["style"] = (int)L->Style();
+        d["location"] = point_tuple(L->Location());
+        d["direction"] = vector_tuple(L->Direction());
+        d["length"] = vector_tuple(L->Length());
+        d["width"] = vector_tuple(L->Width());
+        d["color"] = color_tuple(L->Diffuse());
+        d["intensity"] = L->Intensity();
+        d["watts"] = L->PowerWatts();
+        d["spot_angle"] = L->SpotAngleRadians();
+        d["hot_spot"] = L->HotSpot();
+        d["spot_exponent"] = L->SpotExponent();
+        d["shadow"] = L->ShadowIntensity();
+        d["enabled"] = L->IsEnabled();
+        d["layer"] = a != nullptr ? a->m_layer_index : -1;
+        d["visible"] = a == nullptr || (a->IsVisible() && a->Mode() != ON::hidden_object);
+        out.append(d);
+    }
+    return out;
+}
+
+// Rhino's named views: [{"name", "projection" ("perspective", "parallel", "two_point"), "location", "x", "y",
+// "z" (the camera's frame: z points back from the view), "frustum": (left, right, bottom, top, near, far),
+// "target", "lens" (Rhino's 35 mm lens length)}]
+py::list read_views(const ONX_Model& model)
+{
+    py::list out;
+    const ON_ClassArray<ON_3dmView>& views = model.m_settings.m_named_views;
+    for (int i = 0; i < views.Count(); ++i)
+    {
+        const ON_3dmView& v = views[i];
+        const ON_Viewport& vp = v.m_vp;
+        double l, r, b, t, n, f;
+        if (!vp.GetFrustum(&l, &r, &b, &t, &n, &f))
+            continue;
+        py::dict d;
+        d["name"] = utf8(v.m_name);
+        d["projection"] = vp.IsTwoPointPerspectiveProjection() ? "two_point"
+                          : vp.IsPerspectiveProjection()       ? "perspective"
+                                                               : "parallel";
+        d["location"] = point_tuple(vp.CameraLocation());
+        d["x"] = vector_tuple(vp.CameraX());
+        d["y"] = vector_tuple(vp.CameraY());
+        d["z"] = vector_tuple(vp.CameraZ());
+        d["frustum"] = py::make_tuple(l, r, b, t, n, f);
+        d["target"] = point_tuple(vp.TargetPoint());
+        double lens = 0.0;
+        vp.GetCamera35mmLensLength(&lens);
+        d["lens"] = lens;
+        out.append(d);
+    }
+    return out;
+}
+
+std::wstring lower_name(const ON_wString& path)
+{
+    std::wstring s(static_cast<const wchar_t*>(path));
+    const size_t cut = s.find_last_of(L"/\\");
+    if (cut != std::wstring::npos)
+        s = s.substr(cut + 1);
+    std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) { return (wchar_t)towlower(c); });
+    return s;
+}
+
+// The files inside the .3dm (Rhino 7 and later keep the textures there) whose file names are in `wanted`
+// (lower case): {path as Rhino saved it: bytes}.
+py::dict embedded_files(const ONX_Model& model, const std::set<std::wstring>& wanted)
+{
+    py::dict out;
+    ONX_ModelComponentIterator it(model, ON_ModelComponent::Type::EmbeddedFile);
+    for (const ON_ModelComponent* c = it.FirstComponent(); c != nullptr; c = it.NextComponent())
+    {
+        const ON_EmbeddedFile* ef = ON_EmbeddedFile::Cast(c);
+        if (ef == nullptr || wanted.find(lower_name(ef->Filename())) == wanted.end())
+            continue;
+        ON_Buffer buf;
+        if (!ef->SaveToBuffer(buf))
+            continue;
+        std::string bytes((size_t)buf.Size(), '\0');
+        buf.SeekFromStart(0);
+        if (buf.Read(bytes.size(), bytes.data()) != bytes.size())
+            continue;
+        out[py::str(utf8(ef->Filename()))] = py::bytes(bytes);
+    }
+    return out;
+}
+
+// What an object's material needs from its geometry: the material of each brep face whose material
+// channel names another ("face_materials": material index per face, -1 for the object's own), and, when the
+// material has a texture, the texture coordinates of its saved mesh (or mesh) as Rhino computes them
+// ("uvs"), its custom mapping ("mapping") and its faces' anchors and texture squares ("face_info").
+void material_extras(const ONX_Model& model, const ON_Material& mat, const ON_3dmObjectAttributes& a,
+                     const ON_Geometry* g, py::dict& o)
+{
+    if (!o.contains("kind") || !o.contains("geometry"))
+        return;
+    const std::string kind = o["kind"].cast<std::string>();
+    py::object go = o["geometry"];
+    if ((kind != "brep" && kind != "mesh") || !py::isinstance<py::dict>(go))
+        return;
+    py::dict gd = go.cast<py::dict>();
+    const ON_Brep* b = ON_Brep::Cast(g);
+    bool faces_needed = false;
+    if (b != nullptr)
+    {
+        py::list fm;
+        bool any = false;
+        for (int fi = 0; fi < b->m_F.Count(); ++fi)
+        {
+            const int ch = b->m_F[fi].MaterialChannelIndex();
+            int mi = -1;
+            if (ch > 0)
+            {
+                const ON_ModelComponentReference r = model.MaterialFromId(mat.MaterialChannelIdFromIndex(ch));
+                const ON_Material* fmat = ON_Material::Cast(r.ModelComponent());
+                if (fmat != nullptr && fmat->Index() >= 0 && fmat->Index() != mat.Index())
+                    mi = fmat->Index();
+            }
+            any = any || mi >= 0;
+            fm.append(mi);
+        }
+        if (any)
+        {
+            o["face_materials"] = fm;
+            faces_needed = true;
+        }
+    }
+    const ON_Texture* tex = main_texture(mat);
+    if (tex != nullptr)
+    {
+        const ON_MappingRef* ref = mapping_ref_of(a);
+        std::vector<float> uv;
+        if (const ON_Mesh* m = ON_Mesh::Cast(g))
+        {
+            if (mesh_tcs(*m, model, mat, *tex, ref, uv))
+                gd["uvs"] = uv_array(uv);
+        }
+        else
+        {
+            std::vector<const ON_Mesh*> parts;
+            if (gd.contains("saved_mesh") && !gd["saved_mesh"].is_none() && saved_parts(g, parts))
+            {
+                bool ok = true;
+                for (const ON_Mesh* pm : parts)
+                    ok = ok && mesh_tcs(*pm, model, mat, *tex, ref, uv);
+                if (ok)
+                {
+                    py::dict sm = gd["saved_mesh"].cast<py::dict>();
+                    sm["uvs"] = uv_array(uv);
+                }
+            }
+            o["mapping"] = custom_mapping(model, *tex, ref);
+            faces_needed = faces_needed || b != nullptr;
+        }
+    }
+    if (faces_needed && b != nullptr)
+        gd["face_info"] = face_info(*b);
+}
+
 struct UuidLess
 {
     bool operator()(const ON_UUID& a, const ON_UUID& b) const { return ON_UuidCompare(a, b) < 0; }
@@ -884,12 +1316,14 @@ py::dict read_3dm(const std::string& path, bool group_instances, bool lazy_breps
             d["color"] = color_tuple(l->Color());
             d["visible"] = l->IsVisible();
             d["locked"] = l->IsLocked();
+            d["material"] = l->RenderMaterialIndex();
             layers.append(d);
         }
     }
     out["layers"] = layers;
 
     py::list materials;
+    std::set<std::wstring> texture_names;           // (lower case) for the files inside the .3dm
     {
         ONX_ModelComponentIterator it(model, ON_ModelComponent::Type::RenderMaterial);
         for (const ON_ModelComponent* c = it.FirstComponent(); c != nullptr; c = it.NextComponent())
@@ -897,15 +1331,16 @@ py::dict read_3dm(const std::string& path, bool group_instances, bool lazy_breps
             const ON_Material* m = ON_Material::Cast(c);
             if (m == nullptr)
                 continue;
-            py::dict d;
-            d["index"] = m->Index();
-            d["name"] = utf8(m->Name());
-            d["color"] = color_tuple(m->Diffuse());
-            d["transparency"] = m->Transparency();
-            materials.append(d);
+            materials.append(material_dict(*m, model));
+            for (int i = 0; i < m->m_textures.Count(); ++i)
+                if (!m->m_textures[i].m_image_file_reference.FullPath().IsEmpty())
+                    texture_names.insert(lower_name(m->m_textures[i].m_image_file_reference.FullPath()));
         }
     }
     out["materials"] = materials;
+    out["files"] = embedded_files(model, texture_names);
+    out["lights"] = read_lights(model);
+    out["views"] = read_views(model);
 
     py::list idefs;
     {
@@ -978,7 +1413,14 @@ py::dict read_3dm(const std::string& path, bool group_instances, bool lazy_breps
                 o["layer"] = a->m_layer_index;
                 o["color"] = a->ColorSource() == ON::color_from_object ? py::object(color_tuple(a->m_color))
                                                                          : py::object(py::none());
-                o["material"] = a->MaterialSource() == ON::material_from_object ? a->m_material_index : -1;
+                // the material Rhino renders it with: its own, its layer's (or its block instance's, which the
+                // import cannot tell apart per instance: its own or its layer's then); -1 for the default
+                const ON_ModelComponentReference mr = model.MaterialFromAttributes(*a);
+                const ON_Material* mat = ON_Material::Cast(mr.ModelComponent());
+                o["material"] = mat != nullptr ? mat->Index() : -1;
+                o["material_source"] = (int)a->MaterialSource();
+                if (mat != nullptr && mat->Index() >= 0)
+                    material_extras(model, *mat, *a, g, o);
                 o["visible"] = a->IsVisible() && a->Mode() != ON::hidden_object;
                 o["locked"] = a->Mode() == ON::locked_object;
                 o["definition_object"] = a->IsInstanceDefinitionObject();
@@ -1231,6 +1673,19 @@ ON_Mesh* make_mesh(py::dict d)
     const std::vector<ON_3dPoint> v = points_in(d["vertices"]);
     const std::vector<std::vector<int>> f = faces_in(d["faces"]);
     auto* m = new ON_Mesh((int)f.size(), (int)v.size(), false, false);
+    // texture coordinates, one (u, v) per vertex ("uvs": (n, 2)): Rhino maps a mesh's textures with them
+    if (d.contains("uvs") && !d["uvs"].is_none())
+    {
+        auto uv = d["uvs"].cast<py::array_t<double, py::array::c_style | py::array::forcecast>>();
+        if (uv.ndim() == 2 && uv.shape(1) == 2 && (size_t)uv.shape(0) == v.size())
+        {
+            const double* q = uv.data();
+            m->m_T.Reserve((int)v.size());
+            for (size_t i = 0; i < v.size(); ++i)
+                m->m_T.Append(ON_2fPoint((float)q[2 * i], (float)q[2 * i + 1]));
+            m->m_Ttag.SetDefaultSurfaceParameterMappingTag();
+        }
+    }
     // single precision only, as Blender keeps them: SetVertex with a double point also starts the mesh's
     // double-precision vertex array, which openNURBS writes as well, compressed at zlib's slowest level
     // (a 2.75-million-vertex mesh: 11 s)
@@ -1253,6 +1708,158 @@ ON_Mesh* make_mesh(py::dict d)
 ON::LengthUnitSystem unit_from(int code)
 {
     return ON::LengthUnitSystemFromUnsigned((unsigned int)code);
+}
+
+ON_3dVector vector_from(py::handle h)
+{
+    auto v = h.cast<std::vector<double>>();
+    return ON_3dVector(v.at(0), v.at(1), v.at(2));
+}
+
+ON_Xform xform_from(py::handle h)
+{
+    ON_Xform x(1.0);
+    auto rows = h.cast<std::vector<std::vector<double>>>();
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            x.m_xform[i][j] = rows.at(i).at(j);
+    return x;
+}
+
+double num(py::dict d, const char* key, double fallback)
+{
+    return d.contains(key) && !d[key].is_none() ? d[key].cast<double>() : fallback;
+}
+
+ON_4fColor color4_from(py::handle h)
+{
+    auto c = h.cast<std::vector<double>>();
+    ON_4fColor out;
+    out.SetRGBA((float)c.at(0), (float)c.at(1), (float)c.at(2), c.size() > 3 ? (float)c[3] : 1.0f);
+    return out;
+}
+
+// A material from write_3dm's "materials" entry: Rhino's simple form, its physically based form ("pbr"), its
+// textures ([{"type", "path", "uvw", "amount", "on"}]) and its material channels ("channels": list indices of
+// the materials single faces use with it as their object's material; channel 1 is the first). ids: the id
+// each listed material gets.
+ON_Material material_from(py::dict d, const std::vector<ON_UUID>& ids, size_t self)
+{
+    ON_Material m;
+    m.SetId(ids[self]);
+    m.SetName(wide(d["name"].cast<std::string>()));
+    m.SetDiffuse(color_from(d["color"]));
+    if (d.contains("emission"))
+        m.SetEmission(color_from(d["emission"]));
+    m.SetTransparency(num(d, "transparency", 0.0));
+    m.SetReflectivity(num(d, "reflectivity", 0.0));
+    m.SetShine(num(d, "shine", 0.0) * ON_Material::MaxShine);
+    m.m_index_of_refraction = num(d, "ior", 1.0);
+    m.m_reflection_glossiness = num(d, "reflection_glossiness", 0.0);
+    m.m_refraction_glossiness = num(d, "refraction_glossiness", 0.0);
+    if (d.contains("fresnel"))
+        m.SetFresnelReflections(d["fresnel"].cast<bool>());
+    if (d.contains("textures"))
+        for (auto ht : d["textures"].cast<py::list>())
+        {
+            py::dict td = ht.cast<py::dict>();
+            ON_Texture t;
+            t.m_type = (ON_Texture::TYPE)td["type"].cast<int>();
+            t.m_image_file_reference =
+                ON_FileReference::CreateFromFullPath(wide(td["path"].cast<std::string>()), false, false);
+            t.m_bOn = !td.contains("on") || td["on"].cast<bool>();
+            if (td.contains("uvw"))
+                t.m_uvw = xform_from(td["uvw"]);
+            t.m_blend_constant_A = num(td, "amount", 1.0);
+            t.m_mapping_channel_id = 1;
+            m.m_textures.Append(t);
+        }
+    if (d.contains("channels"))
+    {
+        // Rhino numbers a material's channels 1, 2, 3... in list order (it reads other numbers by position)
+        const std::vector<int> ch = d["channels"].cast<std::vector<int>>();
+        for (size_t j = 0; j < ch.size(); ++j)
+            if (ch[j] >= 0 && (size_t)ch[j] < ids.size())
+                m.m_material_channel.Append(ON_UuidIndex(ids[ch[j]], (int)j + 1));
+    }
+    if (d.contains("pbr") && !d["pbr"].is_none())
+    {
+        py::dict q = d["pbr"].cast<py::dict>();
+        m.ToPhysicallyBased();
+        std::shared_ptr<ON_PhysicallyBasedMaterial> p = m.PhysicallyBased();
+        if (p)
+        {
+            p->SetBaseColor(color4_from(q["base_color"]));
+            p->SetMetallic(num(q, "metallic", 0.0));
+            p->SetRoughness(num(q, "roughness", 0.5));
+            p->SetSpecular(num(q, "specular", 0.5));
+            p->SetOpacity(num(q, "opacity", 1.0));
+            p->SetOpacityIOR(num(q, "opacity_ior", 1.5));
+            p->SetOpacityRoughness(num(q, "opacity_roughness", 0.0));
+            if (q.contains("emission"))
+                p->SetEmission(color4_from(q["emission"]));
+            p->SetClearcoat(num(q, "clearcoat", 0.0));
+            p->SetClearcoatRoughness(num(q, "clearcoat_roughness", 0.0));
+            p->SetSheen(num(q, "sheen", 0.0));
+            p->SetSubsurface(num(q, "subsurface", 0.0));
+            p->SetAnisotropic(num(q, "anisotropic", 0.0));
+            p->SetAlpha(num(q, "alpha", 1.0));
+        }
+    }
+    return m;
+}
+
+// A light from write_3dm's "light" object: {"style", "location", "direction", "length", "width", "color",
+// "intensity", "spot_angle", "hot_spot", "enabled", "name"}
+ON_Light* light_from(py::dict g)
+{
+    auto* L = new ON_Light();
+    L->SetStyle((ON::light_style)g["style"].cast<int>());
+    const std::vector<double> p = g["location"].cast<std::vector<double>>();
+    L->SetLocation(ON_3dPoint(p.at(0), p.at(1), p.at(2)));
+    if (g.contains("direction"))
+        L->SetDirection(vector_from(g["direction"]));
+    if (g.contains("length"))
+        L->SetLength(vector_from(g["length"]));
+    if (g.contains("width"))
+        L->SetWidth(vector_from(g["width"]));
+    if (g.contains("color"))
+        L->SetDiffuse(color_from(g["color"]));
+    L->SetIntensity(num(g, "intensity", 1.0));
+    if (g.contains("spot_angle"))
+        L->SetSpotAngleRadians(num(g, "spot_angle", ON_PI / 6.0));
+    if (g.contains("hot_spot"))
+        L->SetHotSpot(num(g, "hot_spot", 0.5));
+    L->Enable(!g.contains("enabled") || g["enabled"].cast<bool>());
+    if (g.contains("name"))
+        L->SetLightName(wide(g["name"].cast<std::string>()));
+    return L;
+}
+
+// A named view from write_3dm's "views": {"name", "projection" ("perspective" / "parallel"), "location", "x",
+// "y", "z" (the camera's frame), "frustum": (left, right, bottom, top, near, far), "target"}
+ON_3dmView view_from(py::dict d)
+{
+    ON_3dmView v;
+    v.m_name = wide(d["name"].cast<std::string>());
+    ON_Viewport& vp = v.m_vp;
+    vp.SetProjection(d["projection"].cast<std::string>() == "parallel" ? ON::parallel_view : ON::perspective_view);
+    const std::vector<double> p = d["location"].cast<std::vector<double>>();
+    vp.SetCameraLocation(ON_3dPoint(p.at(0), p.at(1), p.at(2)));
+    const ON_3dVector z = vector_from(d["z"]);
+    vp.SetCameraDirection(-z);
+    vp.SetCameraUp(vector_from(d["y"]));
+    auto f = d["frustum"].cast<std::vector<double>>();
+    vp.SetFrustum(f.at(0), f.at(1), f.at(2), f.at(3), f.at(4), f.at(5));
+    const double w = f.at(1) - f.at(0), h = f.at(3) - f.at(2);
+    if (w > 0.0 && h > 0.0)
+        vp.SetScreenPort(0, (int)std::lround(1000.0 * w / std::max(w, h)), (int)std::lround(1000.0 * h / std::max(w, h)), 0);
+    if (d.contains("target"))
+    {
+        const std::vector<double> t = d["target"].cast<std::vector<double>>();
+        vp.SetTargetPoint(ON_3dPoint(t.at(0), t.at(1), t.at(2)));
+    }
+    return v;
 }
 
 py::dict write_3dm(const std::string& path, py::dict data, int version)
@@ -1292,13 +1899,50 @@ py::dict write_3dm(const std::string& path, py::dict data, int version)
             layer_id.push_back(c->Id());
         }
 
+    // files inside the .3dm (textures): {path as the textures name it: bytes}
+    if (data.contains("files"))
+        for (auto kv : data["files"].cast<py::dict>())
+        {
+            const std::string bytes = kv.second.cast<std::string>();
+            ON_Buffer buf;
+            buf.Write(bytes.size(), bytes.data());
+            buf.SeekFromStart(0);
+            ON_EmbeddedFile ef;
+            if (!ef.LoadFromBuffer(buf))
+                throw std::runtime_error("could not embed a texture file");
+            ef.SetFilename(wide(kv.first.cast<std::string>()));
+            model.AddModelComponent(ef, true);
+        }
+
+    // materials: every listed one gets its id first (material channels name each other)
+    std::vector<int> material_index;
+    if (data.contains("materials"))
+    {
+        py::list ml = data["materials"].cast<py::list>();
+        std::vector<ON_UUID> ids(ml.size());
+        for (auto& id : ids)
+            id = ON_CreateId();
+        for (size_t i = 0; i < ml.size(); ++i)
+        {
+            const ON_Material m = material_from(ml[i].cast<py::dict>(), ids, i);
+            ON_ModelComponentReference ref = model.AddModelComponent(m, true);
+            const ON_ModelComponent* c = ref.ModelComponent();
+            if (c == nullptr)
+                throw std::runtime_error("could not add a material");
+            material_index.push_back(c->Index());
+        }
+    }
+
+    // texture mappings of objects (planar, box...), added once each: {bytes: model id}
+    std::map<std::string, ON_UUID> mapping_ids;
+
     py::dict report;
     py::list problems;
     int written = 0;
     int k = -1;
     std::vector<ON_UUID> idef_id;
 
-    // an object's attributes: name, layer, colour, user strings
+    // an object's attributes: name, layer, colour, material, texture mapping, user strings
     auto make_attrs = [&](py::dict o, bool in_definition) {
         ON_3dmObjectAttributes attrs;
         if (o.contains("name"))
@@ -1310,6 +1954,42 @@ py::dict write_3dm(const std::string& path, py::dict data, int version)
         {
             attrs.SetColorSource(ON::color_from_object);
             attrs.m_color = color_from(o["color"]);
+        }
+        const int mi = o.contains("material") && !o["material"].is_none() ? o["material"].cast<int>() : -1;
+        if (mi >= 0 && mi < (int)material_index.size())
+        {
+            attrs.SetMaterialSource(ON::material_from_object);
+            attrs.m_material_index = material_index[mi];
+        }
+        if (o.contains("mapping") && !o["mapping"].is_none())
+        {
+            // {"bytes", "xform", "plugin", "channel"}: the mapping Rhino gave the object (imported), kept
+            py::dict mp = o["mapping"].cast<py::dict>();
+            const std::string key = mp["bytes"].cast<std::string>();
+            auto it = mapping_ids.find(key);
+            if (it == mapping_ids.end())
+            {
+                std::unique_ptr<ON_Object> p = object_from_bytes(key);
+                const ON_TextureMapping* tm = ON_TextureMapping::Cast(p.get());
+                if (tm != nullptr)
+                {
+                    ON_TextureMapping copy(*tm);
+                    copy.SetId(ON_CreateId());
+                    ON_ModelComponentReference ref = model.AddModelComponent(copy, true);
+                    if (ref.ModelComponent() != nullptr)
+                        it = mapping_ids.emplace(key, ref.ModelComponent()->Id()).first;
+                }
+            }
+            if (it != mapping_ids.end())
+            {
+                const ON_UUID plugin = ON_UuidFromString(mp["plugin"].cast<std::string>().c_str());
+                const int ch = mp.contains("channel") ? mp["channel"].cast<int>() : 1;
+                ON_MappingRef* r = attrs.m_rendering_attributes.AddMappingRef(plugin);
+                if (r != nullptr && r->AddMappingChannel(ch, it->second))
+                    for (int i = 0; i < r->m_mapping_channels.Count(); ++i)
+                        if (r->m_mapping_channels[i].m_mapping_channel_id == ch)
+                            r->m_mapping_channels[i].m_object_xform = xform_from(mp["xform"]);
+            }
         }
         if (o.contains("user_strings"))
             for (auto kv : o["user_strings"].cast<py::dict>())
@@ -1443,8 +2123,25 @@ py::dict write_3dm(const std::string& path, py::dict data, int version)
             }
             geom = p.release();
         }
+        else if (kind == "light")
+            geom = light_from(o["geometry"].cast<py::dict>());
         else
             throw std::invalid_argument("unknown object kind: " + kind);
+        // per-face materials: "face_channels" (per face, a channel of the object's material: its "channels"
+        // entry 1, 2...; 0 for the object's own material)
+        if (ON_Brep* b = ON_Brep::Cast(geom))
+        {
+            std::vector<int> fc;
+            if (o.contains("face_channels") && !o["face_channels"].is_none())
+                fc = o["face_channels"].cast<std::vector<int>>();
+            for (int fi = 0; fi < b->m_F.Count(); ++fi)
+            {
+                if (fi < (int)fc.size() && fc[fi] > 0)
+                    b->m_F[fi].SetMaterialChannelIndex(fc[fi]);
+                else
+                    b->m_F[fi].ClearMaterialChannelIndex();
+            }
+        }
         if (!log.empty())
         {
             py::dict p;
@@ -1476,6 +2173,9 @@ py::dict write_3dm(const std::string& path, py::dict data, int version)
         }
     for (auto ho : data["objects"].cast<py::list>())
         add_object(ho.cast<py::dict>(), false, nullptr);
+    if (data.contains("views"))
+        for (auto hv : data["views"].cast<py::list>())
+            model.m_settings.m_named_views.Append(view_from(hv.cast<py::dict>()));
 
     ON_wString lt;
     ON_TextLog log(lt);
@@ -1603,6 +2303,17 @@ py::dict peek_3dm(const std::string& path)
         else if (kind != "other")
             box.Union(g->BoundingBox());
     }
+    {
+        ONX_ModelComponentIterator lit(model, ON_ModelComponent::Type::RenderLight);
+        for (const ON_ModelComponent* c = lit.FirstComponent(); c != nullptr; c = lit.NextComponent())
+            counts["light"] += 1;
+        int materials = 0;
+        ONX_ModelComponentIterator mit(model, ON_ModelComponent::Type::RenderMaterial);
+        for (const ON_ModelComponent* c = mit.FirstComponent(); c != nullptr; c = mit.NextComponent())
+            materials += ON_Material::Cast(c) != nullptr;
+        out["materials"] = materials;
+        out["views"] = model.m_settings.m_named_views.Count();
+    }
     py::dict cd;
     for (const auto& kv : counts)
         cd[py::str(kv.first)] = kv.second;
@@ -1647,6 +2358,47 @@ void bind_3dm(py::module_& ext)
             py::arg("on_bytes"),
             "The brep data (as read_3dm gives a brep) of a body read with lazy_breps, from its on_bytes.");
     ext.def("forget_3dm", &forget_3dm, "Free the model peek_3dm kept.");
+    ext.def("texture_coords",
+            [](py::bytes mapping, py::object xform, py::object vertices, py::object normals) {
+                std::unique_ptr<ON_Object> p = object_from_bytes(std::string(mapping));
+                const ON_TextureMapping* tm = ON_TextureMapping::Cast(p.get());
+                if (tm == nullptr)
+                    throw std::invalid_argument("the bytes hold no texture mapping");
+                ON_Xform x(1.0);
+                if (!xform.is_none())
+                {
+                    auto rows = xform.cast<std::vector<std::vector<double>>>();
+                    for (int i = 0; i < 4; ++i)
+                        for (int j = 0; j < 4; ++j)
+                            x.m_xform[i][j] = rows.at(i).at(j);
+                }
+                const std::vector<ON_3dPoint> P = points_in(vertices);
+                const std::vector<ON_3dPoint> N = points_in(normals);
+                if (N.size() != P.size())
+                    throw std::invalid_argument("one normal per vertex");
+                ON_Mesh m(0, (int)P.size(), true, false);
+                for (size_t i = 0; i < P.size(); ++i)
+                {
+                    m.m_V.Append(ON_3fPoint(P[i]));
+                    m.m_N.Append(ON_3fVector(ON_3dVector(N[i].x, N[i].y, N[i].z)));
+                }
+                const ON_TextureCoordinates* tc =
+                    m.SetCachedTextureCoordinatesEx(*tm, x.IsIdentity() ? nullptr : &x, false, false);
+                if (tc == nullptr || tc->m_T.Count() != (int)P.size())
+                    throw std::runtime_error("openNURBS could not map these points");
+                std::vector<float> uv;
+                uv.reserve(2 * P.size());
+                for (int i = 0; i < tc->m_T.Count(); ++i)
+                {
+                    uv.push_back(tc->m_T[i].x);
+                    uv.push_back(tc->m_T[i].y);
+                }
+                return uv_array(uv);
+            },
+            py::arg("mapping"), py::arg("xform"), py::arg("vertices"), py::arg("normals"),
+            "Texture coordinates (n, 2) of points with normals (in the .3dm's coordinates) through a Rhino texture "
+            "mapping read by read_3dm (an object's 'mapping': its bytes and its object transform), as Rhino "
+            "computes them.");
     ext.def("write_3dm", &write_3dm, py::arg("path"), py::arg("data"), py::arg("version") = 0,
             "Write plain data (settings, layers, block definitions, objects: brep / curve / mesh / instance) as a Rhino .3dm file. version 0 is "
             "the newest openNURBS writes (Rhino 8); 7, 6, ... for older Rhinos. Returns a report with any brep "

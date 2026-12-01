@@ -33,7 +33,8 @@ PROP_DISP = "nproto_disp"
 PROP_RHINO = "nproto_rhino"
 PROP_RHINO_BUILD = "nproto_rhino_build"
 PROP_RHINO_XF = "nproto_rhino_xf"
-RHINO_PROPS = (PROP_RHINO, PROP_RHINO_BUILD, PROP_RHINO_XF)
+PROP_RHINO_FACES = "nproto_rhino_face_slots"    # material slot of each face of Rhino's body (per-face materials)
+RHINO_PROPS = (PROP_RHINO, PROP_RHINO_BUILD, PROP_RHINO_XF, PROP_RHINO_FACES)
 
 # Drawing, snapping and hovering never build a body with more edges than this (live_brep): it waits for a tool or
 # for Build Exact Body in the sidebar (a laser-cut sheet of 154,000 edges takes 45 s)
