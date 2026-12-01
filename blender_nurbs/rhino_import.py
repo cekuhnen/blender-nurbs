@@ -542,8 +542,8 @@ class _Scene:
         me = obj.data
         md = self.mat_dicts.get(o["material"], {})
         textured = rmat.material_has_textures(md)
-        if o["kind"] == "mesh":
-            return                                  # (its UVs came with it: _mesh_object)
+        if o["kind"] in ("mesh", "subd"):
+            return                                  # (a mesh's UVs came with it: _mesh_object; a SubD cage has no body)
         fmats = o.get("face_materials")
         slots = {}
         for mi in sorted({m for m in (fmats or ()) if m >= 0}):
