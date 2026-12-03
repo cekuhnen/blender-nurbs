@@ -255,6 +255,8 @@ jobs:
           esac
       - name: Rhino sample files (.3dm tests)
         shell: bash
+        env:
+          MSYS_NO_PATHCONV: "1"   # Git Bash on Windows would turn /example_files into C:/Program Files/Git/...
         run: |
           git init -q third_party/opennurbs
           git -C third_party/opennurbs remote add origin https://github.com/mcneel/opennurbs.git
@@ -265,6 +267,7 @@ jobs:
               /example_files/V7/v7_my_brep.3dm /example_files/V7/v7_rhino_logo_subd.3dm /example_files/V7/v7_my_curves.3dm
           git -C third_party/opennurbs fetch -q --depth 1 --filter=blob:none origin "$OPENNURBS_COMMIT"
           git -C third_party/opennurbs checkout -q FETCH_HEAD
+          test -f third_party/opennurbs/example_files/V5/v5_teapot.3dm   # without the files the tests would skip them
       - name: Headless tests
         shell: bash
         run: |
