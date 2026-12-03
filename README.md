@@ -56,7 +56,7 @@ everything built from it rebuilds.
   solid stays closed, so you can Push / Pull the new faces or Blend and Fillet to the new edges. **Onto** chooses
   which faces get the edges: the nearest faces seen from the sketch, the faces picked in Face mode, or Through.
   An open curve may end inside a face, or Extend to Edges. The edges follow the sketch (a history step)
-- **Snapping:** to curves, NURBS surfaces and meshes (vertex, edge, edge center, face center; **O** onto the face), smart guides (aligned, tangent, parallel, perpendicular), sketches flat on the face you start on or on the world grid, **Alt** for a free point, **Ctrl** for the grid (a finer floor grid in perspective, on / off under Display)
+- **Snapping:** to curves, NURBS surfaces and meshes (vertex, edge, edge center, face center; **O** onto the face), where curves and edges cross (exact), smart guides (aligned, tangent, parallel, perpendicular), sketches flat on the face you start on or on the world grid, **Alt** for a free point, **Ctrl** for the grid (a finer floor grid in perspective, on / off under Display)
 
 ### Curve Edit
 
