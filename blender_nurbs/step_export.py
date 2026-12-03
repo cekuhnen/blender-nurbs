@@ -9,6 +9,12 @@ a true cylinder in the file, its holes and bosses recognised by the reader) -- w
 faces, oriented edges, outer / inner face bounds, face sense). Closed bodies
 become MANIFOLD_SOLID_BREPs, open ones SHELL_BASED_SURFACE_MODELs. Each object
 is one body, in world space, written in the chosen length unit.
+
+Curve objects (sketches, guide curves) go out as wireframe: each spline one
+exact B-spline curve (rational where it has weights; Bezier, poly and every
+NURBS knot mode alike), or with analytic on a TRIMMED_CURVE of a LINE, CIRCLE
+or ELLIPSE when the whole spline is one, gathered per object in a
+GEOMETRIC_CURVE_SET of a GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION.
 """
 
 import datetime
@@ -526,7 +532,7 @@ class StepExporter:
         self.unit_prefix, unit_factor = UNITS[unit]
         self.scale = scale * unit_factor
         self.analytic = analytic
-        self.stats = {"bodies": 0, "faces": 0, "edges": 0, "solids": 0, "sheets": 0,
+        self.stats = {"bodies": 0, "faces": 0, "edges": 0, "solids": 0, "sheets": 0, "wires": 0, "curves": 0,
                       "analytic": {"CYLINDRICAL_SURFACE": 0, "CONICAL_SURFACE": 0, "SPHERICAL_SURFACE": 0,
                                    "TOROIDAL_SURFACE": 0, "SURFACE_OF_REVOLUTION": 0,
                                    "SURFACE_OF_LINEAR_EXTRUSION": 0, "OFFSET_SURFACE": 0, "PLANE": 0, "CIRCLE": 0, "ELLIPSE": 0, "LINE": 0}}
@@ -1002,6 +1008,81 @@ class StepExporter:
         self.stats["sheets"] += 1
         return "sheet", self.w.add(f"SHELL_BASED_SURFACE_MODEL({name},({shell}))")
 
+    # -- curve objects (wireframe) -----------------------------------------
+    def trimmed_analytic(self, S, tol, size, closed):
+        """TRIMMED_CURVE of the LINE, CIRCLE or ELLIPSE the samples S lie on
+        (the whole run, in its direction), else None."""
+        S = np.asarray(S, float)
+        trim = lambda basis, a, b, pa, pb: self.w.add(
+            f"TRIMMED_CURVE('',{basis},({self.point(pa)},PARAMETER_VALUE({_f(a)})),"
+            f"({self.point(pb)},PARAMETER_VALUE({_f(b)})),.T.,.PARAMETER.)")
+        if not closed:
+            ln = fit_line(S, tol)
+            if ln is not None:
+                o, d = ln
+                L = float((S[-1] - o) @ d)
+                vec = self.w.add(f"VECTOR('',{self.direction(d)},1.)")
+                self.stats["analytic"]["LINE"] += 1
+                return trim(self.w.add(f"LINE('',{self.point(o)},{vec})"), 0.0, L, o, o + L * d)
+        ci = fit_circle(S, tol, size)
+        if ci is not None:
+            C, n, r = ci
+            x = _perp(n, S[0] - C)
+            y = np.cross(n, x)
+            a = np.unwrap(np.arctan2((S - C) @ y, (S - C) @ x))
+            span = 2 * np.pi if closed else float(a[-1] - a[0])
+            if span > 1e-9:
+                self.stats["analytic"]["CIRCLE"] += 1
+                basis = self.w.add(f"CIRCLE('',{self.placement(C, n, x)},{_f(r)})")
+                return trim(basis, 0.0, span, C + r * x, C + r * (np.cos(span) * x + np.sin(span) * y))
+        el = fit_ellipse(S, tol, size)
+        if el is not None:
+            C, n, U, ra, rb = el
+            x = _perp(n, U)
+            y = np.cross(n, x)
+            a = np.unwrap(np.arctan2(((S - C) @ y) / rb, ((S - C) @ x) / ra))
+            a0 = float(a[0])
+            a1 = a0 + 2 * np.pi if closed else float(a[-1])
+            if a1 - a0 > 1e-9:
+                self.stats["analytic"]["ELLIPSE"] += 1
+                basis = self.w.add(f"ELLIPSE('',{self.placement(C, n, x)},{_f(ra)},{_f(rb)})")
+                at = lambda t: C + ra * np.cos(t) * x + rb * np.sin(t) * y
+                return trim(basis, a0, a1, at(a0), at(a1))
+        return None
+
+    def curve_object(self, obj):
+        """Write the splines of a Blender curve object; returns the
+        GEOMETRIC_CURVE_SET (None when it has no usable spline)."""
+        M = np.array(geom.world_matrix(obj), dtype=float)
+        A, t = M[:3, :3] * self.scale, M[:3, 3] * self.scale
+        X = lambda p: A @ np.asarray(p, float)[:3] + t
+        items = []
+        for sp in obj.data.splines:
+            try:
+                deg, P, W, U, closed = spline_nurbs(sp)
+            except ValueError:
+                continue
+            # Blender keeps the CVs in single precision: an exact circle is one
+            # only to ~1e-7 of the CVs' distance from the object's origin
+            fuzz = 4 * float(np.finfo(np.float32).eps) * float(np.linalg.norm(A, 2)) \
+                * max(float(np.linalg.norm(p)) for p in P)
+            P = [X(p) for p in P]
+            cur = None
+            if self.analytic:
+                ts = np.linspace(U[deg], U[len(P)], 97)
+                S = np.array([geom.eval_bspline(P, W, U, deg, float(tt)) for tt in ts])
+                size = float(np.linalg.norm(np.ptp(S, axis=0)))
+                if size > 0:
+                    cur = self.trimmed_analytic(S, max(self.REL_TOL * size, fuzz), size, closed)
+            if cur is None:
+                cur = self.bspline_curve(deg, P, U, W)
+            items.append(cur)
+        if not items:
+            return None
+        self.stats["wires"] += 1
+        self.stats["curves"] += len(items)
+        return self.w.add(f"GEOMETRIC_CURVE_SET({_str(obj.name)},({','.join(items)}))")
+
     # -- file --------------------------------------------------------------
     def write(self, path, objects, product_name=None):
         w = self.w
@@ -1030,7 +1111,12 @@ class StepExporter:
         failed = []
         for obj in objects:
             try:
-                bodies.append((obj, *self.body(obj)))
+                if obj.type == 'CURVE':
+                    item = self.curve_object(obj)
+                    if item is not None:
+                        bodies.append((obj, "wire", item))
+                else:
+                    bodies.append((obj, *self.body(obj)))
             except Exception as exc:
                 failed.append((obj.name, str(exc)))
         main = w.add(f"SHAPE_REPRESENTATION({_str(name)},({ax}),{ctx})")
@@ -1038,6 +1124,9 @@ class StepExporter:
         for obj, kind, item in bodies:
             if kind == "solid":
                 rep = w.add(f"ADVANCED_BREP_SHAPE_REPRESENTATION({_str(obj.name)},({item},{ax}),{ctx})")
+            elif kind == "wire":
+                rep = w.add(f"GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION({_str(obj.name)},"
+                            f"({item},{ax}),{ctx})")
             else:
                 rep = w.add(f"MANIFOLD_SURFACE_SHAPE_REPRESENTATION({_str(obj.name)},({item},{ax}),{ctx})")
             w.add(f"SHAPE_REPRESENTATION_RELATIONSHIP('','',{main},{rep})")
@@ -1053,9 +1142,46 @@ class StepExporter:
         return self.stats
 
 
-def export_step(path, objects, unit="MM", scale=1.0, analytic=True):
+def spline_nurbs(sp):
+    """Exact clamped (degree, CVs, weights or None, knots, closed) of a
+    Blender curve spline, in the object's local space. ValueError when it
+    has too few points (or Blender cannot evaluate it)."""
+    if sp.type == 'BEZIER':
+        bp = list(sp.bezier_points)
+        segs = list(range(len(bp) - 1)) + ([len(bp) - 1] if sp.use_cyclic_u and len(bp) > 1 else [])
+        if not segs:
+            raise ValueError("a Bezier spline needs 2 points")
+        P = [tuple(bp[0].co)]
+        for k in segs:
+            a, b = bp[k], bp[(k + 1) % len(bp)]
+            P += [tuple(a.handle_right), tuple(b.handle_left), tuple(b.co)]
+        U = [0.0] * 4 + [float(k) for k in range(1, len(segs)) for _ in range(3)] + [float(len(segs))] * 4
+        return 3, P, None, U, bool(sp.use_cyclic_u)
+    pts = [tuple(p.co) for p in sp.points]
+    P, W = [q[:3] for q in pts], [float(q[3]) for q in pts]
+    if len(P) < 2:
+        raise ValueError("a spline needs 2 points")
+    if sp.type == 'POLY':
+        if sp.use_cyclic_u:
+            P.append(P[0])
+        U = [0.0, 0.0] + [float(k) for k in range(1, len(P) - 1)] + [float(len(P) - 1)] * 2
+        return 1, P, None, U, bool(sp.use_cyclic_u)
+    order = max(2, min(sp.order_u, len(P)))
+    deg, P, W, U = geom.blender_nurbs_to_clamped(P, W, order, sp.use_cyclic_u, sp.use_endpoint_u,
+                                                 sp.use_bezier_u)
+    rational = any(abs(w - 1.0) > 1e-12 for w in W)
+    return deg, [tuple(map(float, p)) for p in P], (W if rational else None), [float(u) for u in U], \
+        bool(sp.use_cyclic_u)
+
+
+def exportable(o, curves=True):
+    """A NURBS body, or (curves on) a curve object with splines."""
+    return store.is_nurbs(o) or (curves and o.type == 'CURVE' and len(o.data.splines) > 0)
+
+
+def export_step(path, objects, unit="MM", scale=1.0, analytic=True, curves=True):
     ex = StepExporter(scale=scale, unit=unit, analytic=analytic)
-    stats = ex.write(path, [o for o in objects if store.is_nurbs(o)])
+    stats = ex.write(path, [o for o in objects if exportable(o, curves)])
     try:
         with open(path, encoding="utf-8") as fh:
             stats["open_loops"] = loop_problems(fh.read())
@@ -1106,7 +1232,7 @@ from bpy_extras.io_utils import ExportHelper  # noqa: E402
 class NPROTO_OT_export_step(bpy.types.Operator, ExportHelper):
     """Export NURBS objects as STEP (AP214): exact B-spline surfaces and curves
     (true cylinders, planes, revolutions, extrusions, offsets, circles, ellipses and lines as STEP's own) with full B-rep
-    topology; closed bodies as solids"""
+    topology; closed bodies as solids, curve objects as wireframe curves"""
     bl_idname = "nproto.export_step"
     bl_label = "Export STEP"
     bl_options = {'PRESET'}
@@ -1122,18 +1248,26 @@ class NPROTO_OT_export_step(bpy.types.Operator, ExportHelper):
                            description="Write true planes, cylinders, cones, spheres, tori, revolutions, extrusions, offsets, circles, ellipses and lines as "
                                        "STEP's own analytic entities, as CAD programs do (holes, bosses, countersinks "
                                        "and fillets are then recognised); off: everything as B-splines")
+    curves: BoolProperty(name="Curves", default=True,
+                         description="Also write curve objects (sketches, guide curves) as exact wireframe curves")
 
     def execute(self, context):
         sc = context.scene.unit_settings.scale_length or 1.0      # Blender units -> metres
         objs = context.selected_objects if self.use_selection else context.scene.objects
-        objs = [o for o in objs if store.is_nurbs(o) and o.visible_get()]
+        objs = [o for o in objs if exportable(o, self.curves) and o.visible_get()]
         if not objs:
-            self.report({'WARNING'}, "No NURBS objects to export")
+            self.report({'WARNING'}, "No NURBS objects to export" + (" or curves" if self.curves else ""))
             return {'CANCELLED'}
+        if context.mode != 'OBJECT' and any(o.type == 'CURVE' for o in objs):
+            context.view_layer.update()
+            for o in context.objects_in_mode:
+                o.update_from_editmode()
         stats = export_step(self.filepath, objs, unit=self.unit, scale=self.global_scale * sc,
-                            analytic=self.analytic)
+                            analytic=self.analytic, curves=self.curves)
         msg = (f"STEP: {stats['bodies']} bodies ({stats['solids']} solid, {stats['sheets']} sheet), "
                f"{stats['faces']} faces, {stats['edges']} edges")
+        if stats["wires"]:
+            msg += f", {stats['curves']} curves from {stats['wires']} curve objects"
         an = stats["analytic"]
         parts = [f"{an[k]} {w}" for k, w in (("CYLINDRICAL_SURFACE", "cylinder"), ("CONICAL_SURFACE", "cone"),
                                               ("SPHERICAL_SURFACE", "sphere"), ("TOROIDAL_SURFACE", "torus"),
