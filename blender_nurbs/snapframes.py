@@ -488,7 +488,7 @@ def element(T, view, mouse):
             best = (score, g, z, is_mesh, dc <= dr)
     if best is not None:
         _, g, _, is_mesh, at_centre = best
-        strong = kind in ("end", "vertex", "cv", "first")
+        strong = kind in ("end", "vertex", "cv", "first", "int")
         lies_on = h is not None and (is_mesh or kind in ("edge", "curve")) and _on_ring(g, h["P"])
         centre_hit = kind == "center" and float(np.linalg.norm(h["P"] - g["c"])) <= 1e-6 * g["r"] + 1e-12
         h_score = hpx - snapping.BONUS.get(kind, 0.0) if h is not None else np.inf
@@ -517,7 +517,7 @@ def element(T, view, mouse):
             return _face_element(T, view, mouse, fh, scale)
         return None if h is None else _point_element(h["P"], "Point", h["obj"], h["src"])
     label = snapping.LABELS.get(kind, kind.title())
-    if kind in ("end", "vertex", "cv", "first"):
+    if kind in ("end", "vertex", "cv", "first", "int"):
         el = _point_element(h["P"], label, h["obj"], h["src"])
         return el
     if kind == "mid":

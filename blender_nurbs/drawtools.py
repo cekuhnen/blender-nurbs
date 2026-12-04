@@ -524,7 +524,7 @@ WORK_EDGE_ON_DEG = 1.0  # a work plane seen this close to edge-on: the World's p
 GUIDE_LABEL = {"align": "Aligned", "tangent": "Tangent", "extend": "Extension", "perp": "Perpendicular",
                "parallel": "Parallel"}
 COL_GUIDE = (0.75, 0.75, 0.75, 0.9)
-POINT_KINDS = {"first", "end", "mid", "center", "cv", "vertex"}
+POINT_KINDS = {"first", "end", "mid", "center", "cv", "vertex", "int"}
 REFRESH_KEYS = {'MOUSEMOVE', 'LEFT_CTRL', 'RIGHT_CTRL', 'LEFT_SHIFT', 'RIGHT_SHIFT', 'LEFT_ALT', 'RIGHT_ALT'}
 PASS_KEYS = {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'TRACKPADPAN', 'TRACKPADZOOM', 'MOUSEROTATE',
              'NDOF_MOTION', 'NUMPAD_0', 'NUMPAD_1', 'NUMPAD_2', 'NUMPAD_3', 'NUMPAD_4', 'NUMPAD_5', 'NUMPAD_6',

@@ -1292,7 +1292,7 @@ def helix_outline(r, h, turns, taper=0.0, left=False, k=240):
 
 HELIX_MODES = [("CENTER", "Centre", "The centre, the start (its radius), then the height"),
                ("AROUND", "Around", "Click a circle or circular edge: its centre, radius and axis; then the height")]
-REAL_SNAPS = {"first", "end", "mid", "center", "cv", "vertex", "edge", "curve", "line", "face"}
+REAL_SNAPS = {"first", "end", "mid", "center", "cv", "vertex", "int", "edge", "curve", "line", "face"}
 
 
 class NPROTO_OT_draw_helix(_TwoStep, bpy.types.Operator):
