@@ -1276,7 +1276,7 @@ def imprint_object(op, context, tgt, inputs, p, pre=None):
     except jobs.JobError as exc:
         op.report({'WARNING'}, f"Imprint on {tgt.name}: {exc}")
         return None
-    base = tgt[store.PROP_BREP]
+    base = store.brep_text(tgt)
     keep = features.history_enabled(context)
     if not keep:
         _frozen(tgt, op)
@@ -1671,7 +1671,7 @@ class NPROTO_OT_extend(ValueDrag, AskValue, PickMixin, bpy.types.Operator):
                 features.push_step(obj, "extend_surface", [], p)
                 features.rebuild(obj, context, force=True)
             else:
-                store.set_geometry_text(obj, extend.extend_surface_text(obj[store.PROP_BREP], edge, p["distance"], at),
+                store.set_geometry_text(obj, extend.extend_surface_text(store.brep_text(obj), edge, p["distance"], at),
                                         context, keep_untrimmed=False)
                 obj[store.PROP_NATURAL] = 1 if extend.result_natural(obj) else 0
         except Exception as exc:
@@ -1798,7 +1798,7 @@ class NPROTO_OT_refit_trim(bpy.types.Operator):
                     features.push_step(o, "refit_trim", [], p)
                     features.rebuild(o, context, force=True)
                 else:
-                    text, info = refit.refit_text(o[store.PROP_BREP], **refit.params_args(p))
+                    text, info = refit.refit_text(store.brep_text(o), **refit.params_args(p))
                     refit.LAST_INFO.clear()
                     refit.LAST_INFO.update(info)
                     store.set_geometry_text(o, text, context, keep_untrimmed=False)
@@ -2033,7 +2033,7 @@ class NPROTO_OT_merge_patches(bpy.types.Operator):
         for o in objs:
             if self.merge_keep_original:       # merge a plain copy; the joined patches stay as they are, hidden
                 src = o
-                o = store.new_object_text(context, f"{src.name} Merged", src[store.PROP_BREP], src.matrix_world.copy())
+                o = store.new_object_text(context, f"{src.name} Merged", store.brep_text(src), src.matrix_world.copy())
                 for mat in src.data.materials:
                     o.data.materials.append(mat)
                 src.hide_set(True)
@@ -2042,7 +2042,7 @@ class NPROTO_OT_merge_patches(bpy.types.Operator):
                     features.push_step(o, "merge_patches", [], p)
                     features.rebuild(o, context, force=True)
                 else:
-                    text = merge.apply_merge(o, o[store.PROP_BREP], [], p)
+                    text = merge.apply_merge(o, store.brep_text(o), [], p)
                     store.set_geometry_text(o, text, context, keep_untrimmed=False)
                     o[store.PROP_NATURAL] = 1
                 done.append(o)
@@ -2098,7 +2098,7 @@ class NPROTO_OT_rebuild_surface(bpy.types.Operator):
                     features.rebuild(o, context, force=True)
                     o[store.PROP_NATURAL] = 1
                 else:
-                    store.set_geometry_text(o, sweeps.rebuild_surface_text(o[store.PROP_BREP], self.degree_u,
+                    store.set_geometry_text(o, sweeps.rebuild_surface_text(store.brep_text(o), self.degree_u,
                                                                            self.degree_v, self.spans_u, self.spans_v),
                                             context, keep_untrimmed=False)
                     o[store.PROP_NATURAL] = 1

@@ -5272,7 +5272,7 @@ for _op in set(_in_panels):
         getattr(bpy.ops.nproto, _op.split(".")[1]).get_rna_type()
     except Exception:
         _missing.append(_op)
-_not_tools = {"add_primitive", "cvs_cancel", "cvs_done", "click_continuity", "cycle_continuity", "loft_slide", "delete_history", "collect_inputs", "export_step",
+_not_tools = {"add_primitive", "build_exact_bodies", "cvs_cancel", "cvs_done", "click_continuity", "cycle_continuity", "loft_slide", "delete_history", "collect_inputs", "export_step", "export_3dm", "import_3dm", "file_job", "file_job_no_undo",
               "import_step", "open_step", "history_focus", "history_toggle_hide", "tree_step", "step_unfocus", "mute_step", "patch_add_guides",
               "patch_auto_corners", "patch_corner", "patch_remove_guide", "rebuild", "rebuild_waiting", "remove_step",
               "pipe_point_add", "pipe_point_remove",     # Pipe / Sweep points: Feature panel rows' buttons
@@ -5285,6 +5285,7 @@ _not_tools = {"add_primitive", "cvs_cancel", "cvs_done", "click_continuity", "cy
               "repick_step", "repick_finish",    # Re-pick: an open history step's button, Apply / Cancel
               "move", "rotate", "scale", "transform_hold",   # by Points: hold G / R / S (movetool keymap), no button
               "align_parts",    # Align Parts: Object > Transform and the NURBS Proto menu
+              "separate_instances",   # Separate Instances: a block instancer's box (Active Object) and context menu
               "measure_copy",   # Copy Measurements: the Analyze panel's Selection box
               "measure_pin_remove", "measure_pin_clear", "measure_pin_copy", "measure_pin_selection", "measure_pin_comb",   # Analyze > Measurements
               "measure_to_field",                                                 # a number field's right-click menu

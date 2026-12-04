@@ -523,6 +523,8 @@ def _apply(obj, brep, P, polys_all, d):
     if ply is not None:
         cls = hit[2][L]
         plywood.make_uvs(me, obj.matrix_world, cls, float(ply.get("grain", 0.0)))
+    elif d.get("rhino") is not None:
+        set_uvs(me, rhino_uvs(me, brep, L, d["rhino"], Pm, lv, ls, lt, F))
     else:
         UV, piece = unwrap(Pm @ np.array(obj.matrix_world.to_3x3()).T, lv, ls, lt, L)
         grain = float(d.get("grain", 0.0))
@@ -532,6 +534,92 @@ def _apply(obj, brep, P, polys_all, d):
         shelf(UV, piece)
         set_uvs(me, UV)
     me.update()
+
+
+def surface_params(surf, Q, grid=12):
+    """Normalized (u, v) in [0, 1] of the points Q (on the surface) on surf: the nearest of a grid of
+    samples, then Newton (store._newton_uv)."""
+    (u0, u1), (v0, v1) = surf.u_domain(), surf.v_domain()
+    per = (bool(surf.is_periodic_u()), bool(surf.is_periodic_v()))
+    us, vs = np.linspace(u0, u1, grid), np.linspace(v0, v1, grid)
+    G = np.array([surf.evaluate(float(u), float(v)) for u in us for v in vs], float)
+    Q = np.asarray(Q, float)
+    out = np.empty((len(Q), 2))
+    for c in range(0, len(Q), 2048):
+        q = Q[c:c + 2048]
+        near = np.argmin(((q[:, None, :] - G[None, :, :]) ** 2).sum(axis=2), axis=1)
+        for i, (p, j) in enumerate(zip(q, near)):
+            u, v = store._newton_uv(surf, p, float(us[j // grid]), float(vs[j % grid]), ((u0, u1), (v0, v1)), per)
+            out[c + i] = ((u - u0) / ((u1 - u0) or 1.0), (v - v0) / ((v1 - v0) or 1.0))
+    return out
+
+
+def rhino_uvs(me, brep, L, r, Pm, lv, ls, lt, F=None):
+    """UVs per corner as Rhino maps the texture of an object imported from a .3dm (r: the "rhino" entry the
+    import stored): through its custom mapping (planar, box, cylinder, sphere: the kernel maps the points as
+    Rhino does, in the .3dm's coordinates), else from each face's surface parameters, put into the part of the
+    texture square Rhino gave that face (faces found again by a point inside them; new faces fill the square)."""
+    import base64
+    nl = len(lv)
+    poly = np.repeat(np.arange(len(ls)), lt)
+    m = r.get("mapping")
+    if m:
+        T = np.array(m["to_file"], float).reshape(4, 4)
+        P = Pm[lv] @ T[:3, :3].T + T[:3, 3]
+        N = np.zeros(nl * 3, np.float32)
+        me.corner_normals.foreach_get("vector", N)
+        N = N.reshape(-1, 3).astype(float) @ np.linalg.inv(T[:3, :3])    # normals move by the inverse transpose
+        N /= np.maximum(np.linalg.norm(N, axis=1), 1e-30)[:, None]
+        return np.asarray(_ext().texture_coords(base64.b64decode(m["bytes"]), m["xform"], P, N), np.float32)
+    faces = brep.faces()
+    F = F or _Faces(brep)
+    tol = 1e-4 * F.size
+    info = {}
+    for anchor, pack, rot, rev in r.get("pack", ()):
+        k, dist = F.nearest(np.asarray(anchor, float))
+        if k >= 0 and dist < tol:
+            info[k] = (pack, rot, rev)
+    UV = np.zeros((nl, 2), np.float32)
+    face_of = L[poly]
+    for k in np.unique(face_of):
+        if k < 0:
+            continue
+        sel = np.flatnonzero(face_of == k)
+        verts, inv = np.unique(lv[sel], return_inverse=True)
+        ab = surface_params(faces[int(k)].surface(), Pm[verts])
+        (pu0, pu1, pv0, pv1), rot, rev = info.get(int(k), ((0.0, 1.0, 0.0, 1.0), False, False))
+        a, b = ab[:, 0], ab[:, 1]
+        if rev:                                  # the import ran this face's u the other way
+            a = 1.0 - a
+        if rot:
+            a, b = 1.0 - b, a
+        UV[sel, 0] = (pu0 + a * (pu1 - pu0))[inv]
+        UV[sel, 1] = (pv0 + b * (pv1 - pv0))[inv]
+    return UV
+
+
+def follow(obj, A):
+    """Set Origin / Apply Transform moved obj's mesh by A (local 4x4, pivot.apply): the points that find its
+    faces again, and the way back to the .3dm's coordinates, move with it."""
+    d = get(obj)
+    if not d:
+        return
+    A = np.asarray(A, float)
+
+    def mv(p):
+        return (A[:3, :3] @ np.asarray(p, float) + A[:3, 3]).tolist()
+
+    if d.get("faces"):
+        d["faces"] = [[s, mv(p)] for s, p in d["faces"]]
+    r = d.get("rhino")
+    if r:
+        if r.get("pack"):
+            r["pack"] = [[mv(e[0])] + list(e[1:]) for e in r["pack"]]
+        m = r.get("mapping")
+        if m and m.get("to_file"):
+            T = np.array(m["to_file"], float).reshape(4, 4)
+            m["to_file"] = (T @ np.linalg.inv(A)).ravel().tolist()
+    put(obj, d)
 
 
 def rewrite(obj, context=None):

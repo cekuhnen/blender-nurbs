@@ -726,7 +726,7 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
     def _measure(self, context):
         """Continuity Check's measurement of every partnered edge against its
         target surface (cached until the surface rebuilds)."""
-        rev = (self._surf.get(store.PROP_REV, 0), len(self._surf.get(store.PROP_BREP, "")))
+        rev = (self._surf.get(store.PROP_REV, 0), len(store.brep_key(self._surf)))
         if rev == self._meas_rev:
             return
         self._meas_rev = rev

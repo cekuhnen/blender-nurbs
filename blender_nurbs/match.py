@@ -705,7 +705,7 @@ class NPROTO_OT_match_surface(salign.EdgePicking, bpy.types.Operator):
                 if baked:
                     notes.append(f"construction history removed from {', '.join(baked)} (Average edits both)")
             else:
-                text = match_text(obj, obj[store.PROP_BREP], jobs_, self.tangent, self.keep, self.ends, notes)
+                text = match_text(obj, store.brep_text(obj), jobs_, self.tangent, self.keep, self.ends, notes)
                 if hist:
                     p = {"edges": [e for e, _, _ in jobs_], "cont": [c for _, _, c in jobs_],
                          "tangent": float(self.tangent), "keep": self.keep, "ends": self.ends}

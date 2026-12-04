@@ -665,7 +665,7 @@ def apply_fillet_trim(obj, text, inputs, p):
     # the fillet is computed from the BASE surfaces (trims may have shrunk them);
     # only the trim is applied to the current geometry
     me_base = (features.base_text(obj) or text, jobs.xform(obj))
-    pa_base = (features.base_text(partner) or partner[store.PROP_BREP], jobs.xform(partner))
+    pa_base = (features.base_text(partner) or store.brep_text(partner), jobs.xform(partner))
     if role == "a":
         objs = {"a": me, "b": partner, "a_base": me_base, "b_base": pa_base}
     else:
@@ -922,7 +922,7 @@ def split_info(inputs, p, notes=None):
     tgt = inputs[0][0]
     h = hashlib.sha1()
     for o in [tgt] + list(others.values()):
-        h.update(o.get(store.PROP_BREP, "").encode())
+        h.update(store.brep_key(o).encode())
         h.update(json.dumps(jobs.xform(o), sort_keys=True).encode())
     h.update(json.dumps([kw["curves"], kw["direction"], kw["extend"], kw["reach"], kw["through"], kw["solids"]],
                         sort_keys=True).encode())
@@ -1038,8 +1038,8 @@ def _register():
     @features.builder("surface_fillet")
     def build_surface_fillet(inputs, p):
         (a, _), (b, _) = inputs[0], inputs[1]
-        objs = {"a": (features.base_text(a) or a[store.PROP_BREP], jobs.xform(a)),
-                "b": (features.base_text(b) or b[store.PROP_BREP], jobs.xform(b))}
+        objs = {"a": (features.base_text(a) or store.brep_text(a), jobs.xform(a)),
+                "b": (features.base_text(b) or store.brep_text(b), jobs.xform(b))}
         _, breps = jobs.run("fillet", objs, ["fillet"], radius_a=p["radius_a"],
                             radius_b=p["radius_b"], xsect=p["xsect"],
                             chord=abs(p["radius_a"]) if p.get("chord") else None, blend=p.get("blend", 0),

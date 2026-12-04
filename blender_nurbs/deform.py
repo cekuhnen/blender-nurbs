@@ -693,7 +693,7 @@ class NPROTO_OT_deform(ValueDrag, bpy.types.Operator):
                     worst = max(worst, LAST_INFO.get("fit", 0.0))
                 else:
                     natural = store.is_natural(o)
-                    text, info = deform_text(o[store.PROP_BREP], p, p.get("deform_line"))
+                    text, info = deform_text(store.brep_text(o), p, p.get("deform_line"))
                     LAST_INFO.clear()
                     LAST_INFO.update(info)
                     store.set_geometry_text(o, text, context, keep_untrimmed=False)

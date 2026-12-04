@@ -62,6 +62,9 @@ def apply(obj, A):
     """obj's mesh was moved by A (local space, 4x4) with the object staying in
     place: move its B-rep (and the texts it keeps for Untrim / its history
     base) the same way, and its feature's placement."""
+    if store.is_unbuilt(obj):
+        _apply_unbuilt(obj, A)
+        return
     from . import features
     hist = features.has_history(obj)
     C = features.placement(obj)
@@ -80,7 +83,7 @@ def apply(obj, A):
             texts[k] = _transform_text(obj[k], A)        # all of them first: a failure changes nothing
     for k, t in texts.items():
         obj[k] = t
-    brep = store.brep_from_text(obj[store.PROP_BREP])
+    brep = store.brep_from_text(store.brep_text(obj))
     obj[store.PROP_REV] = store._new_rev(obj)
     obj[store.PROP_DISP] = json.dumps(store._display_data(brep))
     store._cache[obj.session_uid] = (obj[store.PROP_REV], brep)
@@ -94,7 +97,29 @@ def apply(obj, A):
             features._swap_own(obj, entries)        # its own steps naming its edges (Match, Extend)
     if hist and built:
         obj[features.PROP_KEY] = features.build_key(obj)    # what it holds is still what a rebuild gives
+    from . import facetex
+    facetex.follow(obj, A)                                     # (its per-face materials and texture placement)
     remember(obj)                                              # (the mesh Blender moved shows it already)
+
+
+def _apply_unbuilt(obj, A):
+    """apply() for a body that waits to be built: the move is kept for the build (rhino_import.build_body), and
+    Rhino's edges and nets drawn meanwhile move now."""
+    raw = obj.get(store.PROP_RHINO_XF)
+    X = np.array(json.loads(raw), float).reshape(4, 4) if raw else np.eye(4)
+    obj[store.PROP_RHINO_XF] = json.dumps((A @ X).ravel().tolist())
+
+    def moved(P):
+        P = np.asarray(P, float).reshape(-1, 3)
+        return (P @ A[:3, :3].T + A[:3, 3]).tolist()
+
+    d = store.draw_display(obj)
+    obj[store.PROP_DISP] = json.dumps({**d, "edges": [moved(pl) for pl in d.get("edges", [])],
+                                       "nets": [{**n, "p": moved(n["p"])} for n in d.get("nets", [])]})
+    obj[store.PROP_REV] = store._new_rev(obj)
+    from . import facetex
+    facetex.follow(obj, A)
+    remember(obj)
 
 
 def check(obj):
@@ -148,12 +173,17 @@ def check_all(objs):
 
 @persistent
 def _on_depsgraph(scene, depsgraph):
-    names = set()
+    # the updated objects themselves (scene.objects.get(name) scans the whole scene on
+    # each call: after an import of 60k block instances this handler took minutes)
+    objs, seen = [], set()
     for u in depsgraph.updates:
         idb = u.id
         if isinstance(idb, bpy.types.Object) and (u.is_updated_geometry or u.is_updated_transform):
-            names.add(idb.original.name)
-    objs = [o for o in (scene.objects.get(n) for n in names) if o is not None and store.is_nurbs(o)]
+            o = idb.original
+            if o.name not in seen:
+                seen.add(o.name)
+                if store.is_nurbs(o):
+                    objs.append(o)
     if objs:
         check_all(objs)
 

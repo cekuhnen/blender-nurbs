@@ -422,7 +422,7 @@ class NPROTO_OT_shell(_FacePicking, ValueDrag, AskValue, bpy.types.Operator):
             except jobs.JobError as exc:
                 self.report({'ERROR'}, f"Shell on {o.name} failed: {exc}")
                 continue
-            pre = o[store.PROP_BREP]
+            pre = store.brep_text(o)
             if not hist and features.has_history(o):
                 features.clear_history(o)
                 self.report({'INFO'}, f"{o.name}: construction history removed")

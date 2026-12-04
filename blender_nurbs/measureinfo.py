@@ -38,6 +38,8 @@ from . import store
 ACC = 1e-6                  # relative accuracy of the kernel's area / volume / length
 FAST = 0.015                # s: a body measured faster than this is measured live
 SETTLE = 0.25               # s: a slower one once it has stayed unchanged this long
+READOUT_MAX = 2000          # more objects selected than this: no readout (a .3dm import selects all it made, and
+                            # measuring 17,000 curves froze the view for seconds)
 _GL = np.polynomial.legendre.leggauss(12)
 _cache = {}                 # object name -> (key, reading)
 _errors = set()             # (object name, message) already printed
@@ -396,7 +398,10 @@ def _reading(obj, settle=False):
 
 
 def measurable(obj):
-    return obj is not None and (store.is_nurbs(obj) or (obj.type == 'CURVE' and len(obj.data.splines) > 0))
+    # (a body imported from a .3dm and not built yet is left out: measuring it would build it, and an import
+    # selects thousands of them)
+    return obj is not None and ((store.is_nurbs(obj) and not store.is_unbuilt(obj))
+                                or (obj.type == 'CURVE' and len(obj.data.splines) > 0))
 
 
 def gather(context, settle=False):
@@ -405,7 +410,10 @@ def gather(context, settle=False):
      "sheets": [area], "errors": [(name, msg)], "stale": bool}, or None when
     nothing measurable is selected. settle: slow bodies wait until they stop
     changing (see _reading); "stale" says some value is an old one."""
-    objs = [o for o in context.selected_objects if measurable(o)]
+    sel = context.selected_objects
+    if len(sel) > READOUT_MAX:
+        return None
+    objs = [o for o in sel if measurable(o)]
     if not objs:
         return None
     info = {"edges": [], "faces": [], "curves": [], "solids": [], "sheets": [], "errors": [], "stale": False,

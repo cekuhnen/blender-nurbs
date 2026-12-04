@@ -2943,7 +2943,7 @@ def untrimmed_base(obj):
     if text:
         nat = bool(src.get(store.PROP_UNTRIM + "_natural", 0))
     else:
-        text, nat = src.get(store.PROP_BREP), store.is_natural(src)
+        text, nat = (store.brep_text(src) if store.is_nurbs(src) else None), store.is_natural(src)
     if not text:
         return None
     g = placed(obj, ("brep_text", text))      # the split's pieces are in the split surface's local space
@@ -3005,7 +3005,7 @@ def push_step(obj, op, inputs, params, base_text=None):
     # no base feature, or one that can no longer run (an input was deleted:
     # history() is None and the rebuild starts from the stored base)
     if PROP_BASE not in obj and history(obj) is None:
-        obj[PROP_BASE] = base_text if base_text is not None else obj[store.PROP_BREP]
+        obj[PROP_BASE] = base_text if base_text is not None else store.brep_text(obj)
         obj[PROP_BASE + "_natural"] = 1 if store.is_natural(obj) else 0
     entries.append({"op": op, "inputs": list(inputs), "params": params})
     _write_stack(obj, entries)
@@ -3125,7 +3125,7 @@ def base_text(obj):
         return store.brep_to_text(store.to_brep(g))
     if PROP_BASE in obj:
         return obj[PROP_BASE]
-    return obj.get(store.PROP_BREP)
+    return store.brep_text(obj) if store.is_nurbs(obj) else None
 
 
 def has_history(obj):
@@ -3156,7 +3156,7 @@ def bake(obj, step=-1):
             sm = _k()[0]
             text, natural = store.brep_to_text(store.to_brep(g)), not isinstance(g, sm.Brep)
     else:
-        text = obj.get(PROP_BASE, obj.get(store.PROP_BREP))
+        text = obj[PROP_BASE] if PROP_BASE in obj else (store.brep_text(obj) if store.is_nurbs(obj) else None)
         natural = bool(obj.get(PROP_BASE + "_natural", 0))
     upto = min(step, len(entries) - 1)
     for e in entries[:upto + 1]:
@@ -3407,7 +3407,7 @@ def build_key(obj, _seen=None, matrix=None, place=False):
         hsh.update(src.name.encode())
         hsh.update(np.round(np.array(geom.world_matrix(src), float), 10).tobytes())
         if store.is_nurbs(src):
-            hsh.update(hashlib.sha1(str(src.get(store.PROP_BREP, "")).encode()).digest())
+            hsh.update(hashlib.sha1(store.brep_key(src).encode()).digest())
             if src.name not in seen and has_history(src):
                 hsh.update(build_key(src, seen).encode())
         elif src.type == 'CURVE':

@@ -699,7 +699,7 @@ def build_pattern(inputs, p):
             from .square import reverse_u
             s = reverse_u(s)
         return s
-    return ("brep_text", _moved_text(src[store.PROP_BREP], W))
+    return ("brep_text", _moved_text(store.brep_text(src), W))
 
 
 def _moved_text(text, A):
@@ -807,7 +807,7 @@ def _new_copy(context, src, F, index):
     obj = bpy.data.objects.new(name, src.data.copy())
     if src.type != 'CURVE':
         for k in (store.PROP_BREP, store.PROP_DISP, store.PROP_NATURAL, store.PROP_UNTRIM,
-                  store.PROP_UNTRIM + "_natural"):
+                  store.PROP_UNTRIM + "_natural") + store.RHINO_PROPS:      # (an unbuilt body's copy waits too)
             if k in src:
                 obj[k] = src[k]
         if store.PROP_NATURAL not in obj:
@@ -895,11 +895,11 @@ def _rewrite_plain(obj, src, context, S=None):
         _write_curve(obj, src, None, np.eye(4) if S is None else S)
         return
     if S is None:
-        store.set_geometry_text(obj, src[store.PROP_BREP], context, keep_untrimmed=False)
+        store.set_geometry_text(obj, store.brep_text(src), context, keep_untrimmed=False)
         obj[store.PROP_NATURAL] = 1 if store.is_natural(src) else 0
         return
     from .pivot import remember
-    store.set_geometry_text(obj, _moved_text(src[store.PROP_BREP], S), context, keep_untrimmed=False)
+    store.set_geometry_text(obj, _moved_text(store.brep_text(src), S), context, keep_untrimmed=False)
     obj[store.PROP_NATURAL] = 1 if store.is_natural(src) else 0
     for k in (store.PROP_UNTRIM, store.PROP_UNTRIM + "_natural"):
         if k in obj:
@@ -1896,7 +1896,7 @@ class _PatternTool(ValueDrag):
     def _start_axis_pick(self, context):
         from .ops import _pick_candidates
         srcs = {s.name for s, _, _, _ in getattr(self, "_pv", [])}
-        self._axis_cands = [c for c in _pick_candidates(context)
+        self._axis_cands = [c for c in _pick_candidates(context, stand_ins=True)
                             if float(np.ptp(np.array([tuple(q) for q in c[2]]), axis=0).max()) > 1e-9
                             and not (self.mode == "PATH" and c[0].name in srcs)]
         self._axis_hover = None
