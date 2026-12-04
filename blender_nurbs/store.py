@@ -1121,9 +1121,47 @@ def _display_data(brep):
     return {"edges": edges, "nets": nets, "shared": shared}
 
 
+QUICK = {}          # object session_uid -> the B-rep revision whose mesh came from a MESH_SOURCES source
+                    # (exact already, never a draft: history's settle pass leaves it as it is)
+MESH_SOURCES = []   # f(obj, brep, chord, angle, max_edge) -> (points, normals, triangles) or None: a mesh drawn
+                    # without the kernel's tessellation (subd_brep: a SubD body straight from its nets)
+
+
+def _write_quick_mesh(obj, pts, nrm, tris):
+    """A mesh from arrays (no per-corner crease normals: the source gives each face its own vertices)."""
+    me = obj.data
+    me.clear_geometry()
+    me.vertices.add(len(pts))
+    me.vertices.foreach_set("co", np.ascontiguousarray(pts, np.float32).ravel())
+    me.loops.add(3 * len(tris))
+    me.loops.foreach_set("vertex_index", np.ascontiguousarray(tris, np.int32).ravel())
+    me.polygons.add(len(tris))
+    me.polygons.foreach_set("loop_start", np.arange(0, 3 * len(tris), 3, dtype=np.int32))
+    me.update(calc_edges=True)
+    try:
+        me.shade_smooth()
+        me.normals_split_custom_set_from_vertices(np.asarray(nrm, np.float32).tolist())
+    except Exception as exc:
+        print("NURBS normals:", exc)
+    me.update()
+    from .pivot import remember
+    remember(obj)
+
+
 def write_mesh(obj, brep, context=None):
     chord, angle = tess_settings(context)
     edge_angle, max_edge = edge_angle_setting(context), max_edge_setting(context)
+    if "nproto_tex" not in obj.keys():          # (a textured body needs the kernel's triangles, one run per face)
+        for src in MESH_SOURCES:
+            try:
+                quick = src(obj, brep, chord, angle, max_edge)
+            except Exception as exc:
+                print("NURBS quick mesh:", exc)
+                quick = None
+            if quick is not None:
+                _write_quick_mesh(obj, *quick)
+                QUICK[obj.session_uid] = obj.get(PROP_REV)
+                return
     if DRAFT[0]:                    # a live drag: half the triangles (27 -> 15 ms), exact once it settles
         chord, angle, edge_angle, max_edge = 2.0 * chord, 1.5 * angle, 1.5 * edge_angle, 2.0 * max_edge
     pts, nrm, tris = _tessellate(brep, chord, angle, edge_angle, max_edge, natural=is_natural(obj))

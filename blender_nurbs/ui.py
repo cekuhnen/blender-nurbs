@@ -184,6 +184,15 @@ class NprotoSettings(bpy.types.PropertyGroup):
         description="Live SubD to BREP bodies are built again once their cage has been still this long (seconds), "
                     "not while it is being dragged: dragging stays smooth, the body follows when you stop. "
                     "0: right away, as other features")
+    subd_background: BoolProperty(
+        name="Solve in Background", default=True,
+        description="A live SubD to BREP body is solved in the background while you keep editing: Blender does not "
+                    "freeze; the body follows when the solve is done (the newest edit wins)")
+    subd_live_g1: BoolProperty(
+        name="Edit in G1", default=True,
+        description="While a live G2 SubD to BREP body's cage is being edited, build it G1 (exactly G1, about ten "
+                    "times quicker); it is built G2 when the cage leaves Edit Mode (or has been still a moment, when "
+                    "it is not edited in Edit Mode), and before saving")
     scan_object: PointerProperty(
         name="Scan", type=bpy.types.Object, poll=lambda s, o: o.type == 'MESH' and "nproto_brep" not in o,
         update=lambda s, c: _redraw_views(c),
@@ -848,6 +857,12 @@ class VIEW3D_PT_nproto_history(_SidePanel, bpy.types.Panel):
         sub = col.row()
         sub.enabled = s.construction_history and s.live_update
         sub.prop(s, "subd_delay")
+        sub = col.row()
+        sub.enabled = s.construction_history and s.live_update
+        sub.prop(s, "subd_live_g1")
+        sub = col.row()
+        sub.enabled = s.construction_history and s.live_update
+        sub.prop(s, "subd_background")
         draw_pause(col, context)
         row = col.row(align=True)
         row.operator("nproto.delete_history", text="Delete History").scope = 'SELECTED'

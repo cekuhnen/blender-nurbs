@@ -9949,6 +9949,7 @@ _lvp.data.vertices[0].co.z -= 0.4
 _lvp.data.update()
 _sdr["Live Link from a plain quad mesh (no Subdivision modifier): a cage vertex moved, built again"] = \
     features.rebuild(_lvpb) is True and _lvpb[store.PROP_BREP] != _lvpt
+ctx.scene.nproto_settings.subd_background = False                 # (the background solve: tested below)
 # SubD Wait: a live SubD body is built again only once its cage has been still a while (not mid-drag)
 _lvpt = _lvpb[store.PROP_BREP]
 _lvp.data.vertices[1].co.z += 0.3
@@ -9961,6 +9962,178 @@ _lvq2 = history._process()
 _sdr[f"SubD Wait: a cage change rebuilds the live body only after a pause (waited {_lvq or 0:.2f} s, then built)"] = \
     _lvq_waited and _lvpb[store.PROP_BREP] != _lvpt and _lvpb.name not in history._dirty \
     and abs(ctx.scene.nproto_settings.subd_delay - 0.3) < 1e-6
+# live rebuilds: the history steps' kernel jobs in the kept worker, the quick (draft) mesh until things settle
+_lvk_asked = []
+_lvk_ask0 = jobs._ask_server
+def _lvk_ask(op_, *a_, **k_):
+    _lvk_asked.append(op_)
+    return _lvk_ask0(op_, *a_, **k_)
+jobs._ask_server = _lvk_ask
+_lvo.data.vertices[_lvlow].co.z += 0.2
+_lvo.data.update()
+ctx.view_layer.update()
+history._last_change[0] -= 10.0
+history._process()
+jobs._ask_server = _lvk_ask0
+_lvk_draft = len(_lvb.data.polygons)
+_sdr[f"live rebuild: the Trim step's kernel job ran in the kept worker (jobs there: {_lvk_asked})"] = \
+    "trim" in _lvk_asked and jobs.KEEP[0] is False
+_lvk_d = _lvb.name in history._drafted and store.DRAFT[0] is False
+history._last_build[0] -= 10.0
+_lvk_s = history._settle()
+_lvk_set = len(_lvb.data.polygons)
+store.write_mesh(_lvb, store.get_brep(_lvb))                     # the exact mesh of the same shape
+_lvk_full = len(_lvb.data.polygons)
+_sdr[f"live rebuild: a draft mesh first ({_lvk_draft} triangles), the exact one ({_lvk_set}) once things settle"] = \
+    _lvk_d and _lvk_s is None and _lvb.name not in history._drafted and 0 < _lvk_draft < _lvk_full \
+    and _lvk_set == _lvk_full
+_lvo.data.vertices[_lvlow].co.z -= 0.2
+_lvo.data.update()
+ctx.view_layer.update()
+history._last_change[0] -= 10.0
+history._process()
+_lvk_d = _lvb.name in history._drafted
+_lvk_dn = len(_lvb.data.polygons)
+history._on_save()
+_lvk_set = len(_lvb.data.polygons)
+store.write_mesh(_lvb, store.get_brep(_lvb))
+_sdr[f"live rebuild: saving the file writes the drafted meshes exactly first ({_lvk_dn} -> {_lvk_set} triangles)"] = \
+    _lvk_d and not history._drafted and _lvk_dn < _lvk_set == len(_lvb.data.polygons)
+# a job that fails in the kept worker (not one that timed out) runs again in a new process
+def _lvk_fail(op_, *a_, **k_):
+    raise jobs.JobError("kernel crashed during " + op_)
+def _lvk_slow(op_, *a_, **k_):
+    raise jobs.JobTimeout("kernel " + op_ + " timed out")
+_lvk_tgt = {"target": (_lvb[store.PROP_BREP], jobs.xform(_lvb))}
+jobs.KEEP[0] = True
+try:
+    jobs._ask_server = _lvk_fail
+    _lvk_res, _lvk_out = jobs.run("flip", _lvk_tgt, ["result"])
+    jobs._ask_server = _lvk_slow
+    try:
+        jobs.run("flip", _lvk_tgt, ["result"])
+        _lvk_to = False
+    except jobs.JobTimeout:
+        _lvk_to = True
+finally:
+    jobs.KEEP[0] = False
+    jobs._ask_server = _lvk_ask0
+_sdr["live rebuild: a job that fails in the kept worker runs again in a new process; a time-out is not run again"] = \
+    isinstance(_lvk_res, dict) and _lvk_res.get("faces", 0) > 0 and bool(_lvk_out.get("result")) and _lvk_to
+# a body as built (no steps) is drawn from its nets with numpy, facing out like the kernel's mesh; a trimmed one by the kernel
+def _lvn_mesh(o_):
+    return np.array([v_.co for v_ in o_.data.vertices]), np.array([p_.normal for p_ in o_.data.polygons]), \
+        np.array([p_.center for p_ in o_.data.polygons])
+_lvn_src = list(store.MESH_SOURCES)
+_lvn_q = _sdb.display_mesh(_lvpb, store.get_brep(_lvpb), *store.tess_settings(ctx), store.max_edge_setting(ctx))
+store.write_mesh(_lvpb, store.get_brep(_lvpb))
+_lvn_pq, _lvn_nq, _lvn_cq = _lvn_mesh(_lvpb)
+store.MESH_SOURCES.clear()
+store.write_mesh(_lvpb, store.get_brep(_lvpb))
+store.MESH_SOURCES.extend(_lvn_src)
+_lvn_pk, _lvn_nk, _lvn_ck = _lvn_mesh(_lvpb)
+_lvn_near = np.argmin(np.linalg.norm(_lvn_cq[:, None, :] - _lvn_ck[None, ::7, :], axis=2), axis=1) * 7
+_lvn_dot = np.einsum("ij,ij->i", _lvn_nq, _lvn_nk[_lvn_near])
+_lvn_box = np.abs(np.r_[_lvn_pq.min(0) - _lvn_pk.min(0), _lvn_pq.max(0) - _lvn_pk.max(0)]).max()
+store.write_mesh(_lvpb, store.get_brep(_lvpb))
+_sdr[f"a SubD body as built is drawn from its nets (numpy): {len(_lvn_cq)} triangles, facing out as the kernel's "
+     f"{len(_lvn_ck)} do (worst {np.degrees(np.arccos(np.clip(_lvn_dot.min(), -1, 1))):.1f} deg), same box "
+     f"(within {_lvn_box:.5f}); a trimmed body is the kernel's"] = \
+    _sdb.display_mesh in _lvn_src and _lvn_q is not None and len(_lvn_q[2]) == len(_lvn_cq) \
+    and _lvn_dot.min() > 0.8 and _lvn_box < 2e-3 \
+    and _sdb.display_mesh(_lvb, store.get_brep(_lvb), *store.tess_settings(ctx), store.max_edge_setting(ctx)) is None
+# Edit in G1: a live G2 body whose cage is in Edit Mode is solved G1; G2 when the cage leaves Edit Mode (or on a
+# save), never between edits; an edit made outside Edit Mode is built G2 right away
+def _lvn_deg(o_):
+    return sorted({int(ext.surface_cvs(f_.surface())["degree_u"]) for f_ in store.get_brep(o_).faces()})
+def _lvn_edit(dz_, vi_=2):
+    bm_ = _bmx.from_edit_mesh(_lvp.data)
+    bm_.verts.ensure_lookup_table()
+    bm_.verts[vi_].co.z += dz_
+    _bmx.update_edit_mesh(_lvp.data)
+    history._dirty.add(_lvpb.name)
+    history._last_change[0] -= 10.0
+    history._process()
+def _lvn_mode(m_):
+    for o_ in ctx.view_layer.objects:
+        o_.select_set(o_ is _lvp)
+    ctx.view_layer.objects.active = _lvp
+    bpy.ops.object.mode_set(mode=m_)
+    if m_ == 'OBJECT':
+        ctx.view_layer.update()                                    # (leaving Edit Mode writes the mesh: the same cage)
+        history._last_change[0] -= 10.0
+        history._process()
+_lvn_d0 = _lvn_deg(_lvpb)
+_lvp.data.vertices[2].co.z += 0.2
+_lvp.data.update()
+ctx.view_layer.update()
+history._last_change[0] -= 10.0
+history._process()
+_sdr["Edit in G1: an edit outside Edit Mode builds the body G2 right away"] = \
+    6 in _lvn_d0 and _lvpb.name not in history._g1 and _lvn_deg(_lvpb) == _lvn_d0
+_lvn_mode('EDIT')
+_lvn_edit(-0.2)
+_lvn_d1, _lvn_e1 = _lvn_deg(_lvpb), _lvpb.name in history._g1
+_lvn_g1, _ = _sd_seams(store.get_brep(_lvpb))
+history._last_build[0] -= 10.0
+_lvn_e2 = history._settle()
+_lvn_held = _lvpb.name in history._g1 and _lvn_deg(_lvpb) == _lvn_d1 and isinstance(_lvn_e2, float)
+_lvn_mode('OBJECT')
+history._last_build[0] -= 10.0
+_lvn_e3 = history._settle()
+_lvn_g2, _ = _sd_seams(store.get_brep(_lvpb))
+_sdr[f"Edit in G1: in Edit Mode the body is built G1 (degrees {_lvn_d0} -> {_lvn_d1}, G1 {_lvn_g1:.4f} deg), still G1 "
+     f"after it settles; G2 once the cage leaves Edit Mode (G1 {_lvn_g2:.4f} deg)"] = \
+    _lvn_e1 and 6 not in _lvn_d1 and _lvn_held and _lvn_e3 is None and _lvpb.name not in history._g1 \
+    and _lvn_deg(_lvpb) == _lvn_d0 and _lvn_g1 < 0.01 and _lvn_g2 < 0.01 and ctx.scene.nproto_settings.subd_live_g1
+_lvn_mode('EDIT')
+_lvn_edit(0.1)
+_lvn_in = _lvpb.name in history._g1
+history._on_save()
+_sdr["Edit in G1: saving the file builds a G1 preview body G2 first (even with its cage in Edit Mode)"] = \
+    _lvn_in and _lvpb.name not in history._g1 and _lvn_deg(_lvpb) == _lvn_d0
+ctx.scene.nproto_settings.subd_live_g1 = False
+_lvn_edit(-0.1)
+_sdr["Edit in G1 off: the live body stays G2 while its cage is edited in Edit Mode"] = \
+    _lvpb.name not in history._g1 and _lvn_deg(_lvpb) == _lvn_d0
+ctx.scene.nproto_settings.subd_live_g1 = True
+_lvn_mode('OBJECT')
+history.settle_now()
+# Solve in Background: the live body's solve runs behind (Blender keeps going); an edit made meanwhile is solved
+# after it (the newest wins); the body is built when the result is ready
+ctx.scene.nproto_settings.subd_background = True
+def _lvn_move(dz_):
+    _lvp.data.vertices[3].co.z += dz_
+    _lvp.data.update()
+    ctx.view_layer.update()
+    history._last_change[0] -= 10.0
+_lvn_t0 = _lvpb[store.PROP_BREP]
+_lvn_move(0.2)
+_lvn_tc = _tm.perf_counter()
+history._process()
+_lvn_ms = (_tm.perf_counter() - _lvn_tc) * 1000
+_lvn_started = _sdb.running(_lvpb.name) and _lvpb[store.PROP_BREP] == _lvn_t0
+_lvn_move(0.1)
+history._process()                                                 # (one is running: this edit waits for it)
+_lvn_one = len(_sdb._RUNNING) == 1
+for _ in range(3000):
+    history._poll()
+    if history._dirty:
+        history._process()
+    if not _sdb.running() and not history._dirty:
+        break
+    _tm.sleep(0.01)
+_lvn_req = history._subd_request(_lvpb)[1]
+_lvn_g3, _ = _sd_seams(store.get_brep(_lvpb))
+_sdr[f"Solve in Background: the live body is solved behind (the rebuild call returned in {_lvn_ms:.0f} ms, the body "
+     f"as it was meanwhile); an edit made while it ran was solved after it; the body ends at the newest cage, G2 "
+     f"(G1 {_lvn_g3:.4f} deg)"] = \
+    _lvn_started and _lvn_one and history._built.get(_lvpb.name) == _lvn_req and _lvpb[store.PROP_BREP] != _lvn_t0 \
+    and _lvn_deg(_lvpb) == _lvn_d0 and _lvn_g3 < 0.01 and not _sdb.running()
+_lvp.data.vertices[3].co.z -= 0.3
+_lvp.data.update()
+ctx.scene.nproto_settings.subd_background = False
+features.rebuild(_lvpb)
 _sdr["the operator offers Live Link, on by default"] = \
     bpy.ops.nproto.subd_to_brep.get_rna_type().properties["live"].default is True
 # the operator: the selected meshes, originals hidden, the new bodies selected; not for NURBS objects
