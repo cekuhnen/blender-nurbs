@@ -143,7 +143,7 @@ everything built from it rebuilds.
 
 ### STEP Import and Export
 
-Exchange exact geometry with your CAD app: **File → Import / Export → NURBS (.step)**.
+Exchange exact geometry with your CAD app: **File → Import / Export → STEP (.step)**.
 
 - **Import:** AP203, AP214 and AP242 solids and surface models, as exact trimmed NURBS,
   with units and assembly placements converted

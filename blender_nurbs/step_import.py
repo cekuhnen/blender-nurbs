@@ -1200,12 +1200,29 @@ def read_step(path, scale=1.0, stitch=True, progress=None):
 # --------------------------------------------------------------------------
 
 import bpy  # noqa: E402
-from bpy.props import BoolProperty, FloatProperty, StringProperty  # noqa: E402
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty  # noqa: E402
 from bpy_extras.io_utils import ImportHelper  # noqa: E402
 from mathutils import Matrix  # noqa: E402
 
 
-def import_into_scene(context, path, stitch=True, extra_scale=1.0):
+def _body_centre(brep):
+    """Centre of the body's bounding box (Blender units, body frame)."""
+    from .kernel import load
+    sm = load()
+    try:
+        bb = np.array(sm.brep_bounding_box(brep, True), float).reshape(2, 3)
+    except Exception:
+        bb = np.array(brep.bounding_box(), float).reshape(2, 3)
+    return bb.mean(axis=0)
+
+
+def import_into_scene(context, path, stitch=True, extra_scale=1.0, placement='ORIGINAL', origin='KEEP'):
+    """placement ORIGINAL: bodies keep their place in space; WORLD: every body
+    is moved to the world origin (no assembly transform).
+    origin KEEP: a body's origin is the world origin (with ORIGINAL the
+    assembly placement goes into the geometry); CENTRE: it moves to the
+    centre of the body's bounding box. With WORLD + CENTRE each body ends
+    up centred on the world origin."""
     sc = (context.scene.unit_settings.scale_length or 1.0)
     wm = context.window_manager
     wm.progress_begin(0, 100)
@@ -1219,10 +1236,34 @@ def import_into_scene(context, path, stitch=True, extra_scale=1.0):
     (context.collection or context.scene.collection).children.link(coll)
     objs = []
     texts = {}
+    centred = {}
     for name, brep, M, info in res:
-        key = id(brep)
+        M = np.array(M, float)
+        key = (id(brep), M.tobytes(), origin, placement)
+        if origin == 'CENTRE':
+            ck = id(brep)
+            if ck not in centred:              # instances share one brep: move it once
+                c = _body_centre(brep)
+                nb = brep.copy()
+                if np.abs(c).max() > 0.0:
+                    from .kernel import load
+                    load().translate(nb, tuple(float(-x) for x in c))
+                centred[ck] = (nb, c)
+            geo, c = centred[ck]
+            T = np.eye(4)
+            T[:3, 3] = c
+            M = np.eye(4) if placement == 'WORLD' else M @ T
+        elif placement == 'ORIGINAL' and np.abs(M - np.eye(4)).max() > 1e-12:
+            # origin at the world origin, the body stays where the assembly puts it:
+            # the placement goes into the geometry
+            if key not in texts:
+                geo = store.moved_copy(brep, M)
+                texts[key] = store.brep_to_text(geo)
+            geo, M = None, np.eye(4)
+        else:
+            geo, M = brep, np.eye(4) if placement == 'WORLD' else M
         if key not in texts:
-            texts[key] = store.brep_to_text(brep)
+            texts[key] = store.brep_to_text(geo)
         me = bpy.data.meshes.new(name)
         obj = bpy.data.objects.new(name, me)
         coll.objects.link(obj)
@@ -1246,11 +1287,30 @@ class NPROTO_OT_import_step(bpy.types.Operator, ImportHelper):
     extra_scale: FloatProperty(name="Scale", default=1.0, min=1e-6, soft_max=1000.0,
                                description="Extra scale on top of the file's own units")
 
+    placement: EnumProperty(
+        name="Placement", default='ORIGINAL',
+        items=[('ORIGINAL', "Original", "Imported bodies keep their original position in 3D space"),
+               ('WORLD', "World Origin", "All imported bodies are moved to the world origin")])
+    origin: EnumProperty(
+        name="Origin", default='KEEP',
+        items=[('KEEP', "Keep", "Body origin at the world origin (bodies keep their position through their geometry)"),
+               ('CENTRE', "Centered", "Move the body origin to the centre of each body")])
+
+    def draw(self, context):
+        lay = self.layout
+        lay.use_property_split = True
+        lay.use_property_decorate = False
+        lay.prop(self, "stitch")
+        lay.prop(self, "extra_scale")
+        lay.prop(self, "placement")
+        lay.prop(self, "origin")
+
     def execute(self, context):
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
         try:
-            objs, rep = import_into_scene(context, self.filepath, self.stitch, self.extra_scale)
+            objs, rep = import_into_scene(context, self.filepath, self.stitch, self.extra_scale,
+                                          self.placement, self.origin)
         except Exception as exc:
             self.report({'ERROR'}, f"STEP import failed: {exc}")
             return {'CANCELLED'}
@@ -1272,7 +1332,7 @@ class NPROTO_OT_import_step(bpy.types.Operator, ImportHelper):
 
 
 def menu_import(self, context):
-    self.layout.operator(NPROTO_OT_import_step.bl_idname, text="NURBS (.step)")
+    self.layout.operator(NPROTO_OT_import_step.bl_idname, text="STEP (.step)")
 
 
 classes = (NPROTO_OT_import_step,)

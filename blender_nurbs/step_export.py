@@ -1221,7 +1221,7 @@ def loop_problems(text):
 
 
 # --------------------------------------------------------------------------
-# Blender operator: File > Export > NURBS (.step)
+# Blender operator: File > Export > STEP (.step)
 # --------------------------------------------------------------------------
 
 import bpy  # noqa: E402
@@ -1294,7 +1294,7 @@ class NPROTO_OT_export_step(bpy.types.Operator, ExportHelper):
 
 
 def menu_export(self, context):
-    self.layout.operator(NPROTO_OT_export_step.bl_idname, text="NURBS (.step)")
+    self.layout.operator(NPROTO_OT_export_step.bl_idname, text="STEP (.step)")
 
 
 classes = (NPROTO_OT_export_step,)

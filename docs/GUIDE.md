@@ -1078,7 +1078,7 @@ Measured on a residual-limb scan (38 cm, 92k triangles), 10 rings × 12: the NUR
 
 ### STEP import
 
-**File → Import → NURBS (.step)**. Reads AP203, AP214 and AP242 files as exact trimmed NURBS.
+**File → Import → STEP (.step)**. Reads AP203, AP214 and AP242 files as exact trimmed NURBS.
 
 * **Bodies:** MANIFOLD_SOLID_BREP, BREP_WITH_VOIDS and SHELL_BASED_SURFACE_MODEL. Each body becomes one NURBS object named after its product, in a new collection named after the file.
 * **Surfaces:**
@@ -1097,7 +1097,7 @@ Measured on a residual-limb scan (38 cm, 92k triangles), 10 rings × 12: the NUR
 
 ### STEP export
 
-**File → Export → NURBS (.step)**. Exports the selected NURBS objects (or all visible ones with **Selection Only** off).
+**File → Export → STEP (.step)**. Exports the selected NURBS objects (or all visible ones with **Selection Only** off).
 
 **Curves** (on by default) also writes curve objects (sketches, guide curves, profiles) as wireframe, as CAD programs write sketch curves: each spline one curve, exact (the Bezier, poly and NURBS splines of every knot mode, cyclic too, as B-splines, rational where they have weights), per object a GEOMETRIC_CURVE_SET named after it in a GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION. With **Analytic Surfaces** a spline that is wholly a straight line, an exact circle or arc or an exact ellipse goes out as a TRIMMED_CURVE of a **LINE**, **CIRCLE** or **ELLIPSE**; Blender keeps curve points in single precision, so these are recognised to ~1e-7 of their distance from the object's origin. Smooth circles (Blender's own NURBS and Bezier circles) are not true circles and stay B-splines. Read in FreeCAD, lines, circles, arcs and ellipses come back as Line, Circle and Ellipse edges, the rest as BSplineCurves, their lengths exact.
 
