@@ -184,6 +184,42 @@ bpy.ops.nproto.boolean(operation="DIFFERENCE", names=json.dumps([sa.name, sb.nam
 mes, _ = brep_mesh.mesh_from_brep(store.get_brep(ctx.active_object), "TS")
 check("trim quads: a sphere cut by a box (trims at a pole) stays closed", slivers(mes)[1] == 0)
 
+# the grid cut by a trim sampled where its lines cross it: the lines run on to the hole, the cells it
+# cuts are quads (no fans), nodes right at the trim snapped onto it
+from mathutils import geometry as mgeom
+t_ = np.linspace(0.0, 2.0 * math.pi, 2001)
+circ = np.stack([5.0 + 2.6 * np.cos(t_), 5.0 + 2.6 * np.sin(t_)], axis=1)
+req = sorted(brep_mesh._index_requests(circ, t_))
+hole = np.stack([5.0 + 2.6 * np.cos(req), 5.0 + 2.6 * np.sin(req)], axis=1)[::-1]   # clockwise
+outer = np.array([(x, 0.0) for x in range(10)] + [(10.0, y) for y in range(10)] +
+                 [(10.0 - x, 10.0) for x in range(10)] + [(0.0, 10.0 - y) for y in range(10)])
+loops = [outer, hole]
+cut = brep_mesh._grid_cut(loops, loops, lambda I: np.asarray(I, float))
+ok_cut = cut is not None
+if ok_cut:
+    nodes, cedges = cut
+    rings, k_ = [], 0
+    for L in loops:
+        rings.append(list(range(k_, k_ + len(L))))
+        k_ += len(L)
+    coords = [tuple(c) for c in np.vstack(loops)] + [tuple(c) for c in nodes]
+    vs, _, fs, orig, _, _ = mgeom.delaunay_2d_cdt(coords, cedges, rings, 2, 1e-9, True)
+    cells = brep_mesh._cell_quads(vs, fs, orig, cedges, rings)
+    nq = sum(1 for k, _ in cells if k == "band")
+    near = [fc for k, fc in cells if k == "curved"
+            and min(np.hypot(vs[j][0] - 5.0, vs[j][1] - 5.0) for j in fc) < 2.7]
+    ang = []
+    for _, fc in cells:
+        X = np.array([vs[j] for j in fc], float)
+        a, b = np.roll(X, -1, 0) - X, np.roll(X, 1, 0) - X
+        ang.append(np.degrees(np.arccos(np.clip((a * b).sum(1) / np.linalg.norm(a, axis=1)
+                                                / np.linalg.norm(b, axis=1), -1, 1))).min())
+    check("grid cut: lines run on to the trim, cut cells quads, no slivers",
+          nq >= 70 and len(near) <= 12 and min(ang) > 25.0,
+          f"quads {nq} triangles at the hole {len(near)} min angle {min(ang):.1f}")
+else:
+    check("grid cut: lines run on to the trim, cut cells quads, no slivers", False, "no cut")
+
 # the operator: Pack keeps the islands in 0-1
 clear()
 fb = box_with_fillets()

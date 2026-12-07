@@ -195,6 +195,7 @@ class Mesher:
         self.problems = []      # faces meshed coarsely or skipped, for the report
         self._req = {}          # edge -> parameters an untrimmed face's grid lines meet it at
         self._treq = {}         # edge -> where a trimmed face's grid lines cross it (a trim along a line)
+        self._xreq = {}         # edge -> where one trimmed face's grid lines cross it (a trim across them)
 
     # -- shared points -----------------------------------------------------
     def _add(self, p):
@@ -228,11 +229,21 @@ class Mesher:
                 else:
                     ts = sample_edge(e, self.chord, self.ang)
                     treq = self._treq.get(e)
+                    xreq = self._xreq.get(e)
+                    t0, t1 = (float(x) for x in e.parameter_range())
+                    x = _join_requests(xreq or [], ts, max(1.5 * len(ts), 8))
                     if treq and len(treq) <= max(1.5 * len(ts), 8):
                         # a trim along a trimmed face's grid line: where its lines cross (not when that
                         # is far denser than the edge needs: the face across would drown in points)
-                        t0, t1 = (float(x) for x in e.parameter_range())
                         ts = _merge(np.array([t0, t1] + sorted(treq), float), 1e-9 * abs(t1 - t0))
+                    if len(x):
+                        # a trim across a face's grid: where its lines cross too, the edge's other
+                        # points left out right next to one
+                        d = np.diff(ts)
+                        near = np.minimum(np.r_[d[0], d], np.r_[d, d[-1]]) if len(d) else np.ones(len(ts))
+                        far = np.abs(ts[:, None] - x[None]).min(axis=1) > (0.25 if treq else 0.4) * np.abs(near)
+                        far[0] = far[-1] = True
+                        ts = _merge(np.sort(np.r_[ts[far], x]), 1e-9 * abs(t1 - t0))
                 p0 = np.array(e.point_at(ts[0]), float)
                 if np.linalg.norm(p0 - self.P[a]) > np.linalg.norm(p0 - self.P[b]) + 1e-12 * self.diag:
                     a, b = b, a                  # its parameter runs from the end vertex
@@ -299,9 +310,13 @@ class Mesher:
                 if len(loops) > 1:
                     holed.update(e for loop in loops for e, _ in loop)
         for s, g in plan.values():
-            for e, ts in (g or {}).get("trim_requests", ()):
-                if e not in holed:
+            for e, ts, across in (g or {}).get("trim_requests", ()):
+                if e in holed:
+                    continue
+                if not across:
                     self._treq.setdefault(e, set()).update(ts)
+                else:
+                    self._xreq.setdefault(e, []).append(sorted(ts))
         for s, g in plan.values():
             for e, pts in (g or {}).get("requests", ()):
                 req = self._req.setdefault(e, set())
@@ -536,9 +551,10 @@ class Mesher:
         return out
 
     def _trim_requests(self, samples, U, V, sx, sy, per, dom):
-        """Where a trim runs along one of the face's grid lines, the edge
-        parameters at which the other lines cross it: sampled there, the
-        cells along the trim end in quads instead of teeth of triangles."""
+        """The edge parameters at which the face's grid lines cross its
+        trims: sampled there, the cells the trims cut end on the trim's own
+        points (a trim along a line: quads instead of teeth of triangles; a
+        trim across the grid: cut cells, see _grid_cut)."""
         u0, u1, v0, v1 = dom
         Pu, Pv = (u1 - u0) or 1.0, (v1 - v0) or 1.0
         steps = [float(np.median(np.diff(L))) * sc for L, sc in ((U, sx), (V, sy)) if len(L) > 1]
@@ -550,18 +566,24 @@ class Mesher:
             t0, t1 = (float(x) for x in e.parameter_range())
             XY = Q * (sx, sy)
             span = np.ptp(XY, axis=0)
-            if min(span) > 0.02 * max(span):
-                continue                          # across the grid: the band of quads takes it
-            c = 0 if span[0] >= span[1] else 1    # runs along u (crossed by U lines) or along v
-            lines, P_, pc = (U, Pu, per[0]) if c == 0 else (V, Pv, per[1])
-            cand = sorted({float(x + k * P_) for x in lines for k in ((-2, -1, 0, 1, 2) if pc else (0,))})
-            x = Q[:, c]
-            found = []
-            for L in cand:
-                j = np.flatnonzero((x[:-1] - L) * (x[1:] - L) < 0)
-                for k in j.tolist():
-                    w = (L - x[k]) / (x[k + 1] - x[k])
-                    found.append(float(ts[k] + w * (ts[k + 1] - ts[k])))
+            across = min(span) > 0.02 * max(span)
+            if across:
+                # across the grid: where both families cross it, in grid-index space (cells unit
+                # squares); a node less than about 0.4 of a cell from it gets its foot on the trim
+                # instead of the two crossings next to it (else a sliver cuts that corner)
+                Ix = np.stack([_to_index(Q[:, 0], U, Pu, per[0]), _to_index(Q[:, 1], V, Pv, per[1])], axis=1)
+                found = _index_requests(Ix, ts)
+            else:
+                c = 0 if span[0] >= span[1] else 1   # along u (crossed by U lines) or along v
+                lines, P_, pc = (U, Pu, per[0]) if c == 0 else (V, Pv, per[1])
+                cand = sorted({float(x + k * P_) for x in lines for k in ((-2, -1, 0, 1, 2) if pc else (0,))})
+                x = Q[:, c]
+                found = []
+                for L in cand:
+                    j = np.flatnonzero((x[:-1] - L) * (x[1:] - L) < 0)
+                    for k in j.tolist():
+                        w = (L - x[k]) / (x[k + 1] - x[k])
+                        found.append(float(ts[k] + w * (ts[k + 1] - ts[k])))
             if not found:
                 continue
             # not crowding the edge's ends (a short stub of a cell)
@@ -569,10 +591,20 @@ class Mesher:
             rng = abs(t1 - t0) or 1.0
             keep = [t for t in found if min(abs(t - t0), abs(t1 - t)) / rng * length > 0.25 * g]
             if keep:
-                out.append((e, keep))
-        return out
+                out.append((e, keep, across, (len(ts) - 1) // 4 + 1))
+        # crossings of trims across the grid only where the cut grid can take them: cells about
+        # square, the trims no denser than the lines (else its cut cells end in fans; the band
+        # meshes those faces, without points it doesn't use)
+        ax = [r for r in out if r[2]]
+        if ax:
+            square = len(steps) == 2 and max(steps) <= 2.0 * min(steps)
+            own = sum(r[3] for r in ax)
+            cross = sum(len(r[1]) for r in ax)
+            if not square or own > 2.0 * cross:
+                out = [r for r in out if not r[2]]
+        return [r[:3] for r in out]
 
-    def _curved(self, fi, f, s, g, band_ok=True):
+    def _curved(self, fi, f, s, g, band_ok=True, cut_ok=True):
         (u0, u1), (v0, v1) = s.u_domain(), s.v_domain()
         Pu, Pv = (u1 - u0) or 1.0, (v1 - v0) or 1.0
         per, U, V, Lu, Lv = g["per"], g["U"], g["V"], g["Lu"], g["Lv"]
@@ -729,11 +761,21 @@ class Mesher:
         VV = sorted({float(x + k * Pv) for x in V for k in ((-1, 0, 1, 2) if per[1] else (0,))
                      if lo[1] + 1e-9 * Pv < x + k * Pv < hi[1] - 1e-9 * Pv})
         nodes = np.array([(a, b) for a in UU for b in VV], float).reshape(-1, 2)
-        # a row of quads along the trims: each boundary loop offset into the face, the band between
-        # them quads, the grid's nodes kept clear of the inner rings
-        band = None
+        # the grid cut by the trims: where the trims were sampled at its lines' crossings, its lines
+        # run on to the trim and the cells it cuts become quads (two corners on the trim) or
+        # small polygons -- no row of their own, nothing to grade
+        cut = None
         n0, p0 = len(self.P), len(self.polys)        # to take the row back
-        if self.trim_quads and band_ok:
+        if self.trim_quads and band_ok and cut_ok and not natural and UU and VV:
+            ix = lambda Q_: np.stack([_to_index(Q_[:, 0], U, Pu, per[0]), _to_index(Q_[:, 1], V, Pv, per[1])],
+                                     axis=1)
+            to_xy = lambda I_: np.stack([_from_index(I_[:, 0], U, Pu, per[0]),
+                                         _from_index(I_[:, 1], V, Pv, per[1])], axis=1) * scale
+            cut = _grid_cut(loops_xy, [ix(L) for L in loops_uv], to_xy)
+        # else a row of quads along the trims: each boundary loop offset into the face, the band
+        # between them quads, the grid's nodes kept clear of the inner rings
+        band = None
+        if cut is None and self.trim_quads and band_ok:
             steps = [float(np.median(np.diff(L))) * sc for L, sc in ((U, sx), (V, sy)) if len(L) > 1]
             gstep = min(steps) if steps else 0.0
             if gstep > 0:
@@ -779,7 +821,9 @@ class Mesher:
                             xy.append(L[i]); uvq.append(Luv[i]); ids_.append(Lid[i])
                 new_xy.append(np.array(xy, float)); new_uv.append(np.array(uvq, float)); new_id.append(ids_)
             loops_xy, loops_uv, loops_id = new_xy, new_uv, new_id
-        if len(nodes) and (not natural or band is not None):
+        if cut is not None:
+            nodes = cut[0] / scale
+        elif len(nodes) and (not natural or band is not None):
             nodes = nodes[_inside(nodes * scale, loops_xy)]
             if len(nodes):
                 du = np.diff(np.array([lo[0]] + UU + [hi[0]])).min() * sx
@@ -809,7 +853,8 @@ class Mesher:
             k += len(L)
         coords = [tuple(c) for c in bxy] + [tuple(c) for c in nodes * scale]
         try:
-            vs, _, fs, orig, _, _ = mgeom.delaunay_2d_cdt(coords, [], faces, 2, 1e-9 * (Lu + Lv), True)
+            vs, _, fs, orig, _, _ = mgeom.delaunay_2d_cdt(coords, cut[1] if cut is not None else [], faces, 2,
+                                                          1e-9 * (Lu + Lv), True)
         except Exception as exc:
             self.problems.append(f"face {fi}: triangulation failed ({exc})")
             return
@@ -824,7 +869,7 @@ class Mesher:
                 vv = v0 + (q[1] - v0) % Pv if per[1] else min(max(q[1], v0), v1)
                 vid.append(self._add(s.evaluate(float(uu), float(vv))))
                 vuv.append(np.array(q, float))
-        if band is not None or capped:
+        if band is not None or capped or cut is not None:
             # the triangles must cover every segment of what was left to mesh: else (the
             # triangulation merged or split points of the row) take the row back, mesh as before
             # -- and inside, every edge between two triangles (no points doubled along a seam)
@@ -842,7 +887,7 @@ class Mesher:
             if any(k_ not in have for k_ in rim) or any(c_ == 1 and k_ not in rim for k_, c_ in have.items()):
                 del self.P[n0:]
                 del self.polys[p0:]
-                return self._curved(fi, f, s, g, band_ok=False)
+                return self._curved(fi, f, s, g, band_ok=False, cut_ok=cut_ok)
         normals = {}
 
         def normal(j):
@@ -850,7 +895,10 @@ class Mesher:
                 normals[j] = normal_at(vuv[j])
             return normals[j]
 
-        for fc in fs:
+        kinds = [("curved", fc) for fc in fs]
+        if cut is not None:
+            kinds = _cell_quads(vs, fs, orig, cut[1], faces)
+        for kind, fc in kinds:
             c = np.array([[vs[j][0], vs[j][1]] for j in fc])
             if _area2(c) < 0:
                 fc = fc[::-1]
@@ -859,7 +907,56 @@ class Mesher:
             ids = [vid[j] for j in fc]
             if len(set(ids)) < 3:
                 continue
-            self.polys.append((ids, [tex(vuv[j]) for j in fc], [normal(j) for j in fc], fi, "curved"))
+            self.polys.append((ids, [tex(vuv[j]) for j in fc], [normal(j) for j in fc], fi, kind))
+        if cut is not None:
+            # the cut grid or the row of quads, whichever leaves fewer slivers (the cut wins on
+            # narrow strips the row can't fit in and where the trims are as coarse as the grid,
+            # the row where a trim runs diagonally through long cells)
+            cut_P, cut_polys = self.P[n0:], self.polys[p0:]
+            del self.P[n0:]
+            del self.polys[p0:]
+            self._curved(fi, f, s, g, band_ok, cut_ok=False)
+            if self._slivers_of(self.polys[p0:]) > self._slivers_of(cut_polys, cut_P, n0):
+                del self.P[n0:]
+                del self.polys[p0:]
+                self.P += cut_P
+                self.polys += cut_polys
+
+    def _slivers_of(self, polys, extra=None, n0=0):
+        """(polygons with a corner under 10 degrees, polygons) of a face's
+        polygons once its triangles are joined into quads as build_bmesh
+        does -- extra the points they use from index n0 on, if not yet in P."""
+        pt = lambda i: self.P[i] if i < n0 or not extra else extra[i - n0]
+        bm = bmesh.new()
+        vmap = {}
+        tris = []
+        try:
+            for ids, _uv, _n, _fi, kind in polys:
+                keep = [ids[j] for j in range(len(ids)) if ids[j] != ids[j - 1]]
+                if len(keep) < 3:
+                    continue
+                vs = []
+                for i in keep:
+                    if i not in vmap:
+                        vmap[i] = bm.verts.new(tuple(float(x) for x in pt(i)))
+                    vs.append(vmap[i])
+                try:
+                    f = bm.faces.new(vs)
+                except ValueError:
+                    continue
+                if kind == "curved" and len(vs) == 3:
+                    tris.append(f)
+            bm.normal_update()
+            if len(tris) > 1:
+                bmesh.ops.join_triangles(bm, faces=tris, cmp_seam=False, cmp_sharp=False, cmp_uvs=False,
+                                         cmp_vcols=False, cmp_materials=False,
+                                         angle_face_threshold=math.radians(max(2.0 * math.degrees(self.ang), 20.0)),
+                                         angle_shape_threshold=math.radians(60.0))
+            lim = math.radians(10.0)
+            bad = sum(1 for f in bm.faces if len(f.verts) <= 4 and min(l.calc_angle() for l in f.loops) < lim)
+            return (bad, len(bm.faces))
+        finally:
+            bm.free()
 
     def _grid_quads(self, fi, s, U, V, B, Bid, sign, tex, normal_at):
         """An untrimmed face whose boundary points are exactly its grid's
@@ -962,6 +1059,278 @@ def _cap_aspect(U, sx, V, sy, ratio=3.0, pts=None):
             new += [a + (b - a) * k / n for k in range(1, n + 1)]
         out.append(np.array(new, float))
     return out[0], out[1]
+
+
+def _join_requests(sets, ts, most):
+    """Crossings asked for by the faces on both sides of a trim (parameter
+    lists) as one sorted array: both where that stays within most points,
+    else the smaller; of points closer than a fifth of the edge's own
+    spacing the first kept."""
+    sets = sorted((list(x) for x in sets if len(x)), key=len)
+    if not sets:
+        return np.zeros(0)
+    x = np.sort(np.concatenate([np.asarray(a, float) for a in sets]))
+    if len(x) > most:
+        x = np.sort(np.asarray(sets[0], float))
+        if len(x) > most:
+            return np.zeros(0)
+    d = np.diff(ts)
+    tol = 0.2 * float(np.median(np.abs(d))) if len(d) else 0.0
+    out = [x[0]]
+    for t in x[1:]:
+        if t - out[-1] > tol:
+            out.append(t)
+    return np.array(out)
+
+
+def _to_index(x, L, P_, periodic):
+    """Parameters x as positions in grid lines L (line k at k, a cell
+    between neighbours one unit): lines repeat a period on on a closed
+    direction; past the ends of an open one the end cells go on."""
+    L = np.asarray(L, float)
+    x = np.asarray(x, float)
+    n = len(L) - 1
+    if n < 1:
+        return np.zeros_like(x)
+    k = np.floor((x - L[0]) / P_) if periodic else np.zeros_like(x)
+    y = x - k * P_
+    i = np.interp(y, L, np.arange(n + 1))
+    lo, hi = L[1] - L[0], L[-1] - L[-2]
+    i = np.where(y < L[0], (y - L[0]) / (lo or 1.0), i)
+    i = np.where(y > L[-1], n + (y - L[-1]) / (hi or 1.0), i)
+    return i + k * n
+
+
+def _from_index(i, L, P_, periodic):
+    """The inverse of _to_index."""
+    L = np.asarray(L, float)
+    i = np.asarray(i, float)
+    n = len(L) - 1
+    if n < 1:
+        return np.full_like(i, L[0] if len(L) else 0.0)
+    k = np.floor(i / n) if periodic else np.zeros_like(i)
+    j = i - k * n
+    x = np.interp(j, np.arange(n + 1), L)
+    x = np.where(j < 0, L[0] + j * (L[1] - L[0]), x)
+    x = np.where(j > n, L[-1] + (j - n) * (L[-1] - L[-2]), x)
+    return x + k * P_
+
+
+def _seg_feet(P, A, B, batch=256):
+    """Per point of P the nearest point on segments A-B: segment index, its
+    fraction along it, the distance."""
+    P = np.asarray(P, float).reshape(-1, 2)
+    d = B - A
+    ln2 = np.maximum((d * d).sum(axis=1), 1e-300)
+    K = np.zeros(len(P), np.int64)
+    W = np.zeros(len(P))
+    D = np.zeros(len(P))
+    for s0 in range(0, len(P), batch):
+        Q = P[s0:s0 + batch]
+        w = np.clip(((Q[:, None] - A[None]) * d[None]).sum(axis=2) / ln2[None], 0.0, 1.0)
+        dist = np.linalg.norm(Q[:, None] - (A[None] + w[:, :, None] * d[None]), axis=2)
+        k = dist.argmin(axis=1)
+        r = np.arange(len(Q))
+        K[s0:s0 + batch], W[s0:s0 + batch], D[s0:s0 + batch] = k, w[r, k], dist[r, k]
+    return K, W, D
+
+
+def _index_requests(Ix, ts, snap=0.42):
+    """Edge parameters for a trim across the grid, its points Ix in grid-index
+    space at parameters ts: where it crosses the lines -- but a node closer
+    than snap to it gets its foot instead of the crossings within half a
+    cell of it."""
+    Ix = np.asarray(Ix, float)
+    ts = np.asarray(ts, float)
+    cross = []                                     # (t, point)
+    for c in (0, 1):
+        x = Ix[:, c]
+        a_, b_ = np.minimum(x[:-1], x[1:]), np.maximum(x[:-1], x[1:])
+        for k in np.flatnonzero(np.ceil(a_) <= np.floor(b_)).tolist():
+            for L in range(int(math.ceil(a_[k])), int(math.floor(b_[k])) + 1):
+                if x[k + 1] == x[k]:
+                    continue
+                w = (L - x[k]) / (x[k + 1] - x[k])
+                if not (0.0 <= w < 1.0):
+                    continue
+                cross.append((float(ts[k] + w * (ts[k + 1] - ts[k])), Ix[k] + w * (Ix[k + 1] - Ix[k])))
+    # the nodes near the trim
+    cand = np.unique(np.round(Ix), axis=0)
+    cand = np.unique(np.vstack([cand + (du, dv) for du in (-1, 0, 1) for dv in (-1, 0, 1)]), axis=0)
+    k, w, dist = _seg_feet(cand, Ix[:-1], Ix[1:])
+    near = dist < snap
+    feet = []                                      # (t, point)
+    for m in np.flatnonzero(near).tolist():
+        t = float(ts[k[m]] + w[m] * (ts[k[m] + 1] - ts[k[m]]))
+        f = Ix[k[m]] + w[m] * (Ix[k[m] + 1] - Ix[k[m]])
+        if any(np.linalg.norm(f - g) < snap for _, g, _ in feet):
+            continue
+        feet.append((t, f, cand[m]))
+    out = [t for t, _, _ in feet]
+    for t, q in cross:
+        if any(np.abs(q - n).max() < 0.5 and np.linalg.norm(q - f) < 0.5 for _, f, n in feet):
+            continue                               # taken by a node's foot
+        out.append(t)
+    return out
+
+
+def _grid_cut(loops_xy, loops_ix, to_xy, need=0.8, snap=0.45, extra=1.0):
+    """The face's grid cut by its boundary loops (loops_xy in metres, loops_ix
+    the same points in grid-index space, where lines are the integers):
+    the nodes kept (inside, snap of a cell clear of the boundary; one with
+    a boundary point closer than that, inside or out, snapped onto it) and
+    the lines' pieces between nodes and the boundary points on them as
+    constraint edges -- index pairs, the boundary's points first (in loop
+    order), then the nodes kept, in metres. None when too few of the
+    lines' crossings with a loop have a point on them (the trim wasn't
+    sampled there) or a loop has more than extra points off the lines per
+    point on them (its cut cells would end in fans)."""
+    B = np.vstack(loops_xy)
+    Bi = np.vstack(loops_ix)
+    nb = len(B)
+    if nb < 3:
+        return None
+    R = np.round(Bi)
+    onl = np.abs(Bi - R) < 0.03                    # on a line of each family
+    hits = 0
+    off = 0
+    for L in loops_ix:                             # each loop on its own (a hole the other face sampled)
+        n = len(L)
+        a = np.arange(off, off + n)
+        b = np.roll(a, -1)
+        h_ = m_ = 0
+        for c in (0, 1):
+            h_ += int(onl[a, c].sum())
+            # a line crossing a segment with no point on it -- but one taken by a node's foot,
+            # a segment's end, lies within half a cell of the crossing
+            lo_, hi_ = np.minimum(Bi[a, c], Bi[b, c]), np.maximum(Bi[a, c], Bi[b, c])
+            for k in np.flatnonzero(np.floor(hi_ - 1e-9) >= np.ceil(lo_ + 1e-9)).tolist():
+                pa, pb = Bi[a[k]], Bi[b[k]]
+                for X in range(int(math.ceil(lo_[k] + 1e-9)), int(math.floor(hi_[k] - 1e-9)) + 1):
+                    if (onl[a[k], c] and R[a[k], c] == X) or (onl[b[k], c] and R[b[k], c] == X):
+                        continue
+                    q = pa + (X - pa[c]) / (pb[c] - pa[c]) * (pb - pa)
+                    if min(np.linalg.norm(q - pa), np.linalg.norm(q - pb)) >= 0.5:
+                        m_ += 1
+        if h_ < need * (h_ + m_):
+            return None
+        # points of the loop off every line and no node's foot: the cut cells' extra corners,
+        # fans of triangles where there are many
+        R_ = np.round(L)
+        off_ = ~(np.abs(L - R_) < 0.03).any(axis=1) & (np.linalg.norm(L - R_, axis=1) >= snap)
+        if off_.sum() > extra * max(n - off_.sum(), 1):
+            return None
+        hits += h_
+        off += n
+    if hits == 0:
+        return None
+    lo = np.ceil(Bi.min(axis=0) - 1e-9).astype(int)
+    hi = np.floor(Bi.max(axis=0) + 1e-9).astype(int)
+    if (hi - lo < 1).any():
+        return None
+    I, J = np.meshgrid(np.arange(lo[0], hi[0] + 1), np.arange(lo[1], hi[1] + 1), indexing="ij")
+    N = np.stack([I.ravel(), J.ravel()], axis=1).astype(float)
+    loops_i = [np.asarray(L, float) for L in loops_ix]
+    ins = _inside(N, loops_i)
+    dist = _boundary_dist(N, loops_i)
+    kb = _nearest_idx(N, Bi)
+    db = np.linalg.norm(Bi[kb] - N, axis=1)
+    ids = {}
+    pts, pix = [], []
+    for m in range(len(N)):
+        key = (int(N[m, 0]), int(N[m, 1]))
+        if db[m] < snap:
+            ids[key] = int(kb[m])                  # snapped onto the boundary
+        elif ins[m] and dist[m] >= snap:
+            ids[key] = nb + len(pts)
+            pts.append(N[m])
+    nodes = to_xy(np.array(pts, float).reshape(-1, 2)) if pts else np.zeros((0, 2))
+    P = np.vstack([B, nodes])
+    Pi = np.vstack([Bi, np.array(pts, float).reshape(-1, 2)])
+    nbr = set()                                    # the outline's own segments
+    off = 0
+    for L in loops_xy:
+        n = len(L)
+        for a in range(n):
+            x, y = off + a, off + (a + 1) % n
+            nbr.add((min(x, y), max(x, y)))
+        off += n
+    edges = set()
+    for c in (0, 1):
+        lines = {}
+        for key, k in ids.items():
+            lines.setdefault(key[c], set()).add(k)
+        for k in np.flatnonzero(onl[:, c]).tolist():
+            lines.setdefault(int(R[k, c]), set()).add(k)
+        for seq in lines.values():
+            seq = sorted(seq, key=lambda k: Pi[k, 1 - c])
+            for a, b in zip(seq[:-1], seq[1:]):
+                key = (min(a, b), max(a, b))
+                if key in nbr or np.allclose(P[a], P[b]):
+                    continue
+                edges.add(key)
+    edges = sorted(edges)
+    if edges:
+        mid = np.array([0.5 * (P[a] + P[b]) for a, b in edges])
+        edges = [e for e, ok in zip(edges, _inside(mid, loops_xy)) if ok]
+    if edges:
+        segs = sorted(nbr) + edges
+        bad = {i for pair in _crossings(P, segs) for i in pair if i >= len(nbr)}
+        edges = [e for k, e in enumerate(edges) if k + len(nbr) not in bad]
+    return nodes, [list(e) for e in edges]
+
+
+def _cell_quads(vs, fs, orig, edges, faces):
+    """The triangles of a constrained triangulation, those meeting across an
+    edge that isn't a constraint (a grid line, the outline) gathered into
+    their cell: a cell of two triangles making a convex quad comes out as
+    that quad ("band", left as it is), the rest as triangles ("curved")."""
+    src = [ov[0] if ov else -1 - j for j, ov in enumerate(orig)]
+    fixed = {(min(a, b), max(a, b)) for a, b in edges}
+    for ring in faces:
+        for a, b in zip(ring, ring[1:] + ring[:1]):
+            fixed.add((min(a, b), max(a, b)))
+    owner = {}
+    parent = list(range(len(fs)))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for t, fc in enumerate(fs):
+        for a, b in zip(fc, fc[1:] + fc[:1]):
+            k = (min(a, b), max(a, b))
+            sa, sb = src[a], src[b]
+            if sa < 0 or sb < 0 or (min(sa, sb), max(sa, sb)) in fixed:
+                continue
+            if k in owner:
+                parent[find(t)] = find(owner[k])
+            else:
+                owner[k] = t
+    cells = {}
+    for t in range(len(fs)):
+        cells.setdefault(find(t), []).append(t)
+    out = []
+    for ts in cells.values():
+        if len(ts) == 2:
+            a_, b_ = (list(fs[t]) for t in ts)
+            shared = [v for v in a_ if v in b_]
+            if len(shared) == 2:
+                x = [v for v in a_ if v not in shared][0]
+                y = [v for v in b_ if v not in shared][0]
+                k = a_.index(x)
+                tri = a_[k:] + a_[:k]                   # x, s1, s2 (the first triangle's order)
+                quad = [tri[0], tri[1], y, tri[2]]
+                c = np.array([[vs[j][0], vs[j][1]] for j in quad])
+                d = np.roll(c, -1, axis=0) - c
+                cr = d[:, 0] * np.roll(d, -1, axis=0)[:, 1] - d[:, 1] * np.roll(d, -1, axis=0)[:, 0]
+                if (cr > 0).all() or (cr < 0).all():
+                    out.append(("band", quad))
+                    continue
+        out += [("curved", list(fs[t])) for t in ts]
+    return out
 
 
 def _offset_dirs(A):

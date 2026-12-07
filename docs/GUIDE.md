@@ -777,7 +777,12 @@ materials and modifiers. The NURBS object stays with its history, hidden in the 
     grid line (a cap's circle on a cylinder, a straight cut along an isoparm) is sampled where the other lines cross
     it, so the cells along it end in quads instead of a row of triangle teeth. Between the row and the grid the
     mesh is **graded**: rings of points twice as far apart each step out from the row's fine spacing to the grid's,
-    so no star of long triangles reaches from the row to the grid. Where the row doesn't fit (a thin spot, a sharp spike) it stops there; a face that wouldn't
+    so no star of long triangles reaches from the row to the grid. Where a trim is no finer than the grid (a fillet
+    strip a few cells wide, a gentle boolean cut), the grid is instead **cut by the trim**: the trim is sampled where
+    the grid lines cross it, the lines run straight on to it, and a node right next to it is snapped onto it, so the
+    cells it cuts end in quads with no row and no grading at all. Such a face is meshed both ways and keeps whichever
+    has fewer slivers (across the example scenes about 10 % fewer slivers, 1 % fewer faces; a hole much finer than
+    the grid, like the cylinder's, keeps the row). Where the row doesn't fit (a thin spot, a sharp spike) it stops there; a face that wouldn't
     mesh cleanly with it, and a face whose outline reaches a pole, is meshed as before. A cylinder with a cross hole
     goes from 88 sliver triangles to 22. Off, the grid meets every trim with triangles (a little lighter: across the
     example scenes 2 % fewer faces, on parts full of trims up to half).
