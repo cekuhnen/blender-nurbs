@@ -167,6 +167,11 @@ me0, _ = brep_mesh.mesh_from_brep(store.get_brep(ch_), "T0", trim_quads=False)
 (sq, oq), (s0, o0) = slivers(meq), slivers(me0)
 check("trim quads: a row of quads along the holes, far fewer slivers, closed",
       band >= 40 and sq <= s0 // 2 and oq == 0 and o0 == 0, f"band {band} slivers {s0} -> {sq}")
+bm_ = bmesh.new(); bm_.from_mesh(meq)
+ang = np.degrees([min(l.calc_angle() for l in f.loops) for f in bm_.faces if len(f.verts) <= 4])
+bm_.free()
+check("trim quads: graded from the row to the grid (5 % of the faces' smallest angles above 15 degrees)",
+      np.percentile(ang, 5) > 15.0, f"{np.percentile(ang, 5):.1f}")
 
 clear()
 bpy.ops.nproto.add_primitive(kind="SPHERE")

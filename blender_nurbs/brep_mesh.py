@@ -10,7 +10,8 @@ Light (default) gives each face the lightest mesh that still shades like it:
     Along Trims (default): a trim cutting across the grid gets a row of quads
     along it (cells it runs through no longer than 3x wide), a trim along a
     grid line is sampled where the other lines cross it, so the cells along
-    it end in quads; between the row and the grid, triangles. A face where
+    it end in quads; from the row to the grid, rings of points twice as far
+    apart each grade the triangles in between. A face where
     that would not mesh cleanly is meshed as before.
 Triangles: the same mesh split into triangles (game engines, glTF).
 
@@ -784,6 +785,16 @@ class Mesher:
                 du = np.diff(np.array([lo[0]] + UU + [hi[0]])).min() * sx
                 dv = np.diff(np.array([lo[1]] + VV + [hi[1]])).min() * sy
                 nodes = nodes[_boundary_dist(nodes * scale, loops_xy) > (0.35 if band else 0.3) * min(du, dv)]
+        if band is not None:
+            # from the row's fine points to the grid's coarse ones in steps: rings of points twice as
+            # far apart each, about a spacing further in, the grid's nodes kept clear of them
+            steiner, spacing = _grade(loops_xy, gstep)
+            if len(steiner):
+                if len(nodes):
+                    near = _nearest_dist(nodes * scale, steiner)
+                    idx_ = _nearest_idx(nodes * scale, steiner)
+                    nodes = nodes[near > 0.75 * np.maximum(spacing[idx_], 0.5 * gstep)]
+                nodes = np.vstack([nodes.reshape(-1, 2), steiner / scale])
         # constrained Delaunay in (u, v) scaled to metres, holes left out
         bxy = np.vstack(loops_xy)
         bid = [i for L in loops_id for i in L]
@@ -972,6 +983,68 @@ def _offset_dirs(A):
     m = np.where(bl > 1e-9, b / np.maximum(bl, 1e-300), nn)
     c = np.maximum((m * nn).sum(axis=1), 0.5)
     return m / c[:, None]
+
+
+def _nearest_dist(Q, P, batch=1024):
+    """Distance from each 2D point Q to the nearest of points P."""
+    Q, P = np.asarray(Q, float).reshape(-1, 2), np.asarray(P, float).reshape(-1, 2)
+    out = np.full(len(Q), np.inf)
+    for s0 in range(0, len(Q), batch):
+        d = np.linalg.norm(Q[s0:s0 + batch][:, None] - P[None], axis=2)
+        out[s0:s0 + batch] = d.min(axis=1)
+    return out
+
+
+def _nearest_idx(Q, P, batch=1024):
+    Q, P = np.asarray(Q, float).reshape(-1, 2), np.asarray(P, float).reshape(-1, 2)
+    out = np.zeros(len(Q), np.int64)
+    for s0 in range(0, len(Q), batch):
+        d = np.linalg.norm(Q[s0:s0 + batch][:, None] - P[None], axis=2)
+        out[s0:s0 + batch] = d.argmin(axis=1)
+    return out
+
+
+def _grade(loops_xy, g, levels=4):
+    """Points between a fine boundary (the row of quads' inner side) and a
+    grid of step g: per loop, rings with every other point of the one
+    before, offset into the face by about the new spacing, until the
+    spacing reaches the grid's. The points and their spacings."""
+    pts, sp = [], []
+    for L in loops_xy:
+        level = np.asarray(L, float)
+        for _ in range(levels):
+            n = len(level)
+            if n < 8:
+                break
+            seg = np.linalg.norm(np.roll(level, -1, axis=0) - level, axis=1)
+            fine = 0.5 * (seg + np.roll(seg, 1)) < 0.6 * g        # where the loop is finer than the grid
+            if not fine.any():
+                break
+            take = np.arange(0, n - (n % 2), 2)
+            sub, fine = level[take], fine[take]
+            s2 = np.linalg.norm(np.roll(sub, -1, axis=0) - sub, axis=1)
+            loc = np.minimum(0.5 * (s2 + np.roll(s2, 1)), g)
+            for _ in range(2):
+                loc = 0.25 * np.roll(loc, 1) + 0.5 * loc + 0.25 * np.roll(loc, -1)
+            nxt = sub + _offset_dirs(sub) * (0.85 * loc)[:, None]
+            pts.append(nxt[fine])
+            sp.append(loc[fine])
+            level = nxt
+    if not pts:
+        return np.zeros((0, 2)), np.zeros(0)
+    P, S = np.vstack(pts), np.concatenate(sp)
+    # inside the face, clear of its outline, not crowding each other (rings from two sides of a
+    # narrow spot, a ring folding at a concave corner)
+    ok = _inside(P, loops_xy)
+    ok[ok] &= _boundary_dist(P[ok], loops_xy) > 0.6 * S[ok]
+    keep = []
+    for i in np.flatnonzero(ok).tolist():
+        if keep:
+            d = np.linalg.norm(P[keep] - P[i], axis=1)
+            if (d < 0.55 * np.maximum(S[keep], S[i])).any():
+                continue
+        keep.append(i)
+    return P[keep], S[keep]
 
 
 def _crossings(P, S):
