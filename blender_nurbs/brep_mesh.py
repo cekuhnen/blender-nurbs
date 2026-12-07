@@ -223,7 +223,19 @@ class Mesher:
                 p0 = np.array(e.point_at(ts[0]), float)
                 if np.linalg.norm(p0 - self.P[a]) > np.linalg.norm(p0 - self.P[b]) + 1e-12 * self.diag:
                     a, b = b, a                  # its parameter runs from the end vertex
-                idx = [a] + [self._add(e.point_at(float(t))) for t in ts[1:-1]] + [b]
+                # two faces' grid lines can ask for (almost) the same point at parameters a hair
+                # apart (closest_point noise): one vertex for both, or the faces each take their
+                # own and the mesh is left unwelded there
+                X = np.array([e.point_at(float(t)) for t in ts], float)
+                X[0], X[-1] = self.P[a], self.P[b]
+                eps = 1e-6 * self.diag
+                keep = [0]
+                for k in range(1, len(ts) - 1):
+                    if np.linalg.norm(X[k] - X[keep[-1]]) > eps and np.linalg.norm(X[k] - X[-1]) > eps:
+                        keep.append(k)
+                keep.append(len(ts) - 1)
+                ts = ts[keep]
+                idx = [a] + [self._add(X[k]) for k in keep[1:-1]] + [b]
                 r = (ts, idx)
                 for i, j in zip(idx[:-1], idx[1:]):
                     if i != j:

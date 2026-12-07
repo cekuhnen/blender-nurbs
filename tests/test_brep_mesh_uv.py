@@ -61,10 +61,17 @@ def study(o, **kw):
             if (hi - lo > 1e-9).all():
                 overlap += 1
     seams = int(sum(e.use_seam for e in me.edges))
+    import bmesh
+    bm = bmesh.new(); bm.from_mesh(me)
+    open_edges = sum(1 for e in bm.edges if len(e.link_faces) != 2)
+    bm.free()
+    P = np.array([v.co for v in me.vertices])
+    q = np.round(P / (1e-7 * float(np.linalg.norm(P.max(0) - P.min(0))))).astype(np.int64)
+    dups = len(P) - len(np.unique(q, axis=0))
     sharp = int(sum(e.use_edge_sharp for e in me.edges))
     r = dict(m.uv_report)
     r.pop("pieces", None)
-    r.update(worst=round(worst, 4), mirrored=mirrored, overlap=overlap, seams=seams, sharp=sharp,
+    r.update(open=open_edges, dups=dups, worst=round(worst, 4), mirrored=mirrored, overlap=overlap, seams=seams, sharp=sharp,
              time=round(dt, 2), me=me)
     return r
 
@@ -126,6 +133,11 @@ lr = study(lf)
 print("L block, inner fillet", {k: v for k, v in lr.items() if k != "me"}, "inner edges", inner)
 check("L block: inner walls + fillet one sheet, L faces unmirrored, no flips, no overlaps",
       len(inner) == 1 and lr["joined"] >= 2 and lr["worst"] < 0.01 and lr["mirrored"] == 0 and lr["overlap"] == 0)
+
+# closed solids mesh closed: every edge between two faces, no doubled vertices (two faces'
+# grid lines asking for one edge point a hair apart once left both, unwelded)
+for nm, rr in (("filleted box", ch), ("vertical fillets", cv), ("cylinder", cy), ("sphere", sp), ("L block", lr)):
+    check(f"{nm}: welded and closed", rr["open"] == 0 and rr["dups"] == 0, f"open {rr['open']} dups {rr['dups']}")
 
 # the operator: Pack keeps the islands in 0-1
 clear()
