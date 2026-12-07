@@ -1,0 +1,143 @@
+"""BREP to Mesh UV islands (uvislands): faces joined across smooth edges, flattened with little stretch,
+unmirrored, laid out without overlaps, seams only where the UVs jump:
+    blender -b --factory-startup --python tests/test_brep_mesh_uv.py"""
+import json, os, sys, time
+import bpy
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+import blender_nurbs
+blender_nurbs.register()
+from blender_nurbs import brep_mesh, store, uvislands
+
+ok = True
+def check(name, cond, extra=""):
+    global ok
+    print(("PASS " if cond else "FAIL ") + name, extra)
+    ok &= bool(cond)
+
+ctx = bpy.context
+def clear():
+    for o in list(bpy.data.objects):
+        bpy.data.objects.remove(o)
+
+def box_with_fillets(pick=None, r=0.3):
+    bpy.ops.nproto.add_primitive(kind="BOX", width=2, depth=2, height=2, degree="0")
+    o = ctx.active_object
+    br = store.get_brep(o)
+    edges = list(br.edges())
+    ids = []
+    for i in store.shared_edges(o):
+        e = edges[i]
+        a = np.array(e.start_vertex().point() if callable(e.start_vertex().point) else e.start_vertex().point, float)
+        b = np.array(e.end_vertex().point() if callable(e.end_vertex().point) else e.end_vertex().point, float)
+        if pick is None or pick(a, b):
+            ids.append(i)
+    bpy.ops.nproto.edge_fillet(inputs=json.dumps([[o.name, f"E{i}"] for i in ids]), radius=r)
+    return ctx.active_object
+
+def study(o, **kw):
+    t0 = time.perf_counter()
+    me, m = brep_mesh.mesh_from_brep(store.get_brep(o), "T_" + o.name, **kw)
+    dt = time.perf_counter() - t0
+    d = uvislands.mesh_data(me)
+    d["_lp"], d["_nc"] = uvislands._next_corner(d["ls"], d["lt"])
+    piece = m.uv_report.get("pieces")
+    worst, mirrored, boxes = 0.0, 0, []
+    for k in np.unique(piece):
+        polys = np.unique(d["_lp"][piece == k])
+        st, fl, mir = uvislands.stretch(d, polys, d["UV"])
+        if m.uv_report and k >= 0:
+            worst = max(worst, st)
+            mirrored += bool(mir) or fl > 1e-3
+        rows = piece == k
+        boxes.append((d["UV"][rows].min(axis=0), d["UV"][rows].max(axis=0)))
+    overlap = 0
+    for i in range(len(boxes)):
+        for j in range(i + 1, len(boxes)):
+            lo = np.maximum(boxes[i][0], boxes[j][0])
+            hi = np.minimum(boxes[i][1], boxes[j][1])
+            if (hi - lo > 1e-9).all():
+                overlap += 1
+    seams = int(sum(e.use_seam for e in me.edges))
+    sharp = int(sum(e.use_edge_sharp for e in me.edges))
+    r = dict(m.uv_report)
+    r.pop("pieces", None)
+    r.update(worst=round(worst, 4), mirrored=mirrored, overlap=overlap, seams=seams, sharp=sharp,
+             time=round(dt, 2), me=me)
+    return r
+
+clear()
+fb = box_with_fillets()
+ch = study(fb)
+pf = study(fb, islands="FACES")
+print("filleted box chains", {k: v for k, v in ch.items() if k != "me"})
+print("filleted box per face", {k: v for k, v in pf.items() if k != "me"})
+check("filleted box: far fewer islands than faces, joined islands within the stretch limit",
+      ch["islands"] <= ch["faces"] // 3 and ch["worst"] <= 0.08 * 1.5, str(ch["islands"]))
+check("filleted box: no mirrored or flipped islands, no overlapping island boxes",
+      ch["mirrored"] == 0 and ch["overlap"] == 0)
+check("filleted box: fewer seams than per face", ch["seams"] < pf["seams"], f"{ch['seams']} vs {pf['seams']}")
+check("per face: one island per face, laid out without overlaps", pf["islands"] == pf["faces"] and pf["overlap"] == 0)
+
+clear()
+vb = box_with_fillets(pick=lambda a, b: abs(a[2] - b[2]) > 1.0)       # the four vertical edges
+cv = study(vb)
+print("box, vertical fillets", {k: v for k, v in cv.items() if k != "me"})
+me = cv["me"]
+check("vertical fillets: the side ring unrolls into one or two sheets with (almost) no stretch, caps apart",
+      cv["islands"] <= 4 and cv["worst"] < 0.01 and cv["mirrored"] == 0 and cv["overlap"] == 0)
+
+clear()
+bpy.ops.nproto.add_primitive(kind="CYLINDER", radius=1.0, height=2.0, caps=True)
+cy = study(ctx.active_object)
+print("cylinder", {k: v for k, v in cy.items() if k != "me"})
+check("cylinder: side cut at its seam and flattened to an exact rectangle, caps apart, 3 islands",
+      cy["islands"] == 3 and cy["worst"] < 0.01 and cy["overlap"] == 0 and cy["mirrored"] == 0)
+
+clear()
+bpy.ops.nproto.add_primitive(kind="SPHERE")
+sp = study(ctx.active_object)
+print("sphere", {k: v for k, v in sp.items() if k != "me"})
+check("sphere: one island, its own (u, v)", sp["islands"] == 1)
+
+# concave flat faces (an L block, its inner corner filleted): Blender's triangles, not fans, so nothing reads as
+# flipped, and the inner walls + fillet unroll into one straight sheet
+clear()
+bpy.ops.nproto.add_primitive(kind="BOX", width=2, depth=2, height=2, degree="0")
+la = ctx.active_object
+bpy.ops.nproto.add_primitive(kind="BOX", width=2, depth=2, height=4, degree="0")
+lc = ctx.active_object
+lc.location = (1.0, 1.0, 0.0)
+ctx.view_layer.update()
+bpy.ops.nproto.boolean(operation="DIFFERENCE", names=json.dumps([la.name, lc.name]))
+lb = ctx.active_object
+br = store.get_brep(lb)
+edges = list(br.edges())
+def _pt(v):
+    p = v.point
+    return np.array(p() if callable(p) else p, float)
+inner = [i for i in store.shared_edges(lb)
+         if np.linalg.norm(_pt(edges[i].start_vertex())[:2]) < 1e-6 and np.linalg.norm(_pt(edges[i].end_vertex())[:2]) < 1e-6]
+bpy.ops.nproto.edge_fillet(inputs=json.dumps([[lb.name, f"E{i}"] for i in inner]), radius=0.3)
+lf = ctx.active_object
+lr = study(lf)
+print("L block, inner fillet", {k: v for k, v in lr.items() if k != "me"}, "inner edges", inner)
+check("L block: inner walls + fillet one sheet, L faces unmirrored, no flips, no overlaps",
+      len(inner) == 1 and lr["joined"] >= 2 and lr["worst"] < 0.01 and lr["mirrored"] == 0 and lr["overlap"] == 0)
+
+# the operator: Pack keeps the islands in 0-1
+clear()
+fb = box_with_fillets()
+bpy.ops.object.select_all(action='DESELECT')
+fb.select_set(True)
+ctx.view_layer.objects.active = fb
+r = bpy.ops.nproto.brep_to_mesh(pack=True)
+dst = ctx.active_object
+UV = np.array([d.uv[:] for d in dst.data.uv_layers["UVMap"].data])
+check("operator: packed into 0-1, islands reported", r == {'FINISHED'} and UV.min() >= 0 and UV.max() <= 1
+      and brep_mesh.LAST.get("islands", 0) > 0, str(brep_mesh.LAST.get("islands")))
+
+print("ALL OK" if ok else "SOME FAILED")
+sys.exit(0 if ok else 1)

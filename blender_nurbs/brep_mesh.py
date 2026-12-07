@@ -13,9 +13,10 @@ Triangles: the same mesh split into triangles (game engines, glTF).
 Every B-rep edge is sampled once and the faces on both sides use those points,
 so the mesh is welded where the B-rep is joined. Each face corner gets the
 exact normal of its own face (creases stay sharp, tangent joins smooth) and
-texture coordinates from the face's (u, v) -- Real Size in metres (a texture
-keeps its scale from face to face) or 0-1 per face. B-rep edges are UV seams,
-creases over 30 degrees are marked sharp, and the face attribute "brep_face"
+texture coordinates: Real Size in metres (a texture keeps its scale from face
+to face), faces meeting smoothly joined into one island flattened at true
+size (uvislands), or 0-1 per face from its (u, v). Seams are where the UVs
+jump, creases over 30 degrees are marked sharp, and the face attribute "brep_face"
 says which B-rep face a polygon belongs to (select by it to give faces their
 own materials).
 
@@ -31,7 +32,7 @@ import numpy as np
 from bpy.props import BoolProperty, EnumProperty, FloatProperty
 from mathutils import geometry as mgeom
 
-from . import store
+from . import store, uvislands
 
 DETAIL = {"LOW": (0.004, 15.0), "MEDIUM": (0.001, 7.5), "HIGH": (0.00025, 3.0)}
 CREASE_DEG = 30.0
@@ -948,8 +949,11 @@ def pack_islands(me, margin=0.02):
     uv.data.foreach_set("uv", UV.ravel())
 
 
-def mesh_from_brep(brep, name, light=True, detail="MEDIUM", chord=None, angle=None, uv_mode="REAL"):
-    """A new mesh datablock (local space) and the Mesher's report."""
+def mesh_from_brep(brep, name, light=True, detail="MEDIUM", chord=None, angle=None, uv_mode="REAL",
+                   islands="CHAINS", stretch=0.08):
+    """A new mesh datablock (local space) and the Mesher's report. Real Size UVs
+    get islands (uvislands: B-rep faces joined across smooth edges, or one per
+    face), laid out side by side; m.uv_report says what was joined."""
     c, a = DETAIL.get(detail, DETAIL["MEDIUM"])
     if detail == "CUSTOM":
         c, a = chord if chord is not None else c, angle if angle is not None else a
@@ -966,6 +970,9 @@ def mesh_from_brep(brep, name, light=True, detail="MEDIUM", chord=None, angle=No
     me.shade_smooth()
     if len(me.loops):
         me.normals_split_custom_set([tuple(x) for x in N.reshape(-1, 3)])
+    m.uv_report = {}
+    if uv_mode == "REAL":
+        m.uv_report = uvislands.apply(me, mode=islands, limit=stretch)
     me.update()
     return me, m
 
@@ -1022,6 +1029,14 @@ class NPROTO_OT_brep_to_mesh(bpy.types.Operator):
                                      "from face to face"),
                ("NORMALIZED", "0-1 per Face", "Every face fills the UV square"),
                ("NONE", "None", "No UV map")])
+    islands: EnumProperty(
+        name="Islands", default="CHAINS",
+        items=[("CHAINS", "Smooth Chains", "Faces meeting smoothly (fillets and the faces they round) share one "
+                                           "island, flattened at true size: no seams across tangent edges"),
+               ("FACES", "Per Face", "One island per B-rep face, from its own (u, v)")])
+    stretch: FloatProperty(name="Stretch Limit", default=8.0, min=1.0, max=50.0, subtype='PERCENTAGE',
+                           description="How much a joined island may stretch the texture (90 % of its area "
+                                       "within this); lower gives more, flatter islands")
     pack: BoolProperty(name="Pack Islands", default=False,
                        description="Lay the faces' UV islands side by side in 0-1 (for baking)")
     hide_original: BoolProperty(name="Hide NURBS Objects", default=True,
@@ -1050,6 +1065,10 @@ class NPROTO_OT_brep_to_mesh(bpy.types.Operator):
             col.prop(self, "chord")
             col.prop(self, "angle")
         lay.prop(self, "uv_mode")
+        if self.uv_mode == "REAL":
+            lay.prop(self, "islands")
+            if self.islands == "CHAINS":
+                lay.prop(self, "stretch")
         if self.uv_mode != "NONE":
             lay.prop(self, "pack")
         lay.prop(self, "hide_original")
@@ -1060,25 +1079,34 @@ class NPROTO_OT_brep_to_mesh(bpy.types.Operator):
             box.label(text=f"{c['faces']:,} faces ({c['ngons']:,} n-gons, {c['quads']:,} quads, "
                            f"{c['tris']:,} triangles)", icon='MESH_DATA')
             box.label(text=f"{c['verts']:,} vertices, {c['triangles']:,} triangles when rendered")
+            if LAST.get("islands"):
+                box.label(text=f"{LAST['islands']:,} UV islands from {LAST['brep_faces']:,} B-rep faces",
+                          icon='UV')
             if LAST.get("display"):
                 box.label(text=f"Display mesh: {LAST['display']:,} triangles")
 
     def execute(self, context):
         srcs = [o for o in context.selected_objects if store.is_nurbs(o)]
         made, total, display, problems = [], None, 0, []
+        n_isl = n_bf = 0
         for src in srcs:
             try:
                 brep = store.get_brep(src)
                 me, m = mesh_from_brep(brep, src.name + " Mesh", light=self.mesh_type == "LIGHT",
                                        detail=self.detail, chord=self.chord, angle=self.angle,
-                                       uv_mode=self.uv_mode)
+                                       uv_mode=self.uv_mode, islands=self.islands,
+                                       stretch=self.stretch / 100.0)
             except Exception as exc:
                 self.report({'WARNING'}, f"{src.name}: not converted ({exc})")
                 continue
             problems += [f"{src.name} {p}" for p in m.problems]
+            n_isl += m.uv_report.get("islands", 0)
+            n_bf += m.uv_report.get("faces", 0)
             for mat in src.data.materials:
                 me.materials.append(mat)
-            if self.pack and self.uv_mode != "NONE":
+            if self.pack and self.uv_mode == "REAL":
+                uvislands.pack(me)
+            elif self.pack and self.uv_mode == "NORMALIZED":
                 pack_islands(me)
             dst = bpy.data.objects.new(src.name + " Mesh", me)
             for coll in src.users_collection:
@@ -1106,7 +1134,7 @@ class NPROTO_OT_brep_to_mesh(bpy.types.Operator):
             with context.temp_override(active_object=made[0][1], selected_editable_objects=[d for _, d in made],
                                        selected_objects=[d for _, d in made]):
                 bpy.ops.object.join()
-        LAST.update(counts=total, display=display)
+        LAST.update(counts=total, display=display, islands=n_isl, brep_faces=n_bf)
         msg = f"BREP to Mesh: {total['faces']:,} faces ({total['ngons']:,} n-gons, {total['quads']:,} quads, " \
               f"{total['tris']:,} triangles), {total['verts']:,} vertices"
         if problems:

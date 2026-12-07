@@ -203,11 +203,28 @@ def _arap(Un, tri, EX, EY, a2, root, hang, iters):
     return U
 
 
-def unwrap(P, lv, ls, lt, island, iters=40):
+def components(n, X, Y):
+    """Per node 0..n-1 the smallest node of its connected piece (links X-Y)."""
+    lab = np.arange(n)
+    X, Y = np.asarray(X, np.int64), np.asarray(Y, np.int64)
+    while len(X):
+        m = np.minimum(lab[X], lab[Y])
+        new = lab.copy()
+        np.minimum.at(new, X, m)
+        np.minimum.at(new, Y, m)
+        new = new[new]
+        if np.array_equal(new, lab):
+            break
+        lab = new
+    return lab
+
+
+def unwrap(P, lv, ls, lt, island, iters=40, stitch=True):
     """UVs per corner (loop) in metres: each island (a key per polygon, -1 =
     left at 0) unwrapped conformally on its own; each connected piece scaled to
     its true area and turned so its long axis runs along u, its lower left
-    corner at (0, 0). Also the piece of every corner (-1: none)."""
+    corner at (0, 0). Also the piece of every corner (-1: none). stitch=False:
+    the mesh is welded, open edges lying on each other are a cut, not a crack."""
     P = np.asarray(P, float)
     npoly, nl = len(ls), len(lv)
     lp = np.repeat(np.arange(npoly), lt)
@@ -265,7 +282,7 @@ def unwrap(P, lv, ls, lt, island, iters=40):
     # T-junctions: the kernel meshes neighbouring faces apart, so one face's edge can have
     # points the other's lacks. Unstitched, the pieces hang together at a few points and
     # unwrap at different scales: each such point is held on the other side's edge.
-    hang = _hanging(Pn, tri, size)
+    hang = _hanging(Pn, tri, size) if stitch else np.zeros((0, 4))
     if len(hang):
         w = 10.0
         h, a, b, t = hang[:, 0].astype(np.int64), hang[:, 1].astype(np.int64), hang[:, 2].astype(np.int64), hang[:, 3]
@@ -276,22 +293,8 @@ def unwrap(P, lv, ls, lt, island, iters=40):
             mc = np.concatenate([mc, np.broadcast_to(cs[:, None, :], (len(h), 3, 3)).ravel()])
             mv = np.concatenate([mv, (cf[:, :, None] * cf[:, None, :]).ravel()])
     # connected pieces (shared nodes), two pins each
-    parent = np.arange(nn)
-
-    def find(x):
-        r = x
-        while parent[r] != r:
-            r = parent[r]
-        while parent[x] != r:
-            parent[x], x = r, parent[x]
-        return r
-
     links = np.concatenate([tri[:, [0, 1]], tri[:, [1, 2]]] + ([hang[:, :2].astype(np.int64)] if len(hang) else []))
-    for a, b in links.tolist():
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            parent[rb] = ra
-    root = np.array([find(i) for i in range(nn)])
+    root = components(nn, links[:, 0], links[:, 1])
     in_tri = np.zeros(nn, bool)
     in_tri[tri.ravel()] = True
     cr, cc, ry = [], [], []

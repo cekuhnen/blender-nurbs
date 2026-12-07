@@ -785,9 +785,25 @@ materials and modifiers. The NURBS object stays with its history, hidden in the 
   closed. Separate objects stay separate meshes; join their surfaces (Surface Edit › Join) first for one closed mesh.
 * **Shading:** each corner gets the exact normal of its own face, so creases stay sharp and tangent joins (fillets)
   smooth. Edges between faces bending more than 30° are marked sharp as well (for modifiers and Smooth by Angle).
-* **UVs:** one island per face from its (u, v). **Real Size** (default) is in metres, so a texture keeps its scale
-  from face to face; **0-1 per Face** fills the UV square with every face; **None** leaves the UV map out. **Pack
-  Islands** lays the islands side by side in 0-1 for baking. B-rep edges are UV seams, so Unwrap starts from them.
+* **UVs:** **Real Size** (default) is in metres, so a texture keeps its scale from face to face; **0-1 per Face**
+  fills the UV square with every face (one island per face); **None** leaves the UV map out. With Real Size,
+  **Islands** chooses how faces are grouped:
+  * **Smooth Chains** (default): faces that meet smoothly share one island, flattened together at true size, so a
+    wood or carbon texture runs on across fillets without a seam. A flat-fillet-flat chain unrolls into one straight
+    sheet, the four sides of a box with filleted vertical edges into one strip, a fully filleted box into one net.
+    Faces are joined longest shared edge first, and only while the island stays a single flat piece that does not
+    overlap itself and stretches the texture less than **Stretch Limit** (8 %, measured over 90 % of its area).
+    Lower it for more, flatter islands. Where joining all the way round would stretch too much, the island keeps a
+    slit (a seam reaching into it), like a dart. Sharp edges always stay seams.
+  * A face left alone keeps its own (u, v) when they stretch little, else it is flattened by itself: a cylinder's
+    side becomes an exact 2πr × h rectangle, cut at its own seam. A sphere keeps its (u, v) (it can't lie flat).
+  * **Per Face**: one island per face from its own (u, v).
+  * Islands are never mirrored (a texture reads the right way round on every face). Flattened islands are turned so
+    their straight edges lie along the axes, long side along U. All islands are laid out side by side at true size,
+    largest first. **Pack Islands** scales that layout into 0-1 for baking. Seams are marked exactly where the
+    UVs jump, so Unwrap starts from them. The Adjust Last Operation panel shows how many islands came from how many
+    faces.
+  * A large model takes a few seconds: 576 faces made 28 islands in about 5 s.
 * **brep_face** (an integer face attribute) names each polygon's B-rep face: select by it in Edit Mode to give a face
   its own material.
 * **Join** makes one mesh object of all the selected NURBS objects.

@@ -121,7 +121,9 @@ everything built from it rebuilds.
 ### Convert
 
 - **BREP to Mesh:** plain meshes for rendering, texturing and animation, at Low, Medium or High detail:
-  n-gons on flat faces and quads on curved ones (or all triangles), welded, with sharp creases, UVs and seams
+  n-gons on flat faces and quads on curved ones (or all triangles), welded, with sharp creases, UVs and seams;
+  faces that meet smoothly share one UV island flattened at true size (no seams across fillets), never mirrored,
+  laid out side by side
 - **Mesh to BREP:** mesh bodies rebuilt as NURBS bodies: flat four-sided faces as untrimmed patches, other flat faces
   as planes cut tight to their trims, round holes and cylinders exact (also a hole cut through an edge or corner),
   bevels (Profile 0.5) as G1 fillets of the bevel's radius, editable afterwards, boxy bevels (Profile above 0.5) as
