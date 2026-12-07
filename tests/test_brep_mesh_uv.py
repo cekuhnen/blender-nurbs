@@ -139,6 +139,46 @@ check("L block: inner walls + fillet one sheet, L faces unmirrored, no flips, no
 for nm, rr in (("filleted box", ch), ("vertical fillets", cv), ("cylinder", cy), ("sphere", sp), ("L block", lr)):
     check(f"{nm}: welded and closed", rr["open"] == 0 and rr["dups"] == 0, f"open {rr['open']} dups {rr['dups']}")
 
+# Quads Along Trims: a hole through a cylinder's side (a trim across its grid) gets a row of quads, the caps'
+# circles (trims along its grid lines) meet the grid in quads; the mesh stays closed, the slivers go
+import math
+def slivers(me, deg=10.0):
+    bm = bmesh.new(); bm.from_mesh(me)
+    n = sum(1 for f in bm.faces if len(f.verts) <= 4 and min(l.calc_angle() for l in f.loops) < math.radians(deg))
+    opn = sum(1 for e in bm.edges if len(e.link_faces) != 2)
+    bm.free()
+    return n, opn
+
+import bmesh
+clear()
+bpy.ops.nproto.add_primitive(kind="CYLINDER", radius=1.0, height=2.0, caps=True)
+ca = ctx.active_object
+bpy.ops.nproto.add_primitive(kind="CYLINDER", radius=0.4, height=4.0, caps=True)
+cb = ctx.active_object
+cb.rotation_euler = (math.radians(90), 0, 0)
+ctx.view_layer.update()
+bpy.ops.nproto.boolean(operation="DIFFERENCE", names=json.dumps([ca.name, cb.name]))
+ch_ = ctx.active_object
+mq = brep_mesh.Mesher(store.get_brep(ch_), *brep_mesh.DETAIL["MEDIUM"]).run()
+m0 = brep_mesh.Mesher(store.get_brep(ch_), *brep_mesh.DETAIL["MEDIUM"], trim_quads=False).run()
+band = sum(1 for p in mq.polys if p[4] == "band")
+meq, _ = brep_mesh.mesh_from_brep(store.get_brep(ch_), "TQ")
+me0, _ = brep_mesh.mesh_from_brep(store.get_brep(ch_), "T0", trim_quads=False)
+(sq, oq), (s0, o0) = slivers(meq), slivers(me0)
+check("trim quads: a row of quads along the holes, far fewer slivers, closed",
+      band >= 40 and sq <= s0 // 2 and oq == 0 and o0 == 0, f"band {band} slivers {s0} -> {sq}")
+
+clear()
+bpy.ops.nproto.add_primitive(kind="SPHERE")
+sa = ctx.active_object
+bpy.ops.nproto.add_primitive(kind="BOX", width=2, depth=2, height=2, degree="0")
+sb = ctx.active_object
+sb.location = (0.6, 0.6, 0.6)
+ctx.view_layer.update()
+bpy.ops.nproto.boolean(operation="DIFFERENCE", names=json.dumps([sa.name, sb.name]))
+mes, _ = brep_mesh.mesh_from_brep(store.get_brep(ctx.active_object), "TS")
+check("trim quads: a sphere cut by a box (trims at a pole) stays closed", slivers(mes)[1] == 0)
+
 # the operator: Pack keeps the islands in 0-1
 clear()
 fb = box_with_fillets()

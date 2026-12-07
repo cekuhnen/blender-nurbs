@@ -770,7 +770,16 @@ materials and modifiers. The NURBS object stays with its history, hidden in the 
   * a **flat face is one n-gon**; a flat face with holes becomes a few n-gons, as Blender's faces can't have holes;
   * a **curved face is a grid of quads** along its (u, v) lines, only as dense as the surface bends in each
     direction. A cylinder's side is one strip of long quads, a box 6 quads, a sphere quads with triangle fans at its
-    poles. Where a trim crosses the grid, triangles meet the edge.
+    poles.
+  * **Quads Along Trims** (on by default): a trim that cuts across the grid (a hole through a cylinder's side, a
+    boolean's curved cut) gets a **row of quads** along it, and cells it runs through are kept no more than three
+    times longer than wide, so no long sliver fans reach from the hole to the far corners. A trim that runs along a
+    grid line (a cap's circle on a cylinder, a straight cut along an isoparm) is sampled where the other lines cross
+    it, so the cells along it end in quads instead of a row of triangle teeth. Between the row and the grid
+    triangles remain. Where the row doesn't fit (a thin spot, a sharp spike) it stops there; a face that wouldn't
+    mesh cleanly with it, and a face whose outline reaches a pole, is meshed as before. A cylinder with a cross hole
+    goes from 88 sliver triangles to 22. Off, the grid meets every trim with triangles (a little lighter: across the
+    example scenes 2 % fewer faces, on parts full of trims up to half).
   * The lines are **spread evenly by how much the surface bends** (each step's share of the angle and chord it
     needs), so a symmetric shape gets a symmetric mesh and the spacing changes smoothly with the curvature.
   * An **untrimmed face's grid sets the points on its edges**, so it meshes as pure quads: a loft's two rails get the
