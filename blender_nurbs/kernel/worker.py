@@ -7222,6 +7222,171 @@ def _edge_fillet_out(job, b_ring, r, n_edges, exact=False):
             "rings": [], "rims_only": False, "exact": exact}
 
 
+def _open_end_cut(S, pa, pb, rim_pts, tol):
+    """A curve on the surface S from pa to pb (both on it): where S meets the
+    plane of the open rim near them (rim_pts, when they lie in a plane), else
+    the straight line between their uv points."""
+    np = _np()
+    uv = []
+    for p in (pa, pb):
+        _, uvs, _ = sm.surface_closest_point(S, tuple(map(float, p)))
+        uv.append(np.array(_uvxy(uvs[0]), float))
+    ev = lambda w: np.array(sm.evaluate_surface_point(S, float(w[0]), float(w[1])), float)
+    plane = None
+    Q = np.vstack([rim_pts, pa, pb]) if len(rim_pts) else np.array([pa, pb])
+    if len(Q) >= 4:
+        c = Q.mean(axis=0)
+        _, sv, vt = np.linalg.svd(Q - c)
+        if sv[2] < 1e-3 * max(sv[0], 1e-300) * np.sqrt(len(Q)):
+            plane = (c, vt[2])
+    dc = uv[1] - uv[0]
+    m = np.array([-dc[1], dc[0]])
+    (u0, u1), (v0, v1) = S.u_domain(), S.v_domain()
+    pts = [np.array(pa, float)]
+    for t in np.linspace(0.0, 1.0, 17)[1:-1]:
+        w = uv[0] + t * dc
+        if plane is not None:            # slide across the chord in uv onto the rim's plane
+            c, n = plane
+            g = lambda s: float(n @ (ev(w + s * m) - c))
+            s0, s1 = 0.0, 1e-3
+            g0, g1 = g(s0), g(s1)
+            for _ in range(30):
+                if abs(g1) < tol or abs(g1 - g0) < 1e-300:
+                    break
+                s0, s1, g0 = s1, s1 - g1 * (s1 - s0) / (g1 - g0), g1
+                g1 = g(s1)
+            if abs(g1) < 1e2 * tol:
+                w = w + s1 * m
+        w = np.array([min(max(w[0], u0), u1), min(max(w[1], v0), v1)])
+        pts.append(ev(w))
+    pts.append(np.array(pb, float))
+    return sm.create_curve_interp_points([tuple(map(float, p)) for p in pts])
+
+
+def _trim_open_ends(before, r, size):
+    """r with each fillet face cut back at the input's open rim: where a
+    fillet runs out at a boundary of an open sheet the kernel carries it on
+    past the rim, along the edge's continuation (12.7 m below a tube's open
+    end, Proto_nurbs-01.blend), while the faces beside it stop there. Each run
+    of the fillet face's open edges that leaves the rim is replaced by one
+    curve on its surface between the run's ends. r itself when there is none
+    (or it can't be done)."""
+    np = _np()
+    tol = 1e-6 * size
+    rim = [e for e in before.edges() if len(e.faces()) == 1]
+    if not rim:
+        return r
+
+    def off_rim(p):
+        p = tuple(map(float, p))
+        return min(float(e.closest_point(p)[2]) for e in rim) > 1e3 * tol
+
+    def ends(e):
+        t0, t1 = e.parameter_range()
+        return np.array(e.point_at(t0), float), np.array(e.point_at(t1), float)
+
+    try:
+        on_in = _input_test(before)
+        c = r.copy()
+        bad = [e for e in c.edges() if len(e.faces()) == 1 and not on_in(e.faces()[0])
+               and any(off_rim(p) for p in ends(e))]
+        if not bad:
+            return r
+        is_bad = lambda x: any(x == y for y in bad)
+        faces = []
+        for e in bad:
+            if not any(e.faces()[0] == f for f in faces):
+                faces.append(e.faces()[0])
+        rim_pts = np.array([e.point_at(t) for e in rim for t in np.linspace(*e.parameter_range(), 9)], float)
+        built = []
+        for f in faces:
+            S = f.surface()
+            loops = []
+            for loop in f.boundary_loops():
+                good = [_edge_copy(x) for x, _ in loop if not is_bad(x) and x.length() > tol]
+                if len(good) == len(loop):
+                    ch = _chain(good, 1e3 * tol)
+                else:
+                    ch = _chain(good, 1e3 * tol)
+                    if ch is None:
+                        return r
+                    pa = np.array(ch[-1].end_point(), float)      # the run left out: from the chain's
+                    pb = np.array(ch[0].start_point(), float)     # end back to its start
+                    near = rim_pts[np.linalg.norm(rim_pts - 0.5 * (pa + pb), axis=1)
+                                   < 3.0 * float(np.linalg.norm(pb - pa)) + 1e2 * tol]
+                    ch = ch + [_open_end_cut(S, pa, pb, near, tol)]
+                if ch is None:
+                    return r
+                loops.append(ch)
+            srf = ext.surface_from_cvs(*_srf_tuple(ext.surface_cvs(S)))
+            srf = _cut_to_curves(srf, [x for l in loops for x in l])
+            built.append(ext.trim_surface_with_3d_curves_tol(srf, [len(l) for l in loops],
+                                                            [x for l in loops for x in l], 10 * tol, 1e2 * tol))
+        n = c.face_count()
+        ext.delete_faces(c, faces)
+        for nb in built:
+            ext.append_brep(c, nb)
+        c = sm.stitch_advanced(c, 10 * tol, squeeze_small_edges=False, making_manifold_solid=False)[0]
+        if c.face_count() != n:
+            return r
+        lo, hi = (np.array(v, float) for v in c.bounding_box())
+        lo0, hi0 = (np.array(v, float) for v in r.bounding_box())
+        return c if float(np.max(hi - lo)) <= float(np.max(hi0 - lo0)) else r
+    except Exception:
+        return r
+
+
+def _chain_order(sel, tol):
+    """The edges sel with each run of edges joined end to end listed in its
+    order along the run, from one end (runs in order of first appearance;
+    a run that branches keeps the order given). The kernel's fillet fails
+    (SM_ERR 1001) on a tangent chain given out of order: a click on its
+    middle edge picks [middle, one side, other side] (Proto_nurbs-01.blend)."""
+    np = _np()
+    n = len(sel)
+    if n < 3:
+        return sel
+    ends = []
+    for e in sel:
+        t0, t1 = e.parameter_range()
+        ends.append((np.array(e.point_at(t0), float), np.array(e.point_at(t1), float)))
+    adj = [[] for _ in range(n)]          # (other edge, which end of mine, which end of its)
+    for i in range(n):
+        for j in range(i + 1, n):
+            for a in (0, 1):
+                for b in (0, 1):
+                    if float(np.linalg.norm(ends[i][a] - ends[j][b])) <= tol:
+                        adj[i].append((j, a, b))
+                        adj[j].append((i, b, a))
+    out, seen = [], set()
+    for i0 in range(n):
+        if i0 in seen:
+            continue
+        comp, todo = {i0}, [i0]
+        while todo:
+            for j, _, _ in adj[todo.pop()]:
+                if j not in comp:
+                    comp.add(j)
+                    todo.append(j)
+        seen |= comp
+        order = sorted(comp)
+        # a simple run: no end shared by more than two edges
+        simple = all(sum(1 for _, a, _ in adj[i] if a == k) <= 1 for i in comp for k in (0, 1))
+        if simple and len(comp) > 2:
+            start = next((i for i in order if len({a for _, a, _ in adj[i]}) < 2), order[0])
+            run, prev = [start], None
+            while True:
+                nxt = [j for j, _, _ in adj[run[-1]] if j != prev and j not in run]
+                if not nxt:
+                    break
+                prev = run[-1]
+                run.append(nxt[0])
+            if len(run) == len(comp):
+                order = run
+        out.extend(order if simple else [i for i in range(n) if i in comp])
+    return [sel[i] for i in out]
+
+
 def job_edge_fillet(job):
     """Fillet / chamfer / blend the edges whose world-space midpoints are given.
     Works on joined sheets and on solids; written back in the object's local space.
@@ -7331,6 +7496,7 @@ def _edge_fillet_job(job):
                                   "edit that fillet's step, or Remove Fillets first)"))
         sel = [e for e in sel if all(e is not x for x in smooth)]
         job["_skipped_tangent"] = len(smooth)
+    sel = _chain_order(sel, 1e-5 * size)
     if job.get("shape") == "SOFT":
         return _soft_edge_fillet(job, b, b_ring, sel)
     xsect = {"CHAMFER": 0, "CIRCULAR": 1, "BLEND": 2}[job.get("shape", "CIRCULAR")]
@@ -7420,6 +7586,20 @@ def _edge_fillet_job(job):
         if "SM_ERR" not in str(exc):
             raise
         r, first = None, exc
+    if (r is None or r.face_count() == 0) and len(sel) > 1:
+        # the kernel takes a chain one way round and not the other ([13, 4, 26] works,
+        # [26, 4, 13] fails on Proto_nurbs-01.blend): the edges in reverse, on a fresh copy
+        # (a failed fillet may leave its input changed)
+        try:
+            bb = b_ring.copy()
+            es = bb.edges()
+            em = np.array([_edge_mid(e) if _edge_mid(e) is not None else [np.inf] * 3 for e in es], float)
+            ss = [es[int(np.argmin(np.linalg.norm(em - np.array(m, float), axis=1)))] for m in reversed(sel_mids)]
+            r = call(bb, ss)
+        except Exception as exc:
+            if "SM_ERR" not in str(exc):
+                raise
+            r = None
     if r is None or r.face_count() == 0:
         # again with the faces round the fillets' ends continued past the picked edges' vertices
         size = float(np.linalg.norm(hi - lo)) or 1.0
@@ -7432,6 +7612,8 @@ def _edge_fillet_job(job):
     r = _fix_coiled_faces(b_ring, _fix_ring_faces(b_ring, r))
     if _is_solid(b_ring) and not _is_solid(r):  # the kernel's corner slivers on a curved face: closed
         r = _drop_ears(r, float(np.linalg.norm(hi - lo)) or 1.0)
+    if not _is_solid(b_ring):                   # fillets carried on past an open sheet's rim: cut back
+        r = _trim_open_ends(b_ring, r, size)
     rings = []
     if r1 is None or abs(float(r1) - r0) <= 1e-12:
         # rims (Class-A or not): one smooth ring each; Class-A leaves them be
