@@ -782,9 +782,10 @@ materials and modifiers. The NURBS object stays with its history, hidden in the 
     the grid lines cross it, the lines run straight on to it, and a node right next to it is snapped onto it, so the
     cells it cuts end in quads with no row and no grading at all. Such a face is meshed both ways and keeps whichever
     has fewer slivers (across the example scenes about 10 % fewer slivers, 1 % fewer faces; a hole much finer than
-    the grid, like the cylinder's, keeps the row). Where the row doesn't fit (a thin spot, a sharp spike) it stops there; a face that wouldn't
-    mesh cleanly with it, and a face whose outline reaches a pole, is meshed as before. A cylinder with a cross hole
-    goes from 88 sliver triangles to 22. Off, the grid meets every trim with triangles (a little lighter: across the
+    the grid, like the cylinder's, keeps the row). A trimmed face's seam is sampled where its grid lines cross it,
+    as an untrimmed face's is, so the cells along the seam end in quads, not fans. Where the row doesn't fit (a thin
+    spot, a sharp spike) it stops there; a face that wouldn't mesh cleanly with it, and a face whose outline reaches
+    a pole, is meshed as before. A cylinder with a cross hole goes from 88 sliver triangles to 16. Off, the grid meets every trim with triangles (a little lighter: across the
     example scenes 2 % fewer faces, on parts full of trims up to half).
   * The lines are **spread evenly by how much the surface bends** (each step's share of the angle and chord it
     needs), so a symmetric shape gets a symmetric mesh and the spacing changes smoothly with the curvature.

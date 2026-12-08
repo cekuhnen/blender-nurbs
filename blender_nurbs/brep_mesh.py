@@ -522,19 +522,19 @@ class Mesher:
         return False
 
     def _trim_samples(self, loops, per, dom, feet):
-        """(edge, parameters, (u, v)) along each trim edge of a face (not its
-        seams), the (u, v) continuous across a periodic seam."""
+        """(edge, parameters, (u, v)) along each trim edge of a face, a seam
+        once (its lines cross both its sides at the same points: without them
+        the seam keeps only its ends and the cells along it end in fans), the
+        (u, v) continuous across a periodic seam."""
         u0, u1, v0, v1 = dom
         Pu, Pv = (u1 - u0) or 1.0, (v1 - v0) or 1.0
-        uses = {}
-        for loop in loops:
-            for e, _fwd in loop:
-                uses[e] = uses.get(e, 0) + 1
+        seen = set()
         out = []
         for loop in loops:
             for e, _fwd in loop:
-                if uses[e] > 1:
-                    continue                          # a seam: both its sides are the face's own
+                if e in seen:
+                    continue
+                seen.add(e)
                 try:
                     if float(e.length()) <= 1e-12 * self.diag:
                         continue

@@ -167,6 +167,15 @@ me0, _ = brep_mesh.mesh_from_brep(store.get_brep(ch_), "T0", trim_quads=False)
 (sq, oq), (s0, o0) = slivers(meq), slivers(me0)
 check("trim quads: a row of quads along the holes, far fewer slivers, closed",
       band >= 40 and sq <= s0 // 2 and oq == 0 and o0 == 0, f"band {band} slivers {s0} -> {sq}")
+# the side's seam (a trimmed face's own edge on both sides) takes a point where each grid line crosses
+# it, as an untrimmed face's does -- with its ends alone the cells along it end in fans
+seam_pts = []
+for f_ in store.get_brep(ch_).faces():
+    for loop in f_.boundary_loops():
+        used = [e for e, _ in loop]
+        seam_pts += [len(mq._edges[e][0]) for e in set(used) if used.count(e) > 1 and e in mq._edges]
+check("trim quads: a trimmed face's seam sampled where its grid lines cross it",
+      len(seam_pts) > 0 and min(seam_pts) > 2 and max(seam_pts) >= 5, f"seam points {seam_pts}")
 bm_ = bmesh.new(); bm_.from_mesh(meq)
 ang = np.degrees([min(l.calc_angle() for l in f.loops) for f in bm_.faces if len(f.verts) <= 4])
 bm_.free()
