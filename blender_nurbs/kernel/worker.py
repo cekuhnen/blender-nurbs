@@ -7222,6 +7222,57 @@ def _edge_fillet_out(job, b_ring, r, n_edges, exact=False):
             "rings": [], "rims_only": False, "exact": exact}
 
 
+def _chain_order(sel, tol):
+    """The edges sel with each run of edges joined end to end listed in its
+    order along the run, from one end (runs in order of first appearance;
+    a run that branches keeps the order given). The kernel's fillet fails
+    (SM_ERR 1001) on a tangent chain given out of order: a click on its
+    middle edge picks [middle, one side, other side] (Proto_nurbs-01.blend)."""
+    np = _np()
+    n = len(sel)
+    if n < 3:
+        return sel
+    ends = []
+    for e in sel:
+        t0, t1 = e.parameter_range()
+        ends.append((np.array(e.point_at(t0), float), np.array(e.point_at(t1), float)))
+    adj = [[] for _ in range(n)]          # (other edge, which end of mine, which end of its)
+    for i in range(n):
+        for j in range(i + 1, n):
+            for a in (0, 1):
+                for b in (0, 1):
+                    if float(np.linalg.norm(ends[i][a] - ends[j][b])) <= tol:
+                        adj[i].append((j, a, b))
+                        adj[j].append((i, b, a))
+    out, seen = [], set()
+    for i0 in range(n):
+        if i0 in seen:
+            continue
+        comp, todo = {i0}, [i0]
+        while todo:
+            for j, _, _ in adj[todo.pop()]:
+                if j not in comp:
+                    comp.add(j)
+                    todo.append(j)
+        seen |= comp
+        order = sorted(comp)
+        # a simple run: no end shared by more than two edges
+        simple = all(sum(1 for _, a, _ in adj[i] if a == k) <= 1 for i in comp for k in (0, 1))
+        if simple and len(comp) > 2:
+            start = next((i for i in order if len({a for _, a, _ in adj[i]}) < 2), order[0])
+            run, prev = [start], None
+            while True:
+                nxt = [j for j, _, _ in adj[run[-1]] if j != prev and j not in run]
+                if not nxt:
+                    break
+                prev = run[-1]
+                run.append(nxt[0])
+            if len(run) == len(comp):
+                order = run
+        out.extend(order if simple else [i for i in range(n) if i in comp])
+    return [sel[i] for i in out]
+
+
 def job_edge_fillet(job):
     """Fillet / chamfer / blend the edges whose world-space midpoints are given.
     Works on joined sheets and on solids; written back in the object's local space.
@@ -7331,6 +7382,7 @@ def _edge_fillet_job(job):
                                   "edit that fillet's step, or Remove Fillets first)"))
         sel = [e for e in sel if all(e is not x for x in smooth)]
         job["_skipped_tangent"] = len(smooth)
+    sel = _chain_order(sel, 1e-5 * size)
     if job.get("shape") == "SOFT":
         return _soft_edge_fillet(job, b, b_ring, sel)
     xsect = {"CHAMFER": 0, "CIRCULAR": 1, "BLEND": 2}[job.get("shape", "CIRCULAR")]
@@ -7420,6 +7472,20 @@ def _edge_fillet_job(job):
         if "SM_ERR" not in str(exc):
             raise
         r, first = None, exc
+    if (r is None or r.face_count() == 0) and len(sel) > 1:
+        # the kernel takes a chain one way round and not the other ([13, 4, 26] works,
+        # [26, 4, 13] fails on Proto_nurbs-01.blend): the edges in reverse, on a fresh copy
+        # (a failed fillet may leave its input changed)
+        try:
+            bb = b_ring.copy()
+            es = bb.edges()
+            em = np.array([_edge_mid(e) if _edge_mid(e) is not None else [np.inf] * 3 for e in es], float)
+            ss = [es[int(np.argmin(np.linalg.norm(em - np.array(m, float), axis=1)))] for m in reversed(sel_mids)]
+            r = call(bb, ss)
+        except Exception as exc:
+            if "SM_ERR" not in str(exc):
+                raise
+            r = None
     if r is None or r.face_count() == 0:
         # again with the faces round the fillets' ends continued past the picked edges' vertices
         size = float(np.linalg.norm(hi - lo)) or 1.0
