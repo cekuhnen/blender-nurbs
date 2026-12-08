@@ -229,6 +229,19 @@ if ok_cut:
 else:
     check("grid cut: lines run on to the trim, cut cells quads, no slivers", False, "no cut")
 
+# one trim edge that runs straight along a grid line and then turns round (a slot's side and its end):
+# the grid lines crossing its straight run give it points there, its round gets none; an edge straight
+# all the way (a curve to the face across) gets none either
+Ug, Vg = np.linspace(0.0, 1.0, 11), np.linspace(0.0, 1.0, 11)
+st = np.stack([np.linspace(0.05, 0.55, 201), np.full(201, 0.5)], axis=1)
+a_ = np.linspace(0.0, 0.5 * math.pi, 101)[1:]
+rd = np.stack([0.55 + 0.3 * np.sin(a_), 0.2 + 0.3 * np.cos(a_)], axis=1)
+Qr = np.vstack([st, rd]); tr_ = np.arange(len(Qr), dtype=float)
+xr = brep_mesh._run_crossings(tr_, Qr, Ug, Vg, 1.0, 1.0, (False, False), (1.0, 1.0))
+xs = brep_mesh._run_crossings(np.arange(201.0), st, Ug, Vg, 1.0, 1.0, (False, False), (1.0, 1.0))
+check("trim runs: grid lines crossing a trim's straight run give it points, its round and an all-straight edge none",
+      len(xr) == 5 and max(xr) < 200 and xs == [], f"run {np.round(xr, 1).tolist()} straight {xs}")
+
 # the operator: Pack keeps the islands in 0-1
 clear()
 fb = box_with_fillets()

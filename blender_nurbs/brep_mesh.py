@@ -602,6 +602,19 @@ class Mesher:
             cross = sum(len(r[1]) for r in ax)
             if not square or own > 2.0 * cross:
                 out = [r for r in out if not r[2]]
+                # its straight runs along a line still get where the lines cross them (else the cells
+                # beside them end in fans), added to the edge's own points like crossings across the
+                # grid: as a trim along a line they would replace them, and its curved part lose them
+                for e, ts, Q in samples:
+                    if any(r[0] is e for r in out):
+                        continue
+                    t0, t1 = (float(x) for x in e.parameter_range())
+                    length = float(np.linalg.norm(np.diff(Q * (sx, sy), axis=0), axis=1).sum()) or 1.0
+                    rng = abs(t1 - t0) or 1.0
+                    found = [t for t in _run_crossings(ts, Q, U, V, sx, sy, per, (Pu, Pv))
+                             if min(abs(t - t0), abs(t1 - t)) / rng * length > 0.25 * g]
+                    if found:
+                        out.append((e, found, True, 0))
         return [r[:3] for r in out]
 
     def _curved(self, fi, f, s, g, band_ok=True, cut_ok=True):
@@ -1081,6 +1094,44 @@ def _join_requests(sets, ts, most):
         if t - out[-1] > tol:
             out.append(t)
     return np.array(out)
+
+
+def _run_crossings(ts, Q, U, V, sx, sy, per, P, tilt=0.1, most=0.8):
+    """Edge parameters where grid lines cross the straight runs of a trim
+    (samples ts, Q in (u, v)) that lie along a line of the other family:
+    runs of segments within tilt of it, at least a cell long either way
+    (not a round's flat stretch) and no more than most of the edge (an edge
+    all along a line is a curve to the face across, whose band its points
+    would break)."""
+    XY = Q * (sx, sy)
+    d = np.diff(XY, axis=0)
+    total = float(np.linalg.norm(d, axis=1).sum()) or 1.0
+    cell = max(float(np.median(np.diff(L))) * sc if len(L) > 1 else 0.0 for L, sc in ((U, sx), (V, sy)))
+    out = []
+    for c in (0, 1):                                  # runs along u (crossed by U lines), along v
+        o = 1 - c
+        ok = np.abs(d[:, o]) <= tilt * np.abs(d[:, c])
+        lines, P_, pc = (U, P[0], per[0]) if c == 0 else (V, P[1], per[1])
+        cand = np.array(sorted({float(x + k * P_) for x in lines for k in ((-2, -1, 0, 1, 2) if pc else (0,))}))
+        k = 0
+        while k < len(ok):
+            if not ok[k]:
+                k += 1
+                continue
+            j = k
+            while j < len(ok) and ok[j]:
+                j += 1
+            run = float(np.abs(d[k:j, c]).sum())
+            if cell > 0 and cell <= run <= most * total:
+                x = Q[k:j + 1, c]
+                for L in cand:
+                    m = np.flatnonzero(((x[:-1] - L) * (x[1:] - L) <= 0) & (x[:-1] != x[1:]))   # a line through a sample: both its segments
+                    for i in m.tolist():
+                        w = (L - x[i]) / (x[i + 1] - x[i])
+                        out.append(float(ts[k + i] + w * (ts[k + i + 1] - ts[k + i])))
+            k = j
+    out = sorted(out)
+    return [t for i, t in enumerate(out) if i == 0 or t > out[i - 1]]
 
 
 def _to_index(x, L, P_, periodic):
