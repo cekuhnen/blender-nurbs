@@ -770,7 +770,29 @@ materials and modifiers. The NURBS object stays with its history, hidden in the 
   * a **flat face is one n-gon**; a flat face with holes becomes a few n-gons, as Blender's faces can't have holes;
   * a **curved face is a grid of quads** along its (u, v) lines, only as dense as the surface bends in each
     direction. A cylinder's side is one strip of long quads, a box 6 quads, a sphere quads with triangle fans at its
-    poles. Where a trim crosses the grid, triangles meet the edge.
+    poles.
+  * **Quads Along Trims** (on by default): a trim that cuts across the grid (a hole through a cylinder's side, a
+    boolean's curved cut) gets a **row of quads** along it, and cells it runs through are kept no more than three
+    times longer than wide, so no long sliver fans reach from the hole to the far corners. A trim that runs along a
+    grid line (a cap's circle on a cylinder, a straight cut along an isoparm) is sampled where the other lines cross
+    it, so the cells along it end in quads instead of a row of triangle teeth. Between the row and the grid the
+    mesh is **graded**: rings of points twice as far apart each step out from the row's fine spacing to the grid's,
+    so no star of long triangles reaches from the row to the grid. Where a trim is no finer than the grid (a fillet
+    strip a few cells wide, a gentle boolean cut), the grid is instead **cut by the trim**: the trim is sampled where
+    the grid lines cross it, the lines run straight on to it, and a node right next to it is snapped onto it, so the
+    cells it cuts end in quads with no row and no grading at all. Such a face is meshed both ways and keeps whichever
+    has fewer slivers (across the example scenes about 10 % fewer slivers, 1 % fewer faces; a hole much finer than
+    the grid, like the cylinder's, keeps the row). A trimmed face's seam is sampled where its grid lines cross it,
+    as an untrimmed face's is, so the cells along the seam end in quads, not fans; so is a straight stretch of a
+    trim that turns round further on (a slot's side running into its end). A trimmed face whose cells are still
+    far longer than wide (lines are added up to six per cell) is meshed again with lines enough for cells no
+    more than three times longer than wide, and keeps that where it leaves fewer slivers: the rings grade to the
+    cells' short side, and the long gap on to the next line was spanned by thin triangles. That costs faces on
+    such faces (a slot face about 1.8 times); its seam is sampled again at the new lines, so the cells along it
+    stay quads. Where the row doesn't fit (a thin spot, a sharp spike) it stops there; a face that wouldn't mesh
+    cleanly with it, and a face whose outline reaches a pole, is meshed as before. A cylinder with a cross hole
+    goes from 88 sliver triangles to none. Off, the grid meets every trim with triangles (a little lighter: across the
+    example scenes 2 % fewer faces, on parts full of trims up to half).
   * The lines are **spread evenly by how much the surface bends** (each step's share of the angle and chord it
     needs), so a symmetric shape gets a symmetric mesh and the spacing changes smoothly with the curvature.
   * An **untrimmed face's grid sets the points on its edges**, so it meshes as pure quads: a loft's two rails get the
@@ -785,9 +807,25 @@ materials and modifiers. The NURBS object stays with its history, hidden in the 
   closed. Separate objects stay separate meshes; join their surfaces (Surface Edit › Join) first for one closed mesh.
 * **Shading:** each corner gets the exact normal of its own face, so creases stay sharp and tangent joins (fillets)
   smooth. Edges between faces bending more than 30° are marked sharp as well (for modifiers and Smooth by Angle).
-* **UVs:** one island per face from its (u, v). **Real Size** (default) is in metres, so a texture keeps its scale
-  from face to face; **0-1 per Face** fills the UV square with every face; **None** leaves the UV map out. **Pack
-  Islands** lays the islands side by side in 0-1 for baking. B-rep edges are UV seams, so Unwrap starts from them.
+* **UVs:** **Real Size** (default) is in metres, so a texture keeps its scale from face to face; **0-1 per Face**
+  fills the UV square with every face (one island per face); **None** leaves the UV map out. With Real Size,
+  **Islands** chooses how faces are grouped:
+  * **Smooth Chains** (default): faces that meet smoothly share one island, flattened together at true size, so a
+    wood or carbon texture runs on across fillets without a seam. A flat-fillet-flat chain unrolls into one straight
+    sheet, the four sides of a box with filleted vertical edges into one strip, a fully filleted box into one net.
+    Faces are joined longest shared edge first, and only while the island stays a single flat piece that does not
+    overlap itself and stretches the texture less than **Stretch Limit** (8 %, measured over 90 % of its area).
+    Lower it for more, flatter islands. Where joining all the way round would stretch too much, the island keeps a
+    slit (a seam reaching into it), like a dart. Sharp edges always stay seams.
+  * A face left alone keeps its own (u, v) when they stretch little, else it is flattened by itself: a cylinder's
+    side becomes an exact 2πr × h rectangle, cut at its own seam. A sphere keeps its (u, v) (it can't lie flat).
+  * **Per Face**: one island per face from its own (u, v).
+  * Islands are never mirrored (a texture reads the right way round on every face). Flattened islands are turned so
+    their straight edges lie along the axes, long side along U. All islands are laid out side by side at true size,
+    largest first. **Pack Islands** scales that layout into 0-1 for baking. Seams are marked exactly where the
+    UVs jump, so Unwrap starts from them. The Adjust Last Operation panel shows how many islands came from how many
+    faces.
+  * A large model takes a few seconds: 576 faces made 28 islands in about 5 s.
 * **brep_face** (an integer face attribute) names each polygon's B-rep face: select by it in Edit Mode to give a face
   its own material.
 * **Join** makes one mesh object of all the selected NURBS objects.
