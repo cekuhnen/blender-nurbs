@@ -617,7 +617,7 @@ class Mesher:
                         out.append((e, found, True, 0))
         return [r[:3] for r in out]
 
-    def _curved(self, fi, f, s, g, band_ok=True, cut_ok=True):
+    def _curved(self, fi, f, s, g, band_ok=True, cut_ok=True, fill_ok=True):
         (u0, u1), (v0, v1) = s.u_domain(), s.v_domain()
         Pu, Pv = (u1 - u0) or 1.0, (v1 - v0) or 1.0
         per, U, V, Lu, Lv = g["per"], g["U"], g["V"], g["Lu"], g["Lv"]
@@ -900,7 +900,7 @@ class Mesher:
             if any(k_ not in have for k_ in rim) or any(c_ == 1 and k_ not in rim for k_, c_ in have.items()):
                 del self.P[n0:]
                 del self.polys[p0:]
-                return self._curved(fi, f, s, g, band_ok=False, cut_ok=cut_ok)
+                return self._curved(fi, f, s, g, band_ok=False, cut_ok=cut_ok, fill_ok=fill_ok)
         normals = {}
 
         def normal(j):
@@ -934,6 +934,22 @@ class Mesher:
                 del self.polys[p0:]
                 self.P += cut_P
                 self.polys += cut_polys
+        elif fill_ok and self.trim_quads and not natural:
+            # cells still far longer than wide (lines added up to a limit only): the rings grade to
+            # their short side, the gap on to the next grid line is their long one, and where the
+            # rings' points and the lines don't pair up a thin triangle spans it. Meshed again with
+            # lines enough for 3:1 cells all across, whichever leaves fewer slivers (then faces)
+            U2, V2 = _cap_aspect(U, sx, V, sy, most=24)
+            if len(U2) != len(U) or len(V2) != len(V):
+                fill_P, fill_polys = self.P[n0:], self.polys[p0:]
+                del self.P[n0:]
+                del self.polys[p0:]
+                self._curved(fi, f, s, dict(g, U=U2, V=V2), band_ok, cut_ok, fill_ok=False)
+                if self._slivers_of(fill_polys, fill_P, n0) <= self._slivers_of(self.polys[p0:]):
+                    del self.P[n0:]
+                    del self.polys[p0:]
+                    self.P += fill_P
+                    self.polys += fill_polys
 
     def _slivers_of(self, polys, extra=None, n0=0):
         """(polygons with a corner under 10 degrees, polygons) of a face's
@@ -1048,7 +1064,7 @@ def _snap_lines(L, xs):
     return np.sort(L)
 
 
-def _cap_aspect(U, sx, V, sy, ratio=3.0, pts=None):
+def _cap_aspect(U, sx, V, sy, ratio=3.0, pts=None, most=6):
     """Grid lines U, V (scales sx, sy to metres) with lines added where a step
     is more than ratio times the finer direction's typical step -- with pts
     ((u, v) on the trims), only in the steps some of them lie in."""
@@ -1063,7 +1079,7 @@ def _cap_aspect(U, sx, V, sy, ratio=3.0, pts=None):
     for c, (L, s) in enumerate(((U, sx), (V, sy))):
         new = [L[0]]
         for a, b in zip(L[:-1], L[1:]):
-            n = min(6, max(1, int(math.ceil((b - a) * s / (ratio * g) - 1e-9))))
+            n = min(most, max(1, int(math.ceil((b - a) * s / (ratio * g) - 1e-9))))
             if n > 1 and pts is not None:
                 x = pts[:, c]
                 eps = 1e-6 * (b - a)
