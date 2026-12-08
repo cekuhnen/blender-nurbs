@@ -178,7 +178,12 @@ check("trim quads: a trimmed face's seam sampled where its grid lines cross it",
       len(seam_pts) > 0 and min(seam_pts) > 2 and max(seam_pts) >= 5, f"seam points {seam_pts}")
 # its side's cells stay far longer than wide after the added lines (at most six per cell): meshed again
 # with lines enough for 3:1 cells, the triangles from the rings to the grid lose their thin ones
-check("trim quads: long cells by the row meshed again at 3:1, slivers at most 10", sq <= 10, f"slivers {sq}")
+check("trim quads: long cells by the row meshed again at 3:1 (its seam sampled afresh), slivers at most 2",
+      sq <= 2, f"slivers {sq}")
+check("trim quads: the re-meshed side's seam has a point per new line", max(seam_pts) >= 12, f"seam points {seam_pts}")
+check("trim quads: no loose points (the seam's first sampling dropped)",
+      not any(c == 0 for c in np.bincount(np.array([v for p_ in meq.polygons for v in p_.vertices]),
+                                          minlength=len(meq.vertices))))
 U2_, V2_ = brep_mesh._cap_aspect([0.0, 1.0], 1.0, np.linspace(0, 1, 41), 1.0, most=24)
 check("cap aspect: past six lines a cell when asked (3:1)", len(U2_) == 15, f"{len(U2_)} lines")
 bm_ = bmesh.new(); bm_.from_mesh(meq)

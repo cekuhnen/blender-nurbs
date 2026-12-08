@@ -944,12 +944,40 @@ class Mesher:
                 fill_P, fill_polys = self.P[n0:], self.polys[p0:]
                 del self.P[n0:]
                 del self.polys[p0:]
-                self._curved(fi, f, s, dict(g, U=U2, V=V2), band_ok, cut_ok, fill_ok=False)
+                # the face's seams (its own on both sides, no other face's) sampled afresh where the
+                # new lines cross them, else the cells along them end in fans
+                seams_before = set(self.seams)
+                kept = {}
+                loops = f.boundary_loops()
+                used = {}
+                for loop in loops:
+                    for e, _fwd in loop:
+                        used[e] = used.get(e, 0) + 1
+                own = [e for e, k in used.items() if k > 1]
+                if own:
+                    dom = (u0, u1, v0, v1)
+                    smp = [x for x in self._trim_samples(loops, per, dom, feet) if x[0] in own]
+                    for e, ts_, across in self._trim_requests(smp, U2, V2, sx, sy, per, dom):
+                        if across:
+                            continue
+                        kept[e] = (self._edges.pop(e, None), self._req.get(e))
+                        self._req[e] = set(ts_)
+                self._curved(fi, f, s, dict(g, U=U2, V=V2), band_ok, cut_ok=False, fill_ok=False)
                 if self._slivers_of(fill_polys, fill_P, n0) <= self._slivers_of(self.polys[p0:]):
                     del self.P[n0:]
                     del self.polys[p0:]
                     self.P += fill_P
                     self.polys += fill_polys
+                    for e, (r_, q_) in kept.items():      # the seams as they were
+                        if r_ is not None:
+                            self._edges[e] = r_
+                        else:
+                            self._edges.pop(e, None)
+                        if q_ is None:
+                            self._req.pop(e, None)
+                        else:
+                            self._req[e] = q_
+                    self.seams = seams_before
 
     def _slivers_of(self, polys, extra=None, n0=0):
         """(polygons with a corner under 10 degrees, polygons) of a face's
@@ -1827,6 +1855,10 @@ def build_bmesh(m, light=True, uvs=True):
             e.smooth = False
         if jump:
             e.seam = True
+    # points no face uses (a seam's first sampling, its face meshed again with more lines)
+    loose = [v for v in bm.verts if not v.link_faces]
+    if loose:
+        bmesh.ops.delete(bm, geom=loose, context='VERTS')
     return bm
 
 
