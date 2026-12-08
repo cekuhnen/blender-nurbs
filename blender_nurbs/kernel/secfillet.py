@@ -424,25 +424,35 @@ class Solver:
         e1, e2 = _plane(T)
         C = P0 + ((C - P0) @ e1) * e1 + ((C - P0) @ e2) * e2
         fa = fb = None
-        for _ in range(60):
+        for _pass in range(4):
+            for _ in range(60):
+                pa, na, wa = self.A.foot(C, fa)
+                pb, nb, wb = self.B.foot(C, fb)
+                fa, fb = wa[0], wb[0]
+                F = np.array([na @ (C - pa) - ra, nb @ (C - pb) - rb])
+                J = np.array([[na @ e1, na @ e2], [nb @ e1, nb @ e2]])
+                try:
+                    dx = np.linalg.solve(J, -F)
+                except np.linalg.LinAlgError:
+                    raise RuntimeError("the surfaces are tangent here: no ball fits between them")
+                lim = 0.5 * max(ra, rb)                     # damped: never jump past the ball's size
+                nd = float(np.linalg.norm(dx))
+                if nd > lim:
+                    dx *= lim / nd
+                C = C + dx[0] * e1 + dx[1] * e2
+                if nd < 1e-12 * self.scale:
+                    break
             pa, na, wa = self.A.foot(C, fa)
             pb, nb, wb = self.B.foot(C, fb)
-            fa, fb = wa[0], wb[0]
-            F = np.array([na @ (C - pa) - ra, nb @ (C - pb) - rb])
-            J = np.array([[na @ e1, na @ e2], [nb @ e1, nb @ e2]])
-            try:
-                dx = np.linalg.solve(J, -F)
-            except np.linalg.LinAlgError:
-                raise RuntimeError("the surfaces are tangent here: no ball fits between them")
-            lim = 0.5 * max(ra, rb)                     # damped: never jump past the ball's size
-            nd = float(np.linalg.norm(dx))
-            if nd > lim:
-                dx *= lim / nd
-            C = C + dx[0] * e1 + dx[1] * e2
-            if nd < 1e-12 * self.scale:
+            # several faces (a side running on across tangent seams): the face
+            # first picked can be the wrong one once the ball has moved -- its
+            # surface carried on past the seam then gives the foot. Again on
+            # the face each foot now lies on, until neither changes
+            ga = self.A.face_of(pa) if len(self.A.faces) > 1 else fa
+            gb = self.B.face_of(pb) if len(self.B.faces) > 1 else fb
+            if ga == fa and gb == fb:
                 break
-        pa, na, wa = self.A.foot(C, fa)
-        pb, nb, wb = self.B.foot(C, fb)
+            fa, fb = ga, gb
         tol_a, tol_b = 1e-6 * max(ra, 1e-9) + 1e-9 * self.scale, 1e-6 * max(rb, 1e-9) + 1e-9 * self.scale
         # the whole offset, not only its normal part: a foot clamped to a
         # surface's edge (the ball past where the surface ends) is no contact
