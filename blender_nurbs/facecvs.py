@@ -137,7 +137,7 @@ def make_face_cage(context, obj, i, counts=None, degree=None):
     M = geom.world_matrix(obj)
     n_local = (M.to_3x3().transposed() @ Vector(n_world)).normalized()
     face = {"pt_local": [float(x) for x in p_local], "n_local": list(n_local), "flat": bool(flat)}
-    net = net_for(obj, obj[store.PROP_BREP], face, counts, degree)
+    net = net_for(obj, store.brep_text(obj), face, counts, degree)
     face["min_counts"], face["plane"] = net["min_counts"], net["plane"]
     face["open"] = [net["count_u"], net["count_v"], max(net["degree_u"], net["degree_v"])]
     face["layout"] = []           # Add CVs / Rebuild after moves, replayed in order on the step's rebuild

@@ -260,7 +260,7 @@ class NPROTO_OT_trim(bpy.types.Operator):
                     return {'RUNNING_MODAL'}
                 self._target = obj
                 self.ref_point, self.normal, self.view_dir = loc, nrm, vdir
-                self._cands = [c for c in _pick_candidates(context) if c[0] != obj]
+                self._cands = [c for c in _pick_candidates(context, stand_ins=True) if c[0] != obj]
                 self._ties, self._cycle = [], 0
                 self._stage = 1
                 self._status(context)
@@ -413,7 +413,7 @@ class NPROTO_OT_trim(bpy.types.Operator):
             self.report({'ERROR'}, f"Trim: bad cutter ({exc})")
             return {'CANCELLED'}
         outs = ["KEEP", "DELETE"] if self.action == "SPLIT" else [self.action]
-        pre_text = tgt[store.PROP_BREP]
+        pre_text = store.brep_text(tgt)
         try:
             from .steps import run_trim
             res, breps = run_trim(tgt, cutter_objs, outs, curves=curves,
@@ -549,7 +549,7 @@ class NPROTO_OT_untrim_region(bpy.types.Operator):
         nearest `points`. Returns an error text or None."""
         try:
             untrimmed, hist = _untrim_reference(obj)
-            text, info = steps.untrim_region_text(obj[store.PROP_BREP], untrimmed, jobs.xform(obj), point, points)
+            text, info = steps.untrim_region_text(store.brep_text(obj), untrimmed, jobs.xform(obj), point, points)
         except (jobs.JobError, KeyError) as exc:
             return str(exc)
         if info.get("cuts_left", 1) == 0:        # nothing trimmed is left: the whole surface again
@@ -605,7 +605,7 @@ class NPROTO_OT_untrim_region(bpy.types.Operator):
         for o in objs:
             try:
                 untrimmed, _ = _untrim_reference(o)
-                for text, pt in steps.untrim_preview(o[store.PROP_BREP], untrimmed, jobs.xform(o)):
+                for text, pt in steps.untrim_preview(store.brep_text(o), untrimmed, jobs.xform(o)):
                     tris, border = steps.region_mesh(text, o.matrix_world)
                     self._regions.append({"target": o.name, "point": pt, "tris": tris, "border": border})
                     self._keep.append(False)
@@ -1290,7 +1290,7 @@ class NPROTO_OT_fillet(ValueDrag, AskValue, bpy.types.Operator):
         u = self._used
         for key, obj in (("a", a), ("b", b)):
             if key in breps:
-                pre = obj[store.PROP_BREP]
+                pre = store.brep_text(obj)
                 if not keep_history:
                     _frozen(obj, self)
                 store.set_geometry_text(obj, breps[key], context)
@@ -1507,7 +1507,7 @@ class NPROTO_OT_split(bpy.types.Operator):
 
     # ---- pick stage
     def _refresh_cands(self, context):
-        self._cands = [c for c in _pick_candidates(context) if c[0] not in self._targets]
+        self._cands = [c for c in _pick_candidates(context, stand_ins=True) if c[0] not in self._targets]
 
     def _mark_pick(self, obj, ref, pts, target=False):
         """Highlight a pick: a target's or cutting surface's edges, or a curve / edge."""
@@ -1815,7 +1815,7 @@ class NPROTO_OT_split(bpy.types.Operator):
         keep = features.history_enabled(context)
         for name, (inputs, info, pieces) in results.items():
             tgt = bpy.data.objects[name]
-            original = tgt.get(store.PROP_UNTRIM, tgt[store.PROP_BREP])
+            original = tgt.get(store.PROP_UNTRIM, store.brep_text(tgt))
             original_nat = tgt.get(store.PROP_UNTRIM + "_natural", 0) if store.PROP_UNTRIM in tgt \
                 else (1 if store.is_natural(tgt) else 0)
             if not keep:                  # no history: the first piece stays in the surface itself
@@ -2975,7 +2975,7 @@ class NPROTO_OT_edge_fillet(ValueDrag, AskValue, PickMixin, bpy.types.Operator):
                 else:
                     self.report({'ERROR'}, f"Edge fillet on {name} failed: {exc}")
                 continue
-            pre = obj[store.PROP_BREP]
+            pre = store.brep_text(obj)
             keep_history = features.history_enabled(context)
             if not keep_history:
                 _frozen(obj, self)
@@ -3288,7 +3288,7 @@ class NPROTO_OT_flip_normal(bpy.types.Operator):
                 else:
                     nat = store.is_natural(o)
                     untrim = o.get(store.PROP_UNTRIM)
-                    store.set_geometry_text(o, steps.flip_text(o[store.PROP_BREP]), context, keep_untrimmed=False)
+                    store.set_geometry_text(o, steps.flip_text(store.brep_text(o)), context, keep_untrimmed=False)
                     o[store.PROP_NATURAL] = 1 if nat else 0
                     if untrim and not nat:
                         o[store.PROP_UNTRIM] = steps.flip_text(untrim)

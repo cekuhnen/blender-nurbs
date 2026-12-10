@@ -443,7 +443,7 @@ class NPROTO_OT_push_pull(_FacePicking, ValueDrag, AskValue, bpy.types.Operator)
             except jobs.JobError as exc:
                 self.report({'ERROR'}, f"Push / Pull on {o.name} failed: {exc}")
                 continue
-            pre = o[store.PROP_BREP]
+            pre = store.brep_text(o)
             if not hist and features.has_history(o):
                 features.clear_history(o)
                 self.report({'INFO'}, f"{o.name}: construction history removed")
@@ -612,7 +612,7 @@ class NPROTO_OT_replace_face(_FacePicking, bpy.types.Operator):
             except jobs.JobError as exc:
                 self.report({'ERROR'}, f"Replace Face on {o.name} failed: {exc}")
                 continue
-            pre = o[store.PROP_BREP]
+            pre = store.brep_text(o)
             if not hist and features.has_history(o):
                 features.clear_history(o)
                 self.report({'INFO'}, f"{o.name}: construction history removed")
@@ -1051,7 +1051,7 @@ class NPROTO_OT_rotate_face(_FacePicking, ValueDrag, AskValue, bpy.types.Operato
             except jobs.JobError as exc:
                 self.report({'ERROR'}, f"Rotate Face on {o.name} failed: {exc}")
                 continue
-            pre = o[store.PROP_BREP]
+            pre = store.brep_text(o)
             if not hist and features.has_history(o):
                 features.clear_history(o)
                 self.report({'INFO'}, f"{o.name}: construction history removed")
@@ -1824,7 +1824,7 @@ class NPROTO_OT_move_face(_FacePicking, ValueDrag, AskValue, bpy.types.Operator)
             except jobs.JobError as exc:
                 self.report({'ERROR'}, f"Move Face on {o.name} failed: {exc}")
                 continue
-            pre = o[store.PROP_BREP]
+            pre = store.brep_text(o)
             if not hist and features.has_history(o):
                 features.clear_history(o)
                 self.report({'INFO'}, f"{o.name}: construction history removed")

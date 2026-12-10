@@ -10,7 +10,7 @@ feeling like modeling in Blender: its own selection, transform tools, snapping, 
 
 Explore a product idea, a concept form or a car body part with NURBS curves and
 surfaces right in Blender, alongside SubD. Every surface is exact: check it with
-zebra and curvature tools, then take it to your CAD app as STEP.
+zebra and curvature tools, then take it to your CAD app as STEP, or to Rhino as .3dm.
 
 <p align="center">
   <img src="docs/images/spoon-zebra.png" width="900"
@@ -154,6 +154,23 @@ Exchange exact geometry with your CAD app: **File → Import / Export → STEP (
   cylinders, cones, spheres, tori, revolutions, extrusions, offsets, circles, ellipses and lines as STEP's own analytic entities; closed bodies as solids;
   curve objects as exact wireframe curves; in mm, cm or m
 
+### Rhino (.3dm) Import and Export
+
+Open and save Rhino's own files: **File → Import / Export → Rhino (.3dm)**, through McNeel's openNURBS.
+
+- **Import:** Rhino 4 to 8 files. Polysurfaces and solids as exact trimmed NURBS on Rhino's own trim curves,
+  closed ones as closed solids; untrimmed surfaces as natural surfaces (Edit CVs and every surface tool work on
+  them); extrusions; curves with their CVs; meshes; SubD as Subdivision cages ready for SubD to BREP; layers as
+  nested collections, blocks as collection instances (many instances of one block as one fast object: a
+  700,000-instance particle export opens in seconds), names, colours and units. Large design files open in
+  seconds: each polysurface shows the mesh Rhino saved and is built exactly when a tool first needs it.
+  Materials come in as Blender materials with their textures and Rhino's texture placement (also V-Ray's and
+  Octane's, as Rhino shows them), per-face materials too; lights as lights; named views as cameras with the same view
+- **Export:** NURBS objects as Rhino breps with their full topology and the kernel's own trims (poles, seams,
+  reversed faces, measured edge tolerances), each checked valid by openNURBS as it is written; curves, meshes;
+  collections as layers (hidden ones hidden), collection instances as blocks (tens of thousands in seconds);
+  materials with their textures inside the file, lights, cameras as named views; for Rhino 8, 7 or 6
+
 ## Learn more
 
 - [Tool Guide](docs/GUIDE.md): every tool in detail, by area
@@ -167,4 +184,5 @@ partner. Ideas, bug reports and models that break it are welcome in
 
 ## License
 
-NURBS Proto is GPL-3.0-or-later. The USD BRep kernel is © NVIDIA, Apache-2.0.
+NURBS Proto is GPL-3.0-or-later. The USD BRep kernel is © NVIDIA, Apache-2.0. openNURBS (.3dm files) is
+© Robert McNeel & Associates, under its own permissive license (no copyright or copyleft restrictions, in McNeel's words).

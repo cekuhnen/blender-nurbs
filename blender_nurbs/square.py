@@ -1580,11 +1580,17 @@ def is_planar_target(name):
     return np.linalg.svd(P - P.mean(axis=0), compute_uv=False)[-1] < 1e-7 * size
 
 
-def _edge_curve(edge):
-    """Exact kernel curve of a B-rep edge over its own parameter range."""
+def _edge_curve(edge, t0=None, t1=None):
+    """Exact kernel curve of a B-rep edge over its own parameter range (or over
+    t0..t1 of its underlying curve, which may reach past the edge's range)."""
     from . import extend
     sm, ext = _k()
-    t0, t1 = edge.parameter_range()
+    at = edge.point_at
+    custom = t0 is not None              # may extend the curve past its ends (polynomially)
+    if not custom:
+        t0, t1 = edge.parameter_range()
+    else:
+        at = edge.curve().evaluate
     try:
         d = ext.curve_cvs(edge.curve())
     except Exception:
@@ -1594,11 +1600,11 @@ def _edge_curve(edge):
         P = np.array(d["points"], float)
         w = np.array(d["weights"], float) if d.get("weights") else np.ones(len(P))
         Pw = np.hstack([P * w[:, None], w[:, None]])
-        q0 = np.array(edge.point_at(t0))
-        if U[-1] - t1 > 1e-12:
+        q0 = np.array(at(t0))
+        if U[-1] - t1 > 1e-12 or (custom and t1 - U[-1] > 1e-12):
             Q, U = extend.end_curve(list(Pw), U, p, t1)
             Pw = np.array(Q)
-        if t0 - U[0] > 1e-12:
+        if t0 - U[0] > 1e-12 or (custom and U[0] - t0 > 1e-12):
             a, b = U[0], U[-1]
             Q, Ur = extend.end_curve(list(Pw[::-1]), [a + b - x for x in reversed(U)], p, a + b - t0)
             Pw, U = np.array(Q)[::-1], [a + b - x for x in reversed(Ur)]
@@ -1606,9 +1612,9 @@ def _edge_curve(edge):
         wts = [float(x[3]) for x in Pw]
         rational = max(abs(x - 1.0) for x in wts) > 1e-12
         c = ext.curve_from_cvs(p, pts, U, wts if rational else None)
-        if np.linalg.norm(np.array(c.evaluate(U[0])) - q0) < 1e-6 * (1 + np.linalg.norm(q0)):
+        if custom or np.linalg.norm(np.array(c.evaluate(U[0])) - q0) < 1e-6 * (1 + np.linalg.norm(q0)):
             return c
-    pts = [tuple(edge.point_at(t0 + (t1 - t0) * i / 40)) for i in range(41)]
+    pts = [tuple(at(t0 + (t1 - t0) * i / 40)) for i in range(41)]
     return sm.create_curve_interp_points(pts)
 
 

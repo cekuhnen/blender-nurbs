@@ -6,8 +6,16 @@ A NURBS object is a regular mesh object (the tessellation) carrying:
   obj["nproto_disp"]   JSON: edge polylines + CV nets for the overlay
   obj["nproto_hist"]   JSON construction history (op + params), optional
   obj["nproto_in_<i>"] ID pointers to the history inputs
+
+A body imported from a .3dm can wait to be built (unbuilt): it then holds Rhino's
+own body instead of the kernel text, shows the mesh Rhino saved with it, and is
+built the first time something reads its B-rep (ensure_built):
+  obj["nproto_rhino"]       openNURBS bytes of the body, as Rhino wrote it
+  obj["nproto_rhino_build"] JSON: how to build it (units, tolerance, scale) and its size
+  obj["nproto_rhino_xf"]    JSON 4 x 4: moved since (Set Origin / Apply Transform), optional
 """
 
+import itertools
 import json
 import math
 import random
@@ -22,9 +30,19 @@ from .kernel import load as _load_kernel
 PROP_BREP = "nproto_brep"
 PROP_REV = "nproto_rev"
 PROP_DISP = "nproto_disp"
+PROP_RHINO = "nproto_rhino"
+PROP_RHINO_BUILD = "nproto_rhino_build"
+PROP_RHINO_XF = "nproto_rhino_xf"
+PROP_RHINO_FACES = "nproto_rhino_face_slots"    # material slot of each face of Rhino's body (per-face materials)
+RHINO_PROPS = (PROP_RHINO, PROP_RHINO_BUILD, PROP_RHINO_XF, PROP_RHINO_FACES)
+
+# Drawing, snapping and hovering never build a body with more edges than this (live_brep): it waits for a tool or
+# for Build Exact Body in the sidebar (a laser-cut sheet of 154,000 edges takes 45 s)
+LIVE_MAX_EDGES = 2000
 
 _cache = {}  # obj.session_uid -> (rev, Brep)
 _disp_cache = {}  # obj.session_uid -> (rev, dict)
+_mem = {}  # obj.session_uid -> (rev, [text, natural, Brep, display dict]): unbuilt bodies built where nothing is written
 
 
 def _k():
@@ -35,7 +53,100 @@ def _k():
 
 
 def is_nurbs(obj):
-    return obj is not None and obj.type == 'MESH' and PROP_BREP in obj
+    return obj is not None and obj.type == 'MESH' and (PROP_BREP in obj or PROP_RHINO in obj)
+
+
+# --------------------------------------------------------------------------
+# Unbuilt bodies (Rhino's, from a .3dm import): built on demand
+# --------------------------------------------------------------------------
+
+def is_unbuilt(obj):
+    return obj is not None and PROP_RHINO in obj and PROP_BREP not in obj
+
+
+def unbuilt_info(obj):
+    """{"faces", "edges", "solid", "natural", ...} of an unbuilt body (rhino_import writes it)."""
+    try:
+        return json.loads(obj.get(PROP_RHINO_BUILD, "{}"))
+    except ValueError:
+        return {}
+
+
+def _built(obj):
+    """[text, natural, Brep, display dict or None] of an unbuilt body: built once (rhino_import.build_body),
+    kept until it is written or the object changes."""
+    rev = obj.get(PROP_REV, 0)
+    hit = _mem.get(obj.session_uid)
+    if hit and hit[0] == rev:
+        return hit[1]
+    from . import rhino_import
+    text, natural = rhino_import.build_body(obj)
+    entry = [text, natural, brep_from_text(text), None]
+    _mem[obj.session_uid] = (rev, entry)
+    return entry
+
+
+def ensure_built(obj):
+    """Build an unbuilt body now, as the import builds one, and store it as any other: True when the object holds
+    its kernel text afterwards. Where Blender allows no writes (a panel or overlay being drawn) the body is built
+    in memory only (False), and stored the next time this runs elsewhere. The display mesh stays Rhino's."""
+    if not is_unbuilt(obj):
+        return True
+    text, natural, brep, disp = _built(obj)
+    try:
+        obj[PROP_BREP] = text
+    except AttributeError:          # "Writing to ID classes in this context is not allowed"
+        return False
+    obj[PROP_NATURAL] = 1 if natural else 0
+    obj[PROP_REV] = _new_rev(obj)
+    obj[PROP_DISP] = json.dumps(disp if disp is not None else _display_data(brep))
+    _cache[obj.session_uid] = (obj[PROP_REV], brep)
+    _drop_rhino(obj)
+    _mem.pop(obj.session_uid, None)
+    return True
+
+
+def _drop_rhino(obj):
+    for k in RHINO_PROPS:
+        if k in obj:
+            del obj[k]
+
+
+def live_brep(obj):
+    """The B-rep for drawing, snapping and hovering: built bodies as get_brep; an unbuilt one is built only when
+    it is small (LIVE_MAX_EDGES), else None (the caller leaves it out)."""
+    if is_unbuilt(obj) and unbuilt_info(obj).get("edges", 0) > LIVE_MAX_EDGES:
+        return None
+    return get_brep(obj)
+
+
+def brep_text(obj):
+    """The object's kernel B-rep text, its body built first if it waits to be."""
+    if is_unbuilt(obj) and not ensure_built(obj):
+        return _built(obj)[0]
+    return obj[PROP_BREP]
+
+
+def brep_key(obj):
+    """A string that changes when the object's B-rep does, without building it (caches, history keys)."""
+    if is_unbuilt(obj):
+        return f"rhino:{obj.get(PROP_REV, 0)}"
+    return obj.get(PROP_BREP, "")
+
+
+def draw_display(obj):
+    """Edge polylines and CV nets for drawing only: an unbuilt body's are Rhino's (their order is not the
+    built body's: refs like E3 come from display(), which builds it)."""
+    rev = obj.get(PROP_REV, 0)
+    hit = _disp_cache.get(obj.session_uid)
+    if hit and hit[0] == rev:
+        return hit[1]
+    try:
+        d = json.loads(obj.get(PROP_DISP, "{}"))
+    except ValueError:
+        d = {}
+    _disp_cache[obj.session_uid] = (rev, d)
+    return d
 
 
 # --------------------------------------------------------------------------
@@ -43,6 +154,9 @@ def is_nurbs(obj):
 # --------------------------------------------------------------------------
 
 def brep_to_text(brep):
+    to_text = getattr(_k()[1], "brep_text", None)        # in memory (a kernel from before: a file)
+    if to_text is not None:
+        return to_text(brep)
     fd, path = tempfile.mkstemp(suffix=".sm")
     os.close(fd)
     try:
@@ -54,7 +168,10 @@ def brep_to_text(brep):
 
 
 def brep_from_text(text):
-    sm, _ = _k()
+    sm, ext = _k()
+    from_text = getattr(ext, "brep_from_text", None)     # in memory, as read_brep_exact below
+    if from_text is not None:
+        return from_text(text)
     fd, path = tempfile.mkstemp(suffix=".sm")
     with os.fdopen(fd, "w", newline="\n") as f:      # the same bytes on Windows (no \r added)
         f.write(text)
@@ -79,6 +196,9 @@ def _new_rev(obj):
 
 
 def get_brep(obj):
+    """The object's kernel B-rep (cached), its body built first if it waits to be."""
+    if is_unbuilt(obj) and not ensure_built(obj):
+        return _built(obj)[2]
     rev = obj.get(PROP_REV, 0)
     hit = _cache.get(obj.session_uid)
     if hit and hit[0] == rev:
@@ -94,7 +214,7 @@ def get_surfaces(obj):
 
 def fresh_surfaces(obj):
     """Uncached copies, for kernel ops that may adopt or modify their input."""
-    return [f.surface() for f in brep_from_text(obj[PROP_BREP]).faces()]
+    return [f.surface() for f in brep_from_text(brep_text(obj)).faces()]
 
 
 PROP_NATURAL = "nproto_natural"   # 1 = one untrimmed face (iso boundaries are its edges)
@@ -105,6 +225,8 @@ PROP_SKETCH_N = "nproto_sketch_n"  # curve: normal (local) of the plane the Line
 def is_natural(obj):
     if PROP_NATURAL in obj:
         return bool(obj[PROP_NATURAL])
+    if is_unbuilt(obj):             # Rhino's own surface (one untrimmed face): known without building it
+        return bool(unbuilt_info(obj).get("natural", False))
     return _infer_natural(obj)  # objects made before the flag existed
 
 
@@ -135,18 +257,23 @@ def _infer_natural(obj):
         return False
 
 
-def set_geometry_text(obj, text, context=None, keep_untrimmed=True):
-    """Replace an object's B-rep with kernel ASCII (e.g. a worker result)."""
-    if keep_untrimmed and PROP_UNTRIM not in obj and PROP_BREP in obj:
-        obj[PROP_UNTRIM] = obj[PROP_BREP]
+def set_geometry_text(obj, text, context=None, keep_untrimmed=True, mesh=None):
+    """Replace an object's B-rep with kernel ASCII (e.g. a worker result). mesh: (vertices, normals, faces)
+    to show instead of meshing the B-rep (Rhino's own mesh of it, saved in a .3dm)."""
+    if keep_untrimmed and PROP_UNTRIM not in obj and is_nurbs(obj):
+        obj[PROP_UNTRIM] = brep_text(obj)
         obj[PROP_UNTRIM + "_natural"] = obj.get(PROP_NATURAL, 0)
     brep = brep_from_text(text)
     obj[PROP_BREP] = text
+    _drop_rhino(obj)
     obj[PROP_NATURAL] = 0
     obj[PROP_REV] = _new_rev(obj)
     obj[PROP_DISP] = json.dumps(_display_data(brep))
     _cache[obj.session_uid] = (obj[PROP_REV], brep)
-    write_mesh(obj, brep, context)
+    if mesh is not None:
+        write_given_mesh(obj, *mesh)
+    else:
+        write_mesh(obj, brep, context)
 
 
 # --------------------------------------------------------------------------
@@ -347,6 +474,7 @@ def _crease_pieces(surf, angle_deg, v_rows=None):
 
 
 LAST_RAW = [0]     # triangles the kernel gave the last _tessellate (facetex: which face each one is on)
+LAST_FACES = [None]  # the B-rep face each of those came from (kernel_ext.poly_face_ids), None without it
 
 
 def _tessellate(brep, chord, angle, edge_angle=None, max_edge_rel=1.0 / 30.0, natural=False, diag=None):
@@ -402,6 +530,14 @@ def _tessellate(brep, chord, angle, edge_angle=None, max_edge_rel=1.0 / 30.0, na
             tris.append(f[i + 1:i + 1 + c])
             i += 1 + c
     LAST_RAW[0] = len(tris)      # the kernel's own triangles (one run per face), before the crack fills
+    LAST_FACES[0] = None
+    ids = getattr(_k()[1], "poly_face_ids", None)
+    if ids is not None and brep.face_count() > 1:
+        try:
+            ids = np.asarray(ids(pb, brep), np.int64)
+            LAST_FACES[0] = ids if len(ids) == len(tris) else None
+        except Exception:
+            pass
     try:
         tris = _zip(pts, nrm, tris, edge_pts=lambda: _edge_samples(brep), tol=4.0 * chord * diag)
     except Exception as exc:
@@ -540,9 +676,18 @@ def _mesh_topology(T, n):
 def nearest_rows(flat, Q, batch=4096):
     """Index of the row of flat nearest to each point of Q: |q|^2 - 2 q.f + |f|^2
     as one matrix product per batch (an (m, k, 3) difference array per batch
-    was most of the cost of finding thousands of (u, v) feet)."""
+    was most of the cost of finding thousands of (u, v) feet). Many against
+    many (a body's edge samples against its crease vertices: 85k x 22k) goes
+    through a KD-tree instead -- the products took 11 s and 6 GB there."""
     flat = np.asarray(flat, float)
     Q = np.asarray(Q, float).reshape(-1, 3)
+    if len(flat) * len(Q) > 4_000_000:
+        from mathutils import kdtree
+        tree = kdtree.KDTree(len(flat))
+        for i, p in enumerate(flat.tolist()):
+            tree.insert(p, i)
+        tree.balance()
+        return np.fromiter((tree.find(q)[1] for q in Q.tolist()), np.int64, len(Q))
     f2 = np.einsum("ij,ij->i", flat, flat)
     out = np.empty(len(Q), np.int64)
     for s0 in range(0, len(Q), batch):
@@ -1171,15 +1316,19 @@ def write_mesh(obj, brep, context=None):
     textured = "nproto_tex" in obj.keys()       # B-rep face materials and UVs (facetex), after the mesh
     if textured:
         all_faces, n_raw = faces, LAST_RAW[0]
+    labels = _face_labels(faces, LAST_RAW[0], LAST_FACES[0])
     # a face using one vertex twice (the kernel's mesh of a closed seam can have
     # them) is not kept by Blender: drop it here so the per-corner normals
     # below count the same corners as the mesh
-    faces = [f for f in faces if len(set(f)) == len(f)]
+    keep = [len(set(f)) == len(f) for f in faces]
+    faces = [f for f, k in zip(faces, keep) if k]
+    if labels is not None:
+        labels = labels[np.array(keep, bool)]
     me.from_pydata(pts.tolist(), [], faces)
     me.update()
     try:
         me.shade_smooth()
-        loop_n = _corner_normals(brep, pts, nrm, faces)
+        loop_n = _corner_normals(brep, pts, nrm, faces, labels)
         if loop_n is None or len(loop_n) != len(me.loops):
             # (a wrong-length list crashes Blender inside normals_split_custom_set)
             me.normals_split_custom_set_from_vertices(nrm.tolist())
@@ -1204,11 +1353,31 @@ DRAFT = [False]     # a live drag (Face CVs): a coarser mesh, and crease corners
                     # normal (no kernel feet: ~90 ms on a body with curved faces); exact once it settles
 
 
-def _corner_normals(brep, pts, nrm, tris):
+def _face_labels(tris, n_raw, ids):
+    """The B-rep face of each triangle: the kernel's own label for its
+    triangles (ids, the first n_raw), a neighbour's for the crack fills after
+    them (a triangle sharing a vertex); -1 where none is known. None without ids."""
+    if ids is None or not n_raw or len(ids) != n_raw or len(tris) < n_raw:
+        return None
+    L = np.full(len(tris), -1, np.int64)
+    L[:n_raw] = ids
+    if len(tris) > n_raw:
+        owner = {}
+        for t, f in zip(tris[:n_raw], ids.tolist()):
+            for v in t:
+                owner.setdefault(int(v), f)
+        for i in range(n_raw, len(tris)):
+            L[i] = next((owner[int(v)] for v in tris[i] if int(v) in owner), -1)
+    return L
+
+
+def _corner_normals(brep, pts, nrm, tris, labels=None):
     """Per-corner normals that keep B-rep creases sharp. The tessellator shares
     one vertex (with ONE averaged normal) between faces meeting at an edge, so
     a 90 degree cap rim would shade as if rounded. At such crease vertices each
-    triangle gets the exact normal of its own face. None = no creases."""
+    triangle gets the exact normal of its own face. None = no creases.
+    labels: each triangle's B-rep face (_face_labels; -1 unknown), found
+    by the nearest face to the triangle's middle where not given."""
     if brep.face_count() < 2 or not len(tris):
         return None
     P = np.asarray(pts, float)
@@ -1288,16 +1457,43 @@ def _corner_normals(brep, pts, nrm, tris):
         out[m] = np.repeat(tri_n[:, None, :], 3, axis=1)[m]
         return out.reshape(-1, 3).tolist()
     if all(len(t) == 3 for t in T):                 # the smooth corners at once, the crease ones below
-        out = np.asarray(nrm, float)[np.array(T, int)].reshape(-1, 3)
-        for k in np.nonzero(crease[np.array(T, int)].any(1))[0]:
-            t = T[k]
+        A = np.array(T, int)
+        out = np.asarray(nrm, float)[A].reshape(-1, 3)
+        if labels is not None and len(labels) != len(T):
+            labels = None
+        exact = {}                  # (vertex, face) -> its exact normal (unturned), None where not found
+
+        def normal(v, fi):
+            if (v, fi) not in exact:
+                exact[(v, fi)] = _face_normal(sm, faces, fi, surf_cache, flat_n, P[v])
+            return exact[(v, fi)]
+
+        def nearest_face(t):
             c = P[t].mean(axis=0)
             cand = np.nonzero(np.all((lo_all <= c) & (c <= hi_all), axis=1))[0]
             cand = cand if len(cand) else range(len(faces))
-            fi = int(cand[0]) if len(cand) == 1 else min(cand, key=lambda i: faces[i].closest_point(tuple(c))[1])
+            return int(cand[0]) if len(cand) == 1 else min(cand, key=lambda i: faces[i].closest_point(tuple(c))[1])
+
+        cos_across = np.cos(np.radians(40.0))
+        for k in np.nonzero(crease[A].any(1))[0].tolist():
+            t = T[k]
+            fi = int(labels[k]) if labels is not None else -1
+            if fi < 0:
+                fi = nearest_face(t)
+            near = None
             for j, v in enumerate(t):
-                if crease[v]:
-                    out[3 * k + j] = _crease_normal(sm, faces, fi, surf_cache, flat_n, P[v], tri_n[k])
+                if not crease[v]:
+                    continue
+                n = normal(v, fi)
+                if labels is not None and (n is None or abs(n @ tri_n[k]) < cos_across):
+                    # the kernel's face stands across this triangle (a sliver of it lying on the
+                    # neighbouring face): the face nearest its middle, if that fits it better
+                    near = nearest_face(t) if near is None else near
+                    if near != fi:
+                        n2 = normal(v, near)
+                        if n2 is not None and (n is None or abs(n2 @ tri_n[k]) > abs(n @ tri_n[k])):
+                            n = n2
+                out[3 * k + j] = tri_n[k] if n is None else (-n if n @ tri_n[k] < 0 else n)
         return out.tolist()
     loops = []
     for k, t in enumerate(T):
@@ -1476,8 +1672,9 @@ def _true_creases(brep, P, crease, band=0.01, m=7, bends=None):
     return out
 
 
-def _crease_normal(sm, faces, fi, surf_cache, flat_n, p, tri_n):
-    """The exact normal of face fi at point p (on a crease), turned like the triangle's."""
+def _face_normal(sm, faces, fi, surf_cache, flat_n, p):
+    """The exact unit normal of face fi at point p (on a crease), None where it
+    cannot be found (the caller turns it like its triangle)."""
     from .square import _foot
     f = faces[fi]
     s = surf_cache.setdefault(fi, f.surface())
@@ -1497,20 +1694,75 @@ def _crease_normal(sm, faces, fi, surf_cache, flat_n, p, tri_n):
                 uv = _foot(s, p, None)
             n = np.array(f.outward_normal_at_uv(*uv), float)
         n /= np.linalg.norm(n) or 1.0
-        return -n if n @ tri_n < 0 else n
+        return n
     except Exception:
-        return tri_n
+        return None
 
 
-def set_geometry(obj, geom, context=None):
+def set_geometry(obj, geom, context=None, mesh=None):
+    """mesh: as set_geometry_text's."""
     sm, _ = _k()
     obj[PROP_NATURAL] = 0 if isinstance(geom, sm.Brep) else 1
     brep = to_brep(geom)
     obj[PROP_BREP] = brep_to_text(brep)
+    _drop_rhino(obj)
     obj[PROP_REV] = _new_rev(obj)
     obj[PROP_DISP] = json.dumps(_display_data(brep))
     _cache[obj.session_uid] = (obj[PROP_REV], brep)
-    write_mesh(obj, brep, context)
+    if mesh is not None:
+        write_given_mesh(obj, *mesh)
+    else:
+        write_mesh(obj, brep, context)
+
+
+def fill_mesh(me, V, faces):
+    """Fill an empty mesh: vertices (n, 3), faces an (m, 4) int array (a triangle's 4th index -1) or a sequence
+    of 3 or 4 indices each. True when nothing is left for validate() to repair (it takes about a second on a
+    5-million-triangle mesh). 32-bit arrays, as the mesh stores them: Blender copies those in one go (64-bit
+    ones item by item)."""
+    V = np.asarray(V).reshape(-1, 3)
+    clean = False
+    if isinstance(faces, np.ndarray):
+        F = faces.astype(np.int32).reshape(len(faces), -1)
+        loops = F[F >= 0]
+        size = (F >= 0).sum(axis=1).astype(np.int32)
+        a, b, c = F[:, 0], F[:, 1], F[:, 2]
+        q = F[:, 3] if F.shape[1] == 4 else np.full(len(F), -1, np.int32)
+        # every index a vertex, no corner twice in a face
+        clean = bool(len(F) == 0 or (loops.min() >= 0 and loops.max() < len(V) and np.all(size >= 3)
+                                     and np.all((a != b) & (b != c) & (a != c))
+                                     and np.all((q < 0) | ((q != a) & (q != b) & (q != c)))))
+    else:
+        size = np.fromiter(map(len, faces), np.int32, len(faces))
+        loops = np.fromiter(itertools.chain.from_iterable(faces), np.int32, int(size.sum()))
+    me.vertices.add(len(V))
+    me.vertices.foreach_set("co", V.astype(np.float32).ravel())
+    me.loops.add(len(loops))
+    me.loops.foreach_set("vertex_index", loops)
+    me.polygons.add(len(size))
+    me.polygons.foreach_set("loop_start", (np.cumsum(size) - size).astype(np.int32))
+    me.update(calc_edges=True)
+    return clean
+
+
+def write_given_mesh(obj, V, N, F):
+    """The display mesh as given rather than the B-rep's tessellation: vertices (n, 3) in local space, their
+    normals (n, 3) or none, faces as fill_mesh takes them. Each B-rep face's mesh has its own vertices, so
+    edges between faces shade sharp, as in Rhino."""
+    me = obj.data
+    me.clear_geometry()
+    if not fill_mesh(me, V, F):
+        me.validate()
+    if len(N) and len(N) == len(me.vertices):
+        # free normals, one per vertex (Blender 4.5+ keeps them as this attribute): 0.04 ms a mesh, where
+        # normals_split_custom_set_from_vertices took 0.7 ms (an import of thousands of bodies: seconds)
+        a = me.attributes.get("custom_normal") or me.attributes.new("custom_normal", 'FLOAT_VECTOR', 'POINT')
+        a.data.foreach_set("vector", np.ascontiguousarray(N, np.float32).ravel())
+    else:
+        me.shade_smooth()
+    me.update()
+    from .pivot import remember
+    remember(obj)
 
 
 def new_object(context, name, geom, matrix=None):
@@ -1552,16 +1804,14 @@ def new_object_text(context, name, text, matrix=None):
 
 
 def display(obj):
-    rev = obj.get(PROP_REV, 0)
-    hit = _disp_cache.get(obj.session_uid)
-    if hit and hit[0] == rev:
-        return hit[1]
-    try:
-        d = json.loads(obj.get(PROP_DISP, "{}"))
-    except ValueError:
-        d = {}
-    _disp_cache[obj.session_uid] = (rev, d)
-    return d
+    """Edge polylines (refs E<i> index them), CV nets and shared edges of the B-rep, its body built first if it
+    waits to be (for drawing only, draw_display does not build it)."""
+    if is_unbuilt(obj) and not ensure_built(obj):
+        entry = _built(obj)
+        if entry[3] is None:
+            entry[3] = _display_data(entry[2])
+        return entry[3]
+    return draw_display(obj)
 
 
 def shared_edges(obj):

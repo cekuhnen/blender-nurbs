@@ -62,6 +62,45 @@ def _polylines(pl):
     return list(pl)
 
 
+_edge_pairs_cache = {}   # session_uid -> (rev, (m, 3) local line pairs of the object's edges)
+
+
+def _edge_pairs(obj, d):
+    """The object's edge polylines as one array of local line pairs (cached per revision): drawn each frame for
+    every visible NURBS object, so it must not go point by point (3,000 objects took 0.8 s a frame)."""
+    rev = obj.get(store.PROP_REV, 0)
+    hit = _edge_pairs_cache.get(obj.session_uid)
+    if hit and hit[0] == rev:
+        return hit[1]
+    segs = []
+    for pl in d.get("edges", []):
+        P = np.asarray(pl, float).reshape(-1, 3)
+        if len(P) > 1:
+            segs.append(np.repeat(P, 2, axis=0)[1:-1])
+    L = np.concatenate(segs) if segs else np.zeros((0, 3))
+    _edge_pairs_cache[obj.session_uid] = (rev, L)
+    return L
+
+
+_edge_world_cache = {}   # session_uid -> ((rev, matrix bytes), world line pairs, chord pull size)
+
+
+def _edge_world(obj, d):
+    """(world line pairs, bounding box diagonal) of the object's edges, cached while it neither changes nor moves
+    (orbiting the view leaves both alone: only the pull toward the viewer is per frame)."""
+    M = np.array(obj.matrix_world, float)
+    key = (obj.get(store.PROP_REV, 0), M.tobytes())
+    hit = _edge_world_cache.get(obj.session_uid)
+    if hit and hit[0] == key:
+        return hit[1], hit[2]
+    L = _edge_pairs(obj, d)
+    W = L @ M[:3, :3].T + M[:3, 3]
+    corners = np.array(obj.bound_box, float) @ M[:3, :3].T + M[:3, 3]
+    diag = float(np.linalg.norm(np.ptp(corners, axis=0))) or 1.0
+    _edge_world_cache[obj.session_uid] = (key, W, diag)
+    return W, diag
+
+
 def _lines_from_polylines(polys, M, bias=None):
     """World-space line pairs; `bias` = (eye, view_dir, amount) pulls every point
     toward the viewer (see _edge_bias)."""
@@ -97,11 +136,9 @@ def _edge_bias(ctx, obj, chord):
     rv3d = ctx.region_data
     if rv3d is None:
         return None
-    M = obj.matrix_world
-    corners = [M @ Vector(c) for c in obj.bound_box]
-    lo = Vector([min(c[i] for c in corners) for i in range(3)])
-    hi = Vector([max(c[i] for c in corners) for i in range(3)])
-    amount = 1.5 * chord * ((hi - lo).length or 1.0) + 1e-5
+    M = np.array(obj.matrix_world, float)
+    corners = np.array(obj.bound_box, float) @ M[:3, :3].T + M[:3, 3]
+    amount = 1.5 * chord * (float(np.linalg.norm(np.ptp(corners, axis=0))) or 1.0) + 1e-5
     region = ctx.region
     h = max(region.height, 1) if region is not None else 1000
     # one pixel's world size: 2 / (winmat[1][1] * height), times the distance in perspective
@@ -112,19 +149,38 @@ def _edge_bias(ctx, obj, chord):
     return None, (vinv.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized(), amount, px
 
 
+def _edge_bias_view(ctx):
+    """(eye, view_dir, px) of _edge_bias: its part that is the same for every object this frame; None without
+    a 3D view."""
+    rv3d = ctx.region_data
+    if rv3d is None:
+        return None
+    region = ctx.region
+    h = max(region.height, 1) if region is not None else 1000
+    px = EDGE_PULL_PX * 2.0 / (max(abs(rv3d.window_matrix[1][1]), 1e-12) * h)
+    vinv = rv3d.view_matrix.inverted()
+    if rv3d.is_perspective:
+        return vinv.translation.copy(), None, px
+    return None, (vinv.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized(), px
+
+
 def pull_toward_viewer(W, bias):
     """World points W (n, 3) pulled toward the viewer by `bias` (from
     _edge_bias): along each point's own view ray, so it stays where it is on
     screen, by max(chord pull, pixel pull at that depth)."""
-    W = np.asarray(W, np.float64).reshape(-1, 3)
+    # (single precision, as the GPU draws them: every visible body's edges go through here each frame)
+    W = np.asarray(W, np.float32).reshape(-1, 3)
     if bias is None:
         return W
     eye, vdir, amount, px = bias
+    if not np.isscalar(amount):                   # one chord pull per point (several objects at once)
+        amount = np.asarray(amount, np.float32).reshape(-1)
     if eye is not None:
-        D = np.asarray(eye, np.float64) - W
-        ln = np.linalg.norm(D, axis=1, keepdims=True)
-        return W + D / np.where(ln > 0, ln, 1.0) * np.maximum(amount, px * ln)
-    return W + np.asarray(vdir, np.float64) * max(amount, px)
+        D = np.asarray(eye, np.float32) - W
+        ln = np.sqrt(np.einsum("ij,ij->i", D, D))
+        s = np.maximum(amount, np.float32(px) * ln) / np.where(ln > 0, ln, np.float32(1.0))
+        return W + D * s[:, None]
+    return W + np.asarray(vdir, np.float32) * np.maximum(amount, px).reshape(-1, 1)
 
 
 def _pos(coords):
@@ -212,8 +268,8 @@ def topology(obj):
     try:
         from .kernel import load as _load
         ext = _load().blender_ext
-        brep = store.get_brep(obj)
-        if brep.face_count() == 1:
+        brep = store.live_brep(obj)        # (None: a large body not built yet)
+        if brep is not None and brep.face_count() == 1:
             surf = brep.faces()[0].surface()
             d = ext.surface_cvs(surf)
             nu, nv, P = d["count_u"], d["count_v"], [tuple(p) for p in d["points"]]
@@ -560,23 +616,46 @@ def _draw_overlays():
     _draw_merge_devmap(ctx)
     chord = store.tess_settings(ctx)[0]
     curves = []
+    nurbs = []
+    # every object's edges in a few draw calls, one per (colour, width): world lines cached per object, pulled
+    # toward the viewer all at once (point by point and object by object, 3,000 objects took 0.8 s a frame)
+    edge_lines = {}                         # (colour, width) -> ([world line pairs], [their chord pulls])
+    view = _edge_bias_view(ctx) if show_edges else None
+    from . import sections as _sx
+    from . import subsel as _ss
     for obj in ctx.visible_objects:
         if obj.type == 'CURVE':
             curves.append(obj)
             continue
         if not store.is_nurbs(obj):
             continue
-        d = store.display(obj)
+        nurbs.append(obj)
+        if show_edges:
+            W, diag = _edge_world(obj, store.draw_display(obj))   # (an unbuilt body: Rhino's edges, not built)
+            if not len(W):
+                continue
+            sel = obj.select_get()
+            hot = sel and not _ss.get(obj)[1]      # a body with picked faces / edges: only those light up
+            planes = _sx.clip_planes(obj)
+            if planes:                        # (a section clips it: pulled and cut on its own)
+                W = pull_toward_viewer(W, _edge_bias(ctx, obj, chord))
+                W = _sx.keep_segments([Vector(p) for p in W], planes)
+                W = np.array([tuple(p) for p in W], float).reshape(-1, 3)
+            parts = edge_lines.setdefault((COL_EDGE_SEL if hot else COL_EDGE, 2.0 if sel else 1.5, bool(planes)),
+                                          ([], []))
+            parts[0].append(W)
+            parts[1].append(np.full(len(W), 1.5 * chord * diag + 1e-5))
+    for (col, width, pulled), (Ws, pulls) in edge_lines.items():
+        W = np.concatenate(Ws)
+        if view is not None and not pulled:
+            eye, vdir, px = view
+            W = pull_toward_viewer(W, (eye, vdir, np.concatenate(pulls), px))
+        _draw_lines(W, col, width)
+    for obj in nurbs:
+        d = store.draw_display(obj)
         M = obj.matrix_world
         sel = obj.select_get()
-        if show_edges:
-            from . import sections as _sx
-            from . import subsel as _ss
-            hot = sel and not _ss.get(obj)[1]      # a body with picked faces / edges: only those light up
-            _draw_lines(_sx.keep_segments(_lines_from_polylines(d.get("edges", []), M, _edge_bias(ctx, obj, chord)),
-                                          _sx.clip_planes(obj)),
-                        COL_EDGE_SEL if hot else COL_EDGE, 2.0 if sel else 1.5)
-        if show_spans:
+        if show_spans and not store.is_unbuilt(obj):
             S = span_lines(obj)
             if len(S):
                 _draw_lines(_world_biased(S, M, _edge_bias(ctx, obj, chord)),
@@ -672,7 +751,7 @@ def _draw_overlays():
     if (show_edges and act is not None and act.name == ghost["name"] and store.is_nurbs(act)
             and act.hide_get()):
         gpu.state.depth_test_set('NONE')
-        _draw_lines(_lines_from_polylines(store.display(act).get("edges", []), act.matrix_world),
+        _draw_lines(_lines_from_polylines(store.draw_display(act).get("edges", []), act.matrix_world),
                     COL_GHOST, 2.5)
 
     # pick highlights (world-space polylines)

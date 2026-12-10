@@ -257,7 +257,7 @@ def _run(op, objects, out_keys, timeout, persistent, params):
             if isinstance(obj, tuple):          # (brep text, xform dict): an intermediate result
                 text, xf = obj
             else:
-                text, xf = obj[store.PROP_BREP], xform(obj)
+                text, xf = store.brep_text(obj), xform(obj)
             with open(path, "w", newline="\n") as f:      # the same bytes on Windows (no \r added)
                 f.write(text)
             job["breps"][key] = path

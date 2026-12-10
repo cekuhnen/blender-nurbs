@@ -92,33 +92,69 @@ def _decode_inputs(text):
 # Pick candidates (curve splines and NURBS surface boundaries)
 # --------------------------------------------------------------------------
 
-def _pick_candidates(context, allow_edges=True):
+STAND_IN = "?"   # a pick candidate standing in for a body not built yet (its box): built when the cursor nears it
+
+
+def _object_candidates(obj, allow_edges=True):
+    cands = []
+    try:
+        if obj.type == 'CURVE':
+            for i, sp in enumerate(obj.data.splines):
+                c = geom.spline_to_kernel_curve(sp, geom.world_matrix(obj))
+                pts = [Vector(p) for p in geom.sample_curve(c, 48)]
+                cands.append((obj, f"S{i}", pts))
+        elif allow_edges and store.is_nurbs(obj) and not store.is_natural(obj):
+            # trimmed / multi-face: the real B-rep edges (G0 inputs)
+            M = geom.world_matrix(obj)
+            for i, poly in enumerate(store.display(obj).get("edges", [])):
+                pts = [M @ Vector(p) for p in poly]
+                if len(pts) > 1 and sum((pts[k + 1] - pts[k]).length for k in range(len(pts) - 1)) > 1e-6:
+                    cands.append((obj, f"E{i}", pts))
+        elif allow_edges and store.is_nurbs(obj):
+            surf = store.get_surfaces(obj)[0]
+            M = geom.world_matrix(obj)
+            for which in ("U0", "U1", "V0", "V1"):
+                pts = [M @ Vector(p) for p in geom.boundary_points(surf, which, 48, corners=True)]
+                if (pts[0] - pts[len(pts) // 2]).length + (pts[-1] - pts[len(pts) // 2]).length < 1e-6:
+                    continue  # degenerate edge (pole of a revolve, cone tip...)
+                cands.append((obj, which, pts))
+    except Exception as exc:  # unusable input, skip it
+        print("NURBS pick: skipping", obj.name, exc)
+    return cands
+
+
+def _pick_candidates(context, allow_edges=True, stand_ins=False):
+    """(object, ref, world points) of every curve and NURBS edge in view. stand_ins (pickers that only look
+    under the mouse): a body not built yet comes as one stand-in instead of its edges, and is built when the
+    cursor comes near it (_near_candidates), so picking builds only the bodies it is used on; one larger than
+    store.LIVE_MAX_EDGES is left out (Build Exact Body in the sidebar)."""
     cands = []
     for obj in context.visible_objects:
-        try:
-            if obj.type == 'CURVE':
-                for i, sp in enumerate(obj.data.splines):
-                    c = geom.spline_to_kernel_curve(sp, geom.world_matrix(obj))
-                    pts = [Vector(p) for p in geom.sample_curve(c, 48)]
-                    cands.append((obj, f"S{i}", pts))
-            elif allow_edges and store.is_nurbs(obj) and not store.is_natural(obj):
-                # trimmed / multi-face: the real B-rep edges (G0 inputs)
-                M = geom.world_matrix(obj)
-                for i, poly in enumerate(store.display(obj).get("edges", [])):
-                    pts = [M @ Vector(p) for p in poly]
-                    if len(pts) > 1 and sum((pts[k + 1] - pts[k]).length for k in range(len(pts) - 1)) > 1e-6:
-                        cands.append((obj, f"E{i}", pts))
-            elif allow_edges and store.is_nurbs(obj):
-                surf = store.get_surfaces(obj)[0]
-                M = geom.world_matrix(obj)
-                for which in ("U0", "U1", "V0", "V1"):
-                    pts = [M @ Vector(p) for p in geom.boundary_points(surf, which, 48, corners=True)]
-                    if (pts[0] - pts[len(pts) // 2]).length + (pts[-1] - pts[len(pts) // 2]).length < 1e-6:
-                        continue  # degenerate edge (pole of a revolve, cone tip...)
-                    cands.append((obj, which, pts))
-        except Exception as exc:  # unusable input, skip it
-            print("NURBS pick: skipping", obj.name, exc)
+        if stand_ins and allow_edges and store.is_unbuilt(obj):
+            if store.unbuilt_info(obj).get("edges", 0) <= store.LIVE_MAX_EDGES:
+                cands.append((obj, STAND_IN, [obj.matrix_world @ Vector(c) for c in obj.bound_box]))
+            continue
+        cands += _object_candidates(obj, allow_edges)
     return cands
+
+
+def _build_stand_ins(context, mouse, cands, max_px):
+    """Build the bodies whose stand-in's box is near the mouse, and put their candidates in its place (cands is
+    changed in place)."""
+    region, rv3d = context.region, context.region_data
+    for c in [c for c in cands if c[1] == STAND_IN]:
+        Q = [q for q in (view3d_utils.location_3d_to_region_2d(region, rv3d, p) for p in c[2]) if q is not None]
+        if not Q:
+            continue
+        xs, ys = [q.x for q in Q], [q.y for q in Q]
+        if min(xs) - max_px <= mouse.x <= max(xs) + max_px and min(ys) - max_px <= mouse.y <= max(ys) + max_px:
+            cands.remove(c)
+            try:
+                store.ensure_built(c[0])
+            except Exception as exc:
+                print("NURBS pick: could not build", c[0].name, exc)
+                continue
+            cands.extend(_object_candidates(c[0], True))
 
 
 def _object_under_mouse(context, mouse):
@@ -138,8 +174,11 @@ def _near_candidates(context, event, cands, max_px=18.0, tie_px=4.0):
     edge on its source edge, a surface edge on its input curve) are ties."""
     region, rv3d = context.region, context.region_data
     mouse = Vector((event.mouse_region_x, event.mouse_region_y))
+    _build_stand_ins(context, mouse, cands, max_px)
     scored = []
     for c in cands:
+        if c[1] == STAND_IN:
+            continue
         best = None
         prev = None
         for p in c[2]:
@@ -284,7 +323,7 @@ class PickMixin:
         return [cand]
 
     def pick_candidates(self, context):
-        return _pick_candidates(context, self.allow_edges)
+        return _pick_candidates(context, self.allow_edges, stand_ins=True)
 
     def pick_miss(self, context, event):
         """A candidate (obj, ref, points) for a click that hit no curve or
@@ -1993,7 +2032,7 @@ class NPROTO_OT_revolve(SolidBody, ValueDrag, AskValue, _CurveTool, bpy.types.Op
     # -- A: pick the axis (a line, an open curve, a straight edge) ------------
     def _start_axis_pick(self, context):
         # a selected curve may be the axis too (select the profile and the line, then A)
-        self._axis_cands = [c for c in _pick_candidates(context)
+        self._axis_cands = [c for c in _pick_candidates(context, stand_ins=True)
                             if np.linalg.norm(np.asarray(c[2][-1]) - np.asarray(c[2][0])) > 1e-9]
         self._axis_hover = None
         self._picking_axis = True

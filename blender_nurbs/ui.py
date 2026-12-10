@@ -194,7 +194,7 @@ class NprotoSettings(bpy.types.PropertyGroup):
                     "times quicker); it is built G2 when the cage leaves Edit Mode (or has been still a moment, when "
                     "it is not edited in Edit Mode), and before saving")
     scan_object: PointerProperty(
-        name="Scan", type=bpy.types.Object, poll=lambda s, o: o.type == 'MESH' and "nproto_brep" not in o,
+        name="Scan", type=bpy.types.Object, poll=lambda s, o: o.type == 'MESH' and not store.is_nurbs(o),
         update=lambda s, c: _redraw_views(c),
         description="The scan mesh that Scan Deviation measures against and Fit Cage to Scan fits to")
     show_tree: BoolProperty(name="Construction Tree", default=True,
@@ -629,8 +629,9 @@ class VIEW3D_PT_nproto_active(_SidePanel, bpy.types.Panel):
         if obj is None:
             return False
         from . import feature_ui as _fui
+        from . import instancer as _inst
         return (store.is_nurbs(obj) or (obj.type == 'CURVE' and len(obj.data.splines) > 0)
-                or _fui.shows_feature(obj, context))
+                or _fui.shows_feature(obj, context) or _inst.is_instancer(obj))
 
     def draw(self, context):
         lay = self.layout
@@ -661,7 +662,17 @@ class VIEW3D_PT_nproto_active(_SidePanel, bpy.types.Panel):
         if obj is not None and obj.type == 'CURVE':
             from .curvetools import draw_curve_info
             draw_curve_info(lay, context, obj)
-        if store.is_nurbs(obj):
+        from . import instancer as _inst
+        if _inst.is_instancer(obj):
+            _inst.draw_panel(lay, obj)
+        if store.is_unbuilt(obj):
+            # imported from a .3dm, showing Rhino's mesh: built when a tool needs it (not for this panel)
+            box = lay.box()
+            info = store.unbuilt_info(obj)
+            box.label(text=f"{obj.name}: {info.get('faces', 0):,} face(s), {info.get('edges', 0):,} edge(s)")
+            box.label(text="Rhino body, not built yet", icon='INFO')
+            box.operator("nproto.build_exact_bodies", icon='MESH_ICOSPHERE')
+        elif store.is_nurbs(obj):
             box = lay.box()
             brep = store.get_brep(obj)
             box.label(text=f"{obj.name}: {brep.face_count()} face(s), {brep.edge_count()} edge(s)")

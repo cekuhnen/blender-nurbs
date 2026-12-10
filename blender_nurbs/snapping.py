@@ -1527,9 +1527,11 @@ def unregister():
 
 
 def is_plain_mesh(obj):
-    """A mesh object that is not a NURBS surface (those snap exactly, above) nor a CV cage."""
+    """A mesh object that is not a NURBS surface (those snap exactly, above), a CV cage, nor a block
+    instancer (its vertices are only where its instances sit; instances don't snap, as empties' don't)."""
     from .cvs import is_cage
-    return obj.type == 'MESH' and not store.is_nurbs(obj) and not is_cage(obj)
+    from .instancer import is_instancer
+    return obj.type == 'MESH' and not store.is_nurbs(obj) and not is_cage(obj) and not is_instancer(obj)
 
 
 def collect(objs, cvs_shown=lambda o: False, mesh_elements=None):
@@ -1546,6 +1548,8 @@ def collect(objs, cvs_shown=lambda o: False, mesh_elements=None):
         try:
             if o.type == 'CURVE':
                 add_curve(T, o)
+            elif store.is_unbuilt(o):
+                T.mesh(MeshTarget(o))           # not built for snapping: Rhino's mesh snaps as a plain mesh does
             elif store.is_nurbs(o):
                 add_brep(T, o, cvs_shown(o))
                 T.surface(SurfaceTarget(o))

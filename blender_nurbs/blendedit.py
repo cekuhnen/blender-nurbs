@@ -56,7 +56,7 @@ def _inputs_key(h):
         parts.append(src.name)
         parts.append(np.round(np.array(geom.world_matrix(src), float), 10).tobytes().hex())
         if store.is_nurbs(src):
-            parts.append(str(hash(str(src.get(store.PROP_BREP, "")))))
+            parts.append(str(hash(store.brep_key(src))))
         elif src.type == 'CURVE':
             parts.append(str(_curve_key(src)))
     return "|".join(parts)

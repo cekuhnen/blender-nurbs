@@ -22,8 +22,11 @@
 #include <SmFaceuse.h>
 #include <SmEdgeuse.h>
 #include <SmEdge.h>
+#include <SmLoop.h>
+#include <SmLoopuse.h>
 #include <SmTrimmingTools.h>
 #include <SmVertex.h>
+#include <SmPoly.h>
 #include <SmFeatureExecutive.h>
 #include <SmExtent1d.h>
 #include <algorithm>
@@ -32,7 +35,11 @@
 #include <chrono>
 #include <memory>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
+#include <sstream>
+#include <string>
+#include <SmDatabaseIO.h>
 
 // Sparse linear algebra for the add-on's solvers (SubD to BREP): Eigen's
 // sparse LDL^T with its fill-reducing ordering. Only Eigen's MPL2 code is used.
@@ -120,6 +127,26 @@ SmBSplineCurve* as_bspline_curve(SmCurve* c)
     if (!b)
         throw std::invalid_argument("curve is not a B-spline curve");
     return b;
+}
+
+// Degree, control polygon, weights and full knot vector of a B-spline curve.
+py::dict bspline_curve_dict(SmBSplineCurve* b)
+{
+    SmTArray<SmPoint3d> pts;
+    SmTArray<double> w;
+    CHECK_STATUS(b->GetControlPolygon(pts, w));
+    SmTArray<double> k;
+    SmTArray<ULONG> mlt;
+    CHECK_STATUS(b->GetKnots(k, &mlt));
+    py::list p, wl;
+    for (ULONG i = 0; i < pts.GetSize(); ++i) p.append(point_to_tuple(pts[i]));
+    for (ULONG i = 0; i < w.GetSize(); ++i) wl.append(w[i]);
+    py::dict d;
+    d["degree"] = b->GetDegree();
+    d["points"] = p;
+    d["weights"] = wl;
+    d["knots"] = expand_knots(k, mlt);
+    return d;
 }
 
 // The quasi-definite system K = [[M, C^T], [C, -delta s I]] (s: M's mean diagonal), factorised once and
@@ -275,9 +302,59 @@ private:
 
 } // namespace
 
+void bind_3dm(py::module_& ext);   // Sm3dm.cpp: Rhino .3dm files (openNURBS)
+
 void bind_usd(py::module_& m)
 {
     py::module_ ext = m.def_submodule("blender_ext", "Extra kernel access for the Blender add-on.");
+    bind_3dm(ext);
+
+    ext.def("poly_face_ids",
+        [](SmPolyBrep& pb, SmBrep& brep) {
+            // The B-rep face (index into brep.faces()) each polygon of
+            // pb.to_numpy_arrays() came from, in that stream's order: the same
+            // walk, skipping the same polygons (no loop, no edges, a vertex not
+            // in the mesh); -1 where the polygon's face is not one of brep's.
+            SmTArray<SmFace*> faces;
+            brep.GetFaces(faces);
+            std::unordered_map<const SmTopology*, int32_t> index;
+            index.reserve(faces.GetSize());
+            for (ULONG i = 0; i < faces.GetSize(); ++i)
+                index[faces[i]] = static_cast<int32_t>(i);
+            SmTArray<SmPolyVertex*> verts;
+            SmTArray<SmPolyFace*> polys;
+            pb.GetPolyVertices(verts);
+            pb.GetPolyFaces(polys);
+            std::unordered_map<const SmPolyVertex*, char> known;
+            known.reserve(verts.GetSize());
+            for (ULONG i = 0; i < verts.GetSize(); ++i)
+                known[verts[i]] = 1;
+            std::vector<int32_t> out;
+            out.reserve(polys.GetSize());
+            for (ULONG i = 0; i < polys.GetSize(); ++i)
+            {
+                SmPolyFace* pf = polys[i];
+                SmPolyLoop* loop = pf->GetOuterPolyLoop();
+                if (!loop)
+                    continue;
+                SmTArray<SmPolyEdge*> edges;
+                loop->GetPolyEdges(edges);
+                if (edges.GetSize() == 0)
+                    continue;
+                bool bad = false;
+                for (ULONG j = 0; j < edges.GetSize() && !bad; ++j)
+                    bad = known.find(edges[j]->GetStartPolyVertex()) == known.end();
+                if (bad)
+                    continue;
+                const auto it = index.find(pf->GetOriginalFace());
+                out.push_back(it == index.end() ? -1 : it->second);
+            }
+            py::array_t<int32_t> a(static_cast<py::ssize_t>(out.size()));
+            std::copy(out.begin(), out.end(), a.mutable_data());
+            return a;
+        },
+        py::arg("poly_brep"), py::arg("brep"),
+        "Index into brep.faces() of the face each polygon of poly_brep.to_numpy_arrays() came from (-1: none).");
 
     ext.def("surface_from_cvs",
         [](ULONG degree_u, ULONG degree_v, std::vector<py::tuple>& points,
@@ -404,6 +481,79 @@ void bind_usd(py::module_& m)
         },
         py::return_value_policy::reference, py::arg("filename"),
         "Read a native ASCII Brep file keeping every B-spline as written (no analytic conversion).");
+
+    // The two below are write_to_file(ascii) and read_brep_exact without the file: the same text, in
+    // memory. Each object's B-rep is stored as this text, and a temporary file per object cost about
+    // 10 ms on Windows (importing a .3dm with thousands of bodies spent a minute on it).
+    ext.def("brep_text",
+        [](SmBrep* brep) {
+            const SmContext* ctx = brep->GetContext();
+            SmBrepData* data = new (*ctx) SmBrepData(FALSE, SM_DS_SMLIB);
+            SmObjDelete cleanup(data);
+            SmTArray<SmAttribute*> attrs;
+            CHECK_STATUS(data->FromBrep(*brep, attrs));
+            std::ostringstream os;
+            os.setf(std::ios::fixed);        // as SmDatabaseIOFile opens an ASCII file
+            os.precision(16);
+            SmDatabaseIO db(SM_ASCII, &os);
+            CHECK_STATUS(db.BeginWriting());
+            os << "Version " << SM_CURRENT_DATABASE_VERSION << "\n";
+            os << "Healer Version " << SM_HEALER_VERSION << "\n";
+            SmTArray<SmAttribute*> all;
+            SmMapTypeToType<SmAttribute*, ULONG> amap;
+            CHECK_STATUS(data->WriteToDB(*ctx, SM_CURRENT_DATABASE_VERSION, all, amap, db, FALSE,
+                                         SmApproxTol3d(0.0), FALSE));
+            CHECK_STATUS(db.EndWriting());
+            return os.str();
+        },
+        py::arg("brep"), "The Brep as native ASCII text (what write_to_file(ascii=True) writes), in memory.");
+
+    ext.def("brep_from_text",
+        [](const std::string& text) {
+            SmContext* ctx = SmApiGetOrCreateContext();
+            std::istringstream is(text);
+            SmDatabaseIO db(SM_ASCII, &is);
+            CHECK_STATUS(db.BeginReading());
+            ULONG version = 30, healer = 0;           // (as SmBrepData::ReadFromFile reads the header)
+            char c = (char)is.get();
+            if (c == 10)
+                c = (char)is.get();
+            is.unget();
+            if (c == 'V')
+            {
+                std::string word;
+                is >> word >> version;
+                is.ignore(256, '\n');
+                if (version > 41)
+                {
+                    is >> word >> word >> healer;
+                    is.ignore(256, '\n');
+                }
+            }
+            db.SetVersionNum(version);
+            SmTArray<SmAttribute*> attrs;
+            SmBrepData* data = nullptr;
+            SmStatus st = SmBrepData::ReadFromDB(*ctx, version, attrs, data, db, FALSE);
+            if (st != SM_SUCCESS || data == nullptr)
+            {
+                delete data;
+                SmPyRaise(st != SM_SUCCESS ? st : SM_ERR, "SmBrepData::ReadFromDB", __FILE__, __LINE__);
+            }
+            data->SetHealerVersion(healer);
+            db.EndReading();
+            SmBrep* brep = new (*ctx) SmBrep();
+            SmTArray<SmAttribute*> battrs;
+            st = brep->MakeTopologyFromData(data, battrs, FALSE, FALSE, TRUE);   // (as read_brep_exact)
+            delete data;
+            if (st != SM_SUCCESS)
+            {
+                delete brep;
+                SmPyRaise(st, "SmBrep::MakeTopologyFromData", __FILE__, __LINE__);
+            }
+            return brep;
+        },
+        py::return_value_policy::reference, py::arg("text"),
+        "read_brep_exact of native ASCII text in memory (no analytic conversion).");
 
     ext.def("brep_from_surface",
         [](SmSurface* s) {
@@ -576,6 +726,163 @@ void bind_usd(py::module_& m)
         py::arg("fit_tolerance"), py::arg("brep_tolerance") = 0.01,
         "Trim (copies of) a surface with 3D curve loops, UV trim curves within fit_tolerance. "
         "The surface and curves passed in are left as they are.");
+
+    ext.def("uv_curve_from_cvs",
+        [](ULONG degree, std::vector<py::tuple>& points, std::vector<double>& knots, py::object weights) {
+            // A 2D B-spline (a UV trim curve in a surface's parameter space).
+            SmTArray<SmPoint3d> pts;
+            for (auto& t : points)
+                pts.Add(SmPoint3d(t[0].cast<double>(), t[1].cast<double>(), 0.0));
+            SmTArray<double> k;
+            SmTArray<ULONG> mlt;
+            split_knots(knots, k, mlt);
+            SmTArray<double> w;
+            const SmTArray<double>* pw = nullptr;
+            if (!weights.is_none())
+            {
+                for (auto x : weights.cast<std::vector<double>>()) w.Add(x);
+                pw = &w;
+            }
+            SmBSplineCurve* r = nullptr;
+            CHECK_STATUS(SmBSplineCurve::CreateCanonical(*SmApiGetOrCreateContext(), 2, degree, pts,
+                SM_CF_UNSPECIFIED, mlt, k, SM_KT_UNSPECIFIED, pw, nullptr, r));
+            return static_cast<SmCurve*>(r);
+        },
+        py::return_value_policy::reference,
+        py::arg("degree"), py::arg("points"), py::arg("knots"), py::arg("weights") = py::none(),
+        "Create a 2D (UV) B-spline curve from (u, v) CVs and a full (clamped) knot vector.");
+
+    ext.def("trim_surface_with_uv_curves",
+        [](SmSurface* srf, std::vector<unsigned long>& curveLoops, std::vector<SmCurve*>& curves,
+           double tolerance, double brepTolerance, bool oriented) {
+            // A trimmed face from (copies of) a surface and loops of UV curves in
+            // its parameter space: the first loop is the outer one, and with
+            // oriented the loops already run counter-clockwise (outer) and
+            // clockwise (inner) round the surface's normal. The edges are lifted
+            // from the UV curves, so the trims stay exactly as given (a .3dm
+            // face keeps Rhino's own trim curves).
+            if (srf == nullptr || tolerance <= 0.0)
+                throw std::invalid_argument("need a surface and a positive tolerance");
+            const SmContext& ctx = *SmApiGetOrCreateContext();
+            SmTArray<ULONG> loops;
+            for (auto v : curveLoops) loops.Add(v);
+            SmTArray<SmBSplineCurve*> carr;
+            SmTArray<SmOrientType> orients;
+            SmTArray<SmPoint3d> loopPoints;
+            SmSurface* srfCopy = nullptr;
+            SmStatus st = srf->Copy(ctx, srfCopy);
+            for (auto* c : curves)
+            {
+                SmCurve* cc = nullptr;
+                if (st == SM_SUCCESS)
+                    st = c == nullptr ? SM_ERR_INVALID_INPUT : c->Copy(ctx, cc);
+                auto* bc = dynamic_cast<SmBSplineCurve*>(cc);
+                if (cc != nullptr && bc == nullptr)
+                {
+                    delete cc;
+                    st = SM_ERR_INVALID_INPUT;
+                }
+                if (bc != nullptr) { carr.Add(bc); orients.Add(SM_OT_SAME); }
+            }
+            if (st != SM_SUCCESS || srfCopy == nullptr)
+            {
+                delete srfCopy;
+                for (ULONG i = 0; i < carr.GetSize(); ++i) delete carr[i];
+                throw std::runtime_error("could not copy the surface or a UV curve (UV curves must be B-splines)");
+            }
+            SmExtent2d domain = srfCopy->GetNaturalUVDomain();
+            SmBrep* r = nullptr;
+            CHECK_STATUS(SmTrimmingTools::TrimSurfaceWithParameterSpaceCurves(
+                ctx, tolerance, loops, carr, orients, loopPoints, srfCopy, domain,
+                SM_OT_SAME, TRUE, oriented ? TRUE : FALSE, r));
+            if (r != nullptr && brepTolerance > 0.0)
+                r->SetTolerance(brepTolerance);
+            return r;
+        },
+        py::return_value_policy::reference, py::arg("surface"), py::arg("curve_loops"), py::arg("curves"),
+        py::arg("tolerance"), py::arg("brep_tolerance") = 0.01, py::arg("oriented") = true,
+        "Trim (copies of) a surface with loops of UV curves (curve_loops: curves per loop, outer first). "
+        "The surface and curves passed in are left as they are.");
+
+    ext.def("face_trim_loops",
+        [](SmBrep* brep, SmFace* face) {
+            // The face's loops as its upward faceuse runs them, each edge use with
+            // its edge and vertices (indices into brep.edges() / brep.vertices()),
+            // its direction along the edge, and its UV trim curve -- which runs
+            // the way the edge's 3D curve does (made now if the face has none).
+            if (brep == nullptr || face == nullptr || face->GetBrep() != brep)
+                throw std::invalid_argument("face does not belong to this brep");
+            SmTArray<SmEdge*> edges;
+            brep->GetEdges(edges);
+            std::unordered_map<const SmEdge*, long> eidx;
+            for (ULONG i = 0; i < edges.GetSize(); ++i) eidx[edges[i]] = (long)i;
+            SmTArray<SmVertex*> verts;
+            brep->GetVertices(verts);
+            std::unordered_map<const SmVertex*, long> vidx;
+            for (ULONG i = 0; i < verts.GetSize(); ++i) vidx[verts[i]] = (long)i;
+            auto vi = [&](const SmVertex* v) { auto it = vidx.find(v); return it == vidx.end() ? -1L : it->second; };
+
+            SmFaceuse* fu = face->GetUpwardFaceuse();
+            if (fu == nullptr)
+                throw std::runtime_error("face has no faceuse");
+            SmTArray<SmLoop*> loops;
+            face->GetLoops(loops);
+            py::list out;
+            for (ULONG li = 0; li < loops.GetSize(); ++li)
+            {
+                SmLoopuse* lu = loops[li]->GetLoopuse();
+                if (lu != nullptr && lu->GetFaceuse() != fu)
+                    lu = lu->GetOtherLoopuse();
+                if (lu == nullptr)
+                    continue;
+                py::dict L;
+                L["outer"] = (bool)loops[li]->IsOuterLoop();
+                py::list uses;
+                if (lu->IsEdgeLoopuse())
+                {
+                    auto* first = static_cast<SmEdgeuse*>(lu->GetEUorVU());
+                    SmEdgeuse* eu = first;
+                    long guard = 0;
+                    while (eu != nullptr)
+                    {
+                        py::dict u;
+                        SmEdge* e = eu->GetEdge();
+                        auto it = eidx.find(e);
+                        u["edge"] = it == eidx.end() ? -1L : it->second;
+                        u["same"] = eu->GetOrientation() == SM_OT_SAME;
+                        SmVertex* v0 = nullptr;
+                        SmVertex* v1 = nullptr;
+                        if (e != nullptr)
+                            e->GetVertices(v0, v1);
+                        u["v0"] = vi(v0);
+                        u["v1"] = vi(v1);
+                        SmBSplineCurve* uv = eu->GetUVTrimCurve();
+                        if (uv == nullptr)
+                        {
+                            SmBSplineCurve* made = nullptr;
+                            if (eu->GetOrCreateUVTrimCurve(made) == SM_SUCCESS)
+                                uv = eu->GetUVTrimCurve() ? eu->GetUVTrimCurve() : made;
+                        }
+                        u["uv"] = uv != nullptr ? py::object(bspline_curve_dict(uv)) : py::object(py::none());
+                        uses.append(u);
+                        eu = eu->GetCCWEdgeuse();
+                        if (eu == first || ++guard > 1000000)
+                            break;
+                    }
+                }
+                else
+                {
+                    SmTArray<SmVertex*> lv;
+                    lu->GetVertices(lv);
+                    L["vertex"] = lv.GetSize() > 0 ? vi(lv[0]) : -1L;
+                }
+                L["uses"] = uses;
+                out.append(L);
+            }
+            return out;
+        },
+        py::arg("brep"), py::arg("face"),
+        "Loops of a face with every edge use's edge, vertices, direction and UV trim curve.");
 
     ext.def("append_brep",
         [](SmBrep* dst, SmBrep* src) {

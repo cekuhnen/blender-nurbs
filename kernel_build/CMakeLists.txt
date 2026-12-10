@@ -23,7 +23,7 @@
 #   _nproto_kernel.cpython-313-x86_64-linux-gnu.so  Linux x64
 
 cmake_minimum_required(VERSION 3.20)
-project(blender_nurbs_kernel CXX)
+project(blender_nurbs_kernel C CXX)     # C: openNURBS's bundled zlib (and uuid on Linux)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -44,6 +44,7 @@ set(ROOT ${CMAKE_CURRENT_LIST_DIR}/..)
 set(USD_BREP ${ROOT}/third_party/usd-brep/source CACHE PATH "usd-brep/source")
 set(PYBIND11_INCLUDE ${ROOT}/third_party/pybind11_pkg/pybind11/include CACHE PATH "pybind11 headers")
 set(EIGEN_INCLUDE ${ROOT}/third_party/eigen CACHE PATH "Eigen 3.4 headers (sparse solvers for the add-on)")
+set(OPENNURBS ${ROOT}/third_party/opennurbs CACHE PATH "openNURBS 8.x sources (.3dm import / export)")
 set(ADDON_KERNEL_DIR ${ROOT}/blender_nurbs/kernel CACHE PATH "Where to copy the built module")
 
 # --- Python 3.13 (Blender 5.x): headers, extension suffix, and on Windows the
@@ -131,10 +132,50 @@ target_compile_definitions(smlib_static PUBLIC SM_API_EXPORTS)
 target_compile_options(smlib_static PRIVATE ${KERNEL_OPTS})
 target_link_libraries(smlib_static PUBLIC smlib_core)
 
-add_library(_omni_solid MODULE ${SMPY_SRC} ${CMAKE_CURRENT_LIST_DIR}/ext/SmPyBlenderExt.cpp)
+# --- openNURBS (.3dm files): its sources, bundled zlib and (Linux) uuid, compiled
+#     as rhino3dm does, into one static lib with hidden symbols. Hidden matters:
+#     Blender links its own zlib, and an openNURBS zlib symbol left visible has
+#     crashed Blender before (McNeel's import_3dm, inflate_fast vs openvdb).
+#     Only ext/Sm3dm.cpp includes opennurbs.h; it never sees SMLib's headers.
+file(GLOB ON_SRC ${OPENNURBS}/opennurbs_*.cpp)
+list(FILTER ON_SRC EXCLUDE REGEX
+  "/opennurbs_(gl|dll|precompiledheader|unicode_cp932|unicode_cp949|userdata_obsolete)\\.cpp$")
+file(GLOB ON_ZLIB_SRC ${OPENNURBS}/zlib/*.c)
+set(ON_UUID_SRC "")
+if(UNIX AND NOT APPLE)
+  file(GLOB ON_UUID_SRC ${OPENNURBS}/android_uuid/*.c)
+  list(FILTER ON_UUID_SRC EXCLUDE REGEX "/gen_uuid_nt\\.c$")
+endif()
+if(NOT ON_SRC)
+  message(FATAL_ERROR "No openNURBS sources in ${OPENNURBS}: clone mcneel/opennurbs (8.x) into third_party/opennurbs")
+endif()
+add_library(opennurbs_static STATIC ${ON_SRC} ${ON_ZLIB_SRC} ${ON_UUID_SRC})
+target_include_directories(opennurbs_static PUBLIC ${OPENNURBS})
+# openNURBS's defines stay on openNURBS and on Sm3dm.cpp (below): UNICODE on the whole
+# module would turn SMLib's TCHAR file names (read_brep_exact) into wide strings on Windows
+set(ON_DEFS Z_PREFIX MY_ZCALLOC ON_CMAKE_BUILD)
+if(MSVC)
+  list(APPEND ON_DEFS UNICODE _UNICODE)
+endif()
+target_compile_definitions(opennurbs_static PRIVATE ON_COMPILING_OPENNURBS ${ON_DEFS})
+set_target_properties(opennurbs_static PROPERTIES
+  C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/ext/Sm3dm.cpp PROPERTIES COMPILE_DEFINITIONS "${ON_DEFS}")
+if(MSVC)
+  target_compile_options(opennurbs_static PRIVATE /O2 /W0 /bigobj /utf-8 /EHsc /MP)
+  target_link_libraries(opennurbs_static PUBLIC Shlwapi Usp10 Rpcrt4)
+else()
+  target_compile_options(opennurbs_static PRIVATE -O2 -w)
+  if(NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+    target_compile_options(opennurbs_static PRIVATE -ffp-contract=off)
+  endif()
+endif()
+
+add_library(_omni_solid MODULE ${SMPY_SRC} ${CMAKE_CURRENT_LIST_DIR}/ext/SmPyBlenderExt.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/ext/Sm3dm.cpp)
 target_include_directories(_omni_solid PRIVATE
   ${USD_BREP}/SmPyLib/src ${PYBIND11_INCLUDE} ${BLENDER_PYTHON_INCLUDE} ${EIGEN_INCLUDE})
-target_link_libraries(_omni_solid PRIVATE smlib_static)
+target_link_libraries(_omni_solid PRIVATE smlib_static opennurbs_static)
 target_compile_options(_omni_solid PRIVATE ${MODULE_OPTS})
 # Own module name + own pybind11 internals, so this kernel can share a Blender
 # process with other add-ons that ship their own _omni_solid / smlibpy build.
