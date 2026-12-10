@@ -730,7 +730,9 @@ def fit_radius(op, objs, names):
 
 
 class NPROTO_OT_fillet(ValueDrag, AskValue, bpy.types.Operator):
-    """Fillet or chamfer between two surfaces: select both, or click them.
+    """Fillet or chamfer between two separate surfaces (not joined): select
+    both, or click them. For the edges of joined surfaces or a solid, use
+    Edge Fillet.
     Where they cross, the fillet is previewed with a radius arrow: drag it,
     type a value, A / B put it on the other side of a surface (where there is
     room), click away or Enter to make it"""
@@ -2571,7 +2573,8 @@ def _draw_soft(lay, op):
 
 
 class NPROTO_OT_edge_fillet(ValueDrag, AskValue, PickMixin, bpy.types.Operator):
-    """Fillet, chamfer or blend shared edges of joined surfaces and solids.
+    """Round the shared edges of joined surfaces or a solid: fillet, chamfer
+    or blend. For two separate surfaces, use Surface Fillet.
     Click the edges to fillet (click again to un-pick, A = all), Enter to finish.
     Alt+click the button: all shared edges of the selected objects at once.
     Then the cross-sections are previewed: drag the radius handle, type a value,
