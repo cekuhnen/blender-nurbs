@@ -29,7 +29,19 @@ import numpy as np
 from . import features, geom
 
 LAST_INFO = {}
-MAX_DEGREE = 5          # Blender NURBS splines: order <= 6
+
+
+def _blender_max_degree(cap=7):
+    """Highest curve degree a Blender NURBS spline holds, up to cap: order
+    (= degree + 1) was capped at 6 for years; Blender 5.2 allows up to 64."""
+    try:
+        import bpy
+        return max(5, min(cap, int(bpy.types.Spline.bl_rna.properties["order_u"].hard_max) - 1))
+    except Exception:
+        return 5
+
+
+MAX_DEGREE = _blender_max_degree()   # 7 where Blender allows it, else 5
 CORNER_DEG = 1.0        # Unjoin: a tangent break above this is a corner
 PROP_JOINTS = "nproto_joints"
 

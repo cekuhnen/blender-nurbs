@@ -5,7 +5,7 @@ CV Curve
   Through Points     -- the curve passes through every click.
   Either way the result is one clean uniform NURBS spline (Endpoint on, no
   Bezier knot stacks: curvature-continuous, any CV can be moved without
-  making a corner). Degree 1-5; C closes the curve (periodic).
+  making a corner). Degree 1-7 (1-5 before Blender 5.2); C closes the curve (periodic).
 Line
   Two clicks per line; each line is its own 2-CV curve (or, with Polyline,
   connected lines become one degree-1 curve). Once the start is placed, the
@@ -515,7 +515,8 @@ MODE_ITEMS = [("CV", "CVs", "Every click places a control point"),
               ("THROUGH", "Through Points", "The curve passes through every click")]
 # number-pad keys that type a value once a tool takes typing (Blender's Emulate
 # Numpad sends the top-row digits as these too); before that they change the view
-DEGREE_PAD = {f"NUMPAD_{i}": i for i in range(1, 6)}
+DEGREE_PAD = {f"NUMPAD_{i}": i for i in range(1, curvejoin.MAX_DEGREE + 1)}
+DEGREE_KEYS = ["ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN"][:curvejoin.MAX_DEGREE]
 NUMPAD_CHARS = {f"NUMPAD_{i}": str(i) for i in range(10)} | {
     "NUMPAD_PERIOD": ".", "NUMPAD_MINUS": "-", "NUMPAD_PLUS": "+", "NUMPAD_SLASH": "/", "NUMPAD_ASTERIX": "*"}
 GUIDE_PX = 6.0          # a smart guide snaps within this many pixels
@@ -1717,7 +1718,8 @@ class NPROTO_OT_draw_curve(SketchMixin, bpy.types.Operator):
         rows += [("Snap", self.snap_hints()), ("Reference", self.reference_hints(self.edge_mode)),
                  ("Curve", [hints.cycle("M", ["CVs", "through points"],
                                         "CVs" if self.mode == "CV" else "through points"),
-                            hints.cycle("1-5", [str(d) for d in range(1, 6)], str(self.degree), "degree")]),
+                            hints.cycle(f"1-{curvejoin.MAX_DEGREE}", [str(d) for d in range(1, curvejoin.MAX_DEGREE + 1)],
+                                        str(self.degree), "degree")]),
                 ("Show", [hints.toggle("K", "curvature comb", self.comb_on(context)),
                           hints.toggle("V", "CVs", self.show_cvs)])]
         hints.show(context, "CV Curve", [f"{n} point(s)", self.lock_text().strip(" ·")], rows, MOUSE_SKETCH)
@@ -1833,7 +1835,7 @@ class NPROTO_OT_draw_curve(SketchMixin, bpy.types.Operator):
         context.area.tag_redraw()
 
     def numpad_keys(self, event):
-        # Emulate Numpad sends the top-row 1-5 as number-pad keys: here they set the degree
+        # Emulate Numpad sends the top-row digits as number-pad keys: here they set the degree
         return event.type in DEGREE_PAD and bpy.context.preferences.inputs.use_emulate_numpad
 
     # -- R: aim a Tangent to Surface end (turn it round the surface normal) --
@@ -2172,9 +2174,9 @@ class NPROTO_OT_draw_curve(SketchMixin, bpy.types.Operator):
             self.mode = "THROUGH" if self.mode == "CV" else "CV"
             self._preview(context, hover())
             self._status(context)
-        elif event.value == 'PRESS' and (event.type in {'ONE', 'TWO', 'THREE', 'FOUR', 'FIVE'}
+        elif event.value == 'PRESS' and (event.type in DEGREE_KEYS
                                          or self.numpad_keys(event)):
-            self.degree = str(DEGREE_PAD.get(event.type) or ['ONE', 'TWO', 'THREE', 'FOUR', 'FIVE'].index(event.type) + 1)
+            self.degree = str(DEGREE_PAD.get(event.type) or DEGREE_KEYS.index(event.type) + 1)
             self._preview(context, hover())
             self._status(context)
         elif event.value == 'PRESS' and event.type == 'K':

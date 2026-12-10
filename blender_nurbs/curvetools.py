@@ -780,7 +780,7 @@ class NPROTO_OT_curve_degree(bpy.types.Operator):
 
 def draw_curve_info(layout, context, obj):
     """The Curve box of the Active Object panel: per spline its degree, CVs,
-    spans and kind; Degree 1-5 buttons (same CVs); a note when the degree
+    spans and kind; Degree 1-7 buttons (same CVs); a note when the degree
     makes the comb step; Rebuild as degree 3 keeping the shape."""
     from . import features
     splines = list(obj.data.splines)

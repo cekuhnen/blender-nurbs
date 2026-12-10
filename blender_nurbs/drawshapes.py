@@ -184,6 +184,7 @@ from bpy_extras import view3d_utils  # noqa: E402
 from mathutils import Matrix, Vector  # noqa: E402
 
 from . import draw, hints, linesolve  # noqa: E402
+from .curvejoin import MAX_DEGREE  # noqa: E402
 from .drawtools import (MOUSE_SHAPE, REFRESH_KEYS, SNAP_PX, SketchMixin, _select_new, arc_points,  # noqa: E402
                         parse_length, parse_number, tangent_arc)
 
@@ -1726,7 +1727,8 @@ class NPROTO_OT_draw_box(_TwoStep, bpy.types.Operator):
     width: FloatProperty(name="Width", default=1.0, min=1e-6, unit='LENGTH')
     depth: FloatProperty(name="Depth", default=1.0, min=1e-6, unit='LENGTH')
     height: FloatProperty(name="Height", default=1.0, min=1e-6, unit='LENGTH')
-    degree: IntProperty(name="Degree", default=1, min=1, max=5, description="Degree of each side (1: flat, fewest CVs)")
+    degree: IntProperty(name="Degree", default=1, min=1, max=MAX_DEGREE,
+                       description="Degree of each side (1: flat, fewest CVs)")
     spans_u: IntProperty(name="Spans", default=1, min=1, max=32, description="Spans across each side")
     data: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 

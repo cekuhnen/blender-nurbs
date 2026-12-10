@@ -11,13 +11,14 @@ from bpy.props import FloatVectorProperty, BoolProperty, CollectionProperty, Enu
 from mathutils import Matrix
 
 from . import features, primitives, store
+from .curvejoin import MAX_DEGREE
 from .kernel import load as load_kernel
 from .ops import AXIS_ITEMS, BLEND_MODES as _BLEND_MODES, CONT_ITEMS, LOFT_CONT_ITEMS, REVOLVE_AXIS_ITEMS
 
 _syncing = [False]
 
-DEGREE_ITEMS = [("0", "Exact", "Rational, exact circles / spheres"), ("1", "1", ""), ("2", "2", ""),
-                ("3", "3", ""), ("4", "4", ""), ("5", "5", "")]
+DEGREE_ITEMS = [("0", "Exact", "Rational, exact circles / spheres")] + [(str(d), str(d), "")
+                                                                      for d in range(1, MAX_DEGREE + 1)]
 DIR_ITEMS = [("NORMAL", "Curve Normal", "")] + AXIS_ITEMS + [("VECTOR", "Vector", "")]
 
 # which settings each feature shows (in this order)
@@ -596,7 +597,7 @@ class NprotoFeature(bpy.types.PropertyGroup):
                                                    ("INTERSECTION", "Intersection", "")], **_F())
     jc_mode: EnumProperty(name="Mode", items=[("EXACT", "Exact", "Keep every piece's shape exactly"),
                                               ("REBUILD", "Rebuild", "Fit one clean uniform curve")], **_F())
-    jc_degree: IntProperty(name="Degree (Rebuild)", min=1, max=5, **_F())
+    jc_degree: IntProperty(name="Degree (Rebuild)", min=1, max=MAX_DEGREE, **_F())
     oc_mode: EnumProperty(name="Curves", items=[("INDIVIDUAL", "Individual", "Offset each curve on its own"),
                                                 ("JOINED", "Joined", "Chain touching curves, offset each chain")], **_F())
     oc_corner: EnumProperty(name="Corners", items=[("SHARP", "Sharp", ""), ("ROUND", "Round", ""),
@@ -1210,7 +1211,7 @@ ROUND_KINDS = {"ARC", "CIRCLE", "ELLIPSE", "CYLINDER", "CONE", "SPHERE", "TORUS"
 ROUND_TYPE_ITEMS = [("EXACT", "Exact", "Rational: true circles, arcs, cylinders, spheres (degree 2)", 0),
                     ("SMOOTH", "Smooth", "Not rational, degree 3 by default: even CVs to pull and blend "
                                          "(a close approximation)", 1)]
-SMOOTH_DEGREE_ITEMS = [(str(d), str(d), f"Degree {d}", d) for d in range(1, 6)]
+SMOOTH_DEGREE_ITEMS = [(str(d), str(d), f"Degree {d}", d) for d in range(1, MAX_DEGREE + 1)]
 
 
 def _get_round_type(self):
@@ -1229,7 +1230,7 @@ def _get_smooth_degree(self):
 
 
 def _set_smooth_degree(self, value):
-    self.degree = str(max(1, min(5, int(value))))
+    self.degree = str(max(1, min(MAX_DEGREE, int(value))))
 
 
 class NPROTO_OT_add_primitive(bpy.types.Operator):
