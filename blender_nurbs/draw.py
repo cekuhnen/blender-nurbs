@@ -357,12 +357,12 @@ def curve_cage(obj):
 
 
 _CURVE_PREVIEW_OPS = ("NPROTO_OT_blend_curve", "nproto.blend_curve", "NPROTO_OT_align_curve", "nproto.align_curve",
-                      "NPROTO_OT_draw_curve", "nproto.draw_curve")
+                      "NPROTO_OT_draw_curve", "nproto.draw_curve", "NPROTO_OT_rebuild_curve", "nproto.rebuild_curve")
 
 
 def curve_panel(ctx):
     """The properties of the curve tool whose F9 panel is up (Blend / Align /
-    CV Curve was the last operator), else None. Their Show CVs / Show Comb
+    CV Curve / Rebuild Curve was the last operator), else None. Their Show CVs / Show Comb
     switches draw the curve it made (selected) like Analyze does."""
     ops = ctx.window_manager.operators
     return ops[-1].properties if ops and ops[-1].bl_idname in _CURVE_PREVIEW_OPS else None
@@ -630,6 +630,11 @@ def _draw_overlays():
 
     if v is not None:
         diagnostics.draw_combs(ctx, _draw_lines)
+        from . import curvetools
+        try:
+            curvetools.draw_deviation(ctx, _draw_lines)     # Rebuild Curve's F9 panel: deviation comb
+        except Exception as exc:
+            print("NURBS rebuild deviation:", exc)
         from . import contcheck
         try:
             contcheck.draw_view(ctx, _draw_lines)
@@ -900,6 +905,11 @@ def _draw_px():
     except Exception as exc:
         print("NURBS key hints:", exc)
     _draw_paused(ctx, region)
+    from . import curvetools
+    try:
+        curvetools.draw_deviation_labels(ctx, region, rv3d)
+    except Exception as exc:
+        print("NURBS rebuild deviation label:", exc)
     _draw_face_points(region, rv3d)
     _draw_snap_label(region, rv3d)
     try:
