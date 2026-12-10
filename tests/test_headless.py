@@ -7481,9 +7481,9 @@ _ctl.draw_curve_info(_RecLay(_rec), ctx, _q2)
 _labels = [e["label"] for e in _rec if "label" in e]
 _degs = [e for e in _rec if e.get("op") == "nproto.curve_degree"]
 _reb = [e for e in _rec if e.get("op") == "nproto.rebuild_curve"]
-check("Curve box draws: degree / CVs / spans, Degree 1-5 with 2 pressed, Blender's Order U beside it, the note and "
+check("Curve box draws: degree / CVs / spans, Degree 1-MAX_DEGREE with 2 pressed, Blender's Order U beside it, the note and "
       "Rebuild as degree 3", any("degree 2 · 4 CVs · 2 span(s)" in l_ for l_ in _labels)
-      and [e["text"] for e in _degs] == ["1", "2", "3", "4", "5"] and [e["depress"] for e in _degs].index(True) == 1
+      and [e["text"] for e in _degs] == [str(d) for d in range(1, _ctl.MAX_DEGREE + 1)] and [e["depress"] for e in _degs].index(True) == 1
       and any("Order U 3" in l_ for l_ in _labels) and any(l_.startswith("Degree 2: the curvature jumps or kinks") for l_ in _labels)
       and len(_reb) == 1 and _reb[0]["props"] == {"rc_degree": "3", "rc_cvs": 0}, str(_rec))
 ctx.view_layer.objects.active = _q2
