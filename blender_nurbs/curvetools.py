@@ -1,14 +1,23 @@
 """Rebuild Curve / Extend Curve.
 
 Rebuild Curve refits a curve as ONE clean uniform spline: chosen degree,
-evenly spread CVs (non-rational, no internal knot stacks), the shape held
-within Tolerance. Open curves keep their end points exactly and, with Keep
-End Tangents, their end directions (so a rebuilt piece stays G1 to whatever
-it met). Closed curves become periodic splines (smooth across the seam).
+evenly spread CVs (non-rational, no internal knot stacks). By Point Count
+(default, as Rhino) it keeps the curve's own CV count or takes the one set
+and reports the deviation; By Tolerance it takes the fewest CVs within
+Tolerance. Open curves keep their end points exactly and, with Keep End
+Tangents, their end directions (so a rebuilt piece stays G1 to whatever it
+met). Closed curves become periodic splines (smooth across the seam).
 The fit is least squares on dense samples of the exact curve with parameter
-correction (samples projected onto the fit, then refit), plus a tiny fairing
-term that keeps the CV spacing even. CVs 0 picks the fewest CVs within
-Tolerance.
+correction (samples projected onto the fit, then refit), started both from
+the curve's own parameters (exact when the new degree and count can hold the
+curve, e.g. degree 4 -> 5) and from chord length, plus a faint fairing term.
+The deviation is measured against a dense polyline of the exact curve (the
+fit samples' own polyline is off by its chord sag, which once kept By
+Tolerance from ever meeting a fine tolerance and piled on CVs).
+As in Alias / Rhino: Degree Same keeps each curve's degree (default), Keep
+Originals puts the rebuilt curve next to the untouched original, and the F9
+panel shows a deviation comb (original vs rebuilt, largest labelled) besides
+the CVs and the curvature comb.
 
 Extend Curve lengthens an open curve at one or both ends, exactly keeping the
 original part:
@@ -178,15 +187,22 @@ def _seg_dist(P, S):
     return out
 
 
-def fit(S, deg, n, closed, tangents=None, fair=1e-6, corrections=5):
-    """Uniform spline (n CVs, degree deg) through samples S. Returns (X, error)."""
+def fit(S, deg, n, closed, tangents=None, fair=1e-9, corrections=5, ts0=None, check=None):
+    """Uniform spline (n CVs, degree deg) through samples S. Returns (X, error).
+    ts0: starting parameters of the samples (default chord length); check: a
+    denser polyline of the exact curve the deviation is measured against (the
+    fit samples' own polyline is off by its chord sag)."""
     B = Basis(n, deg, closed)
     if closed:
-        S = S[:-1] if np.linalg.norm(S[0] - S[-1]) < 1e-12 else S
+        if np.linalg.norm(S[0] - S[-1]) < 1e-12:
+            S = S[:-1]
+            ts0 = None if ts0 is None else ts0[:-1]
         d = np.linalg.norm(np.diff(np.vstack([S, S[:1]]), axis=0), axis=1)
         ts = np.concatenate([[0.0], np.cumsum(d)[:-1]]) / d.sum()
     else:
         ts = _chord_params(S)
+    if ts0 is not None:
+        ts = np.asarray(ts0, float)
     X = _solve(B, S, ts, tangents, fair)
     for _ in range(corrections):
         ts = _project(B, X, S, ts)
@@ -195,7 +211,9 @@ def fit(S, deg, n, closed, tangents=None, fair=1e-6, corrections=5):
     err = float(np.linalg.norm(B.matrix(ts) @ X - S, axis=1).max())
     # the other way round: the fit must not bulge between the samples
     tt = np.linspace(0, 1, 12 * n + 1)[:-1] if closed else np.linspace(0, 1, 12 * n + 1)
-    ring = np.vstack([S, S[:1]]) if closed else S
+    ring = S if check is None else check
+    if closed:
+        ring = np.vstack([ring, ring[:1]])
     err = max(err, float(_seg_dist(B.matrix(tt) @ X, ring).max()))
     return X, err
 
@@ -204,25 +222,55 @@ def end_tangents(spans):
     return curvejoin._tangent(spans[0], 0), curvejoin._tangent(spans[-1], 1)
 
 
+def original_cvs(sp):
+    """The CV count Rebuild keeps by default: a NURBS spline's points, a
+    Bezier spline's control points (3 per segment + 1)."""
+    if sp.type == 'BEZIER':
+        n = len(sp.bezier_points)
+        return 3 * n if sp.use_cyclic_u else 3 * n - 2
+    return len(sp.points)
+
+
 def rebuild(spans, deg, n_cvs, closed, tol, keep_tangents=True, max_cvs=120):
     """(CVs, degree, error) of the rebuilt curve; n_cvs 0 = fewest within tol."""
-    S = dense_samples(spans, 64)
     deg = max(1, min(MAX_DEGREE, int(deg)))
     tangents = None if closed or not keep_tangents else end_tangents(spans)
-    X, e = fit_auto(S, deg, closed, tangents, tol, n_cvs, max_cvs)
+    # a few samples per CV (a high count isn't left to the fairing between
+    # samples; the dense check polyline catches any bulge there)
+    per = max(64, -(-4 * int(n_cvs) // len(spans)))
+    S, g, check = _samples(spans, per)
+    X, e = fit_auto(S, deg, closed, tangents, tol, n_cvs, max_cvs, ts0=g, check=check)
     return X, deg, e
 
 
-def fit_auto(S, deg, closed, tangents, tol, n_cvs=0, max_cvs=120):
+def _samples(spans, per=64, check_total=4096):
+    """Fit samples with their own parameters (span-uniform, in [0, 1]) and a
+    dense check polyline of the same exact curve."""
+    S, g = curvetrim.sample_spans(spans, per)
+    keep = np.concatenate([[True], np.linalg.norm(np.diff(S, axis=0), axis=1) > 1e-12])
+    C = dense_samples(spans, max(per, -(-check_total // len(spans))))
+    return S[keep], g[keep] / len(spans), C
+
+
+def fit_auto(S, deg, closed, tangents, tol, n_cvs=0, max_cvs=120, ts0=None, check=None):
     """(CVs, error) of the uniform spline through samples S: n_cvs CVs, or
-    (n_cvs 0) the fewest within tol."""
+    (n_cvs 0) the fewest within tol. With ts0 (the samples' own curve
+    parameters) each fit starts once from them (exact when the curve is
+    already a uniform spline or one span) and once from chord length; the
+    better one wins. check: dense polyline the deviation is measured on."""
     lo = deg + 1
+    def best(n):
+        b = fit(S, deg, n, closed, tangents, check=check)
+        if ts0 is None or b[1] <= 1e-9:
+            return b
+        a = fit(S, deg, n, closed, tangents, ts0=ts0, check=check)
+        return a if a[1] <= b[1] else b
     if n_cvs:
-        return fit(S, deg, max(int(n_cvs), lo), closed, tangents)
+        return best(max(int(n_cvs), lo))
     cache = {}
     def f(n):
         if n not in cache:
-            cache[n] = fit(S, deg, n, closed, tangents)
+            cache[n] = best(n)
         return cache[n]
     # grow until within tolerance, then bisect for the fewest
     n = lo
@@ -418,6 +466,8 @@ def extend(spans, ends, kind, length=None, target=None, reach=None, tol=curvetri
 # --------------------------------------------------------------------------
 
 import bpy  # noqa: E402
+
+from . import draw as draw_mod  # noqa: E402
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty  # noqa: E402
 
 DEGREE_ITEMS = [(str(d), str(d), "") for d in range(1, MAX_DEGREE + 1)]
@@ -494,20 +544,136 @@ def _put_spec(obj, index, sp):
     curvetrim.touch(obj)
 
 
+# Deviation combs of the last Rebuild Curve, per object name: drawn while its
+# F9 panel is up with Show Deviation (flushed on file load)
+DEVIATION = {}
+
+
+def deviation_comb(spans, X, deg, closed, n=200):
+    """Deviation comb between the original curve (spans, world) and the
+    rebuilt one (CVs X, world): hairs from rebuilt-curve points toward their
+    nearest original points, lengths scaled so the largest is a seventh of the
+    curve's size. {"lines", "max_pt", "max": deviation}."""
+    orig = dense_samples(spans, max(64, -(-4096 // len(spans))))
+    B = Basis(len(X), deg, closed)
+    tt = np.linspace(0, 1, n + 1)[:-1] if closed else np.linspace(0, 1, n + 1)
+    P = B.matrix(tt) @ X
+    a, ab = orig[:-1], np.diff(orig, axis=0)
+    L = np.maximum(np.einsum("ij,ij->i", ab, ab), 1e-30)
+    D = np.empty_like(P)
+    for k, p in enumerate(P):
+        t = np.clip(np.einsum("ij,ij->i", p - a, ab) / L, 0, 1)
+        q = a + t[:, None] * ab
+        j = int(np.argmin(np.einsum("ij,ij->i", q - p, q - p)))
+        D[k] = q[j] - p
+    d = np.linalg.norm(D, axis=1)
+    k = int(np.argmax(d))
+    out = {"max": float(d[k]), "max_pt": P[k].copy(), "lines": None}
+    size = float(np.linalg.norm(np.ptp(orig, axis=0)))
+    if d[k] > 1e-6 * max(size, 1.0):        # below: exact (Blender keeps CVs in single precision)
+        tips = P + D * (size / 7.0 / d[k])
+        env = np.repeat(tips, 2, axis=0)[1:-1] if not closed else np.repeat(np.vstack([tips, tips[:1]]), 2, axis=0)[1:-1]
+        out["lines"] = np.vstack([np.stack([P, tips], axis=1).reshape(-1, 3), env])
+        out["tip"] = tips[k].copy()
+    return out
+
+
+def _deviation_panel(ctx):
+    from . import draw as dm
+    p = dm.curve_panel(ctx)
+    ops = ctx.window_manager.operators
+    if p is None or ops[-1].bl_idname not in ("NPROTO_OT_rebuild_curve", "nproto.rebuild_curve"):
+        return False
+    return bool(getattr(p, "show_deviation", False))
+
+
+def draw_deviation(ctx, draw_lines):
+    """3D: the deviation combs of the last Rebuild Curve (F9 panel up)."""
+    if not DEVIATION or not _deviation_panel(ctx):
+        return
+    import gpu
+    gpu.state.depth_test_set('NONE')
+    for name, combs in DEVIATION.items():
+        if ctx.scene.objects.get(name) is None:
+            continue
+        for c in combs:
+            if c["lines"] is not None:
+                draw_lines(c["lines"], (1.0, 0.35, 0.35, 0.9), 1.2)
+    gpu.state.depth_test_set('LESS_EQUAL')
+
+
+def draw_deviation_labels(ctx, region, rv3d):
+    """2D: the largest deviation, written at the longest hair's tip."""
+    if not DEVIATION or rv3d is None or not _deviation_panel(ctx):
+        return
+    import blf
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+    font = 0
+    blf.size(font, 12)
+    for name, combs in DEVIATION.items():
+        if ctx.scene.objects.get(name) is None:
+            continue
+        for c in combs:
+            q = location_3d_to_region_2d(region, rv3d, c.get("tip", c["max_pt"]))
+            if q is None:
+                continue
+            txt = "max " + _length_text(ctx, c["max"]) if c["lines"] is not None else "exact"
+            blf.color(font, 1.0, 0.45, 0.45, 1.0)
+            blf.position(font, q.x + 6, q.y + 4, 0)
+            blf.draw(font, txt)
+
+
+def _rebuilt_copy(context, obj):
+    """Keep Originals (Object Mode): the rebuilt curve is a new object, a copy
+    of obj without its history; obj itself stays untouched."""
+    new = obj.copy()
+    new.data = obj.data.copy()
+    for col in obj.users_collection:
+        col.objects.link(new)
+    new.name = obj.name + "_rebuilt"
+    return new
+
+
+def _length_text(context, value):
+    """A length in the scene's units (as the panel's fields show them)."""
+    us = context.scene.unit_settings
+    if us.system == 'NONE':
+        return f"{value:.4g}"
+    try:
+        return bpy.utils.units.to_string(us.system, 'LENGTH', value * us.scale_length, precision=4,
+                                         split_unit=us.use_separate)
+    except Exception:
+        return f"{value:.4g}"
+
+
 class NPROTO_OT_rebuild_curve(bpy.types.Operator):
     """Refit the selected curves as clean uniform splines: chosen degree, evenly
-    spread CVs, same shape within Tolerance (end points kept exactly)"""
+    spread CVs (by default as many as before), end points kept exactly"""
     bl_idname = "nproto.rebuild_curve"
     bl_label = "Rebuild Curve"
     bl_options = {'REGISTER', 'UNDO'}
 
-    rc_degree: EnumProperty(name="Degree", items=DEGREE_ITEMS, default="3")
-    rc_cvs: IntProperty(name="CVs (0 auto)", default=0, min=0, max=120,
-                        description="Number of CVs; 0 = the fewest that keep the shape within Tolerance")
+    rc_mode: EnumProperty(name="By", default="POINTS", items=[
+        ("POINTS", "Point Count", "Set the CV count (0 keeps each curve's own); the deviation is reported"),
+        ("TOLERANCE", "Tolerance", "The fewest CVs that keep the shape within Tolerance")])
+    rc_degree: EnumProperty(name="Degree", default="SAME", items=[
+        ("SAME", "Same", "Keep each curve's own degree (a Bezier curve becomes degree 3)")] + DEGREE_ITEMS)
+    rc_cvs: IntProperty(name="CVs", default=0, min=0, max=120,
+                        description="Number of CVs; 0 keeps the curve's own count (at least degree + 1)")
     tolerance: FloatProperty(name="Tolerance", default=1e-4, min=1e-7, soft_max=0.1, precision=6, unit='LENGTH',
-                             description="Largest allowed deviation from the original curve (CVs 0)")
+                             description="Largest allowed deviation from the original curve")
     keep_tangents: BoolProperty(name="Keep End Tangents", default=True,
                                 description="Open curves keep their end directions (stay G1 to what they meet)")
+    keep_originals: BoolProperty(name="Keep Originals", default=False,
+                                 description="Leave the original curve as it was and put the rebuilt one next to "
+                                             "it (Object Mode: a new object; Edit Mode: a new spline)")
+    show_cvs: draw_mod.show_cvs_prop()
+    show_comb: draw_mod.show_comb_prop()
+    show_deviation: BoolProperty(name="Deviation", default=True,
+                                 description="Deviation comb between the original and the rebuilt curve: hairs "
+                                             "point from the rebuilt curve toward the original, scaled up so the "
+                                             "largest is a seventh of the curve's size; the largest is labelled")
+    result: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     def invoke(self, context, event):
         curvetrim._object_mode(context)
@@ -516,20 +682,37 @@ class NPROTO_OT_rebuild_curve(bpy.types.Operator):
     def draw(self, context):
         lay = self.layout
         lay.use_property_split = True
+        lay.row().prop(self, "rc_mode", expand=True)
         lay.prop(self, "rc_degree")
-        lay.prop(self, "rc_cvs")
-        lay.prop(self, "tolerance")
+        if self.rc_mode == "POINTS":
+            lay.prop(self, "rc_cvs", text="CVs (0 keep)")
+        else:
+            lay.prop(self, "tolerance")
         lay.prop(self, "keep_tangents")
+        lay.prop(self, "keep_originals")
+        row = lay.row(align=True)
+        row.label(text="Show")
+        row.prop(self, "show_cvs", toggle=True, icon='OUTLINER_DATA_LATTICE')
+        row.prop(self, "show_comb", toggle=True, icon='IPO_ELASTIC')
+        row.prop(self, "show_deviation", toggle=True, icon='DRIVER_DISTANCE')
+        if self.result:
+            lay.label(text=self.result, icon='INFO')
 
     def execute(self, context):
         targets = _targets(context)
         if not targets:
             self.report({'WARNING'}, "Select curves to rebuild")
             return {'CANCELLED'}
-        msgs, worst = [], 0.0
+        msgs, worst, degs = [], 0.0, set()
+        edit = curvetrim.in_edit(context)
+        DEVIATION.clear()
+        made = []
         for obj, idx in targets:
+            if self.keep_originals and not edit:
+                obj = _rebuilt_copy(context, obj)
+                made.append(obj)
             M = geom.world_matrix(obj)
-            if curvetrim.in_edit(context):
+            if edit:
                 for sp in obj.data.splines:
                     curvetrim.select_spline(sp, False)
             for i in sorted(idx, reverse=True):
@@ -538,18 +721,39 @@ class NPROTO_OT_rebuild_curve(bpy.types.Operator):
                     spans = curvejoin.transform_spans(curvejoin.spline_spans(sp), M)
                     before = len(sp.points) if sp.type != 'BEZIER' else 3 * len(sp.bezier_points)
                     closed = curvetrim.is_closed(spans, sp.use_cyclic_u)
-                    X, deg, e = rebuild(spans, int(self.rc_degree), self.rc_cvs, closed, self.tolerance,
-                                        self.keep_tangents)
+                    n = 0 if self.rc_mode == "TOLERANCE" else (self.rc_cvs or original_cvs(sp))
+                    deg_in = (3 if sp.type == 'BEZIER' else sp.order_u - 1) if self.rc_degree == "SAME" \
+                        else int(self.rc_degree)
+                    X, deg, e = rebuild(spans, deg_in, n, closed, self.tolerance, self.keep_tangents)
                 except Exception as exc:
                     self.report({'ERROR'}, f"{obj.name}: {exc}")
                     continue
+                keep = curvetrim._spline_spec(sp) if (self.keep_originals and edit) else None
                 _write_world(self, obj, i, spec_world=rebuilt_spec(X, deg, closed))
+                if keep is not None:      # the original goes back as a spline of its own, unselected
+                    curvetrim._readd(obj.data, keep)
+                    curvetrim.select_spline(obj.data.splines[-1], False)
+                    curvetrim.touch(obj)
+                try:
+                    DEVIATION.setdefault(obj.name, []).append(deviation_comb(spans, X, deg, closed))
+                except Exception:
+                    pass
                 worst = max(worst, e)
+                degs.add(deg)
                 msgs.append(f"{obj.name}: {before} -> {len(X)} CVs")
+                spans_n = len(X) if closed else len(X) - deg
+        if made:
+            for o in context.selected_objects:
+                o.select_set(False)
+            for o in made:
+                o.select_set(True)
+            context.view_layer.objects.active = made[-1]
         if not msgs:
             return {'CANCELLED'}
-        level = 'WARNING' if (self.rc_cvs == 0 and worst > self.tolerance) else 'INFO'
-        self.report({level}, f"Rebuilt degree {self.rc_degree} · " + ", ".join(msgs)
+        self.result = (f"{len(X)} CVs · {spans_n} span(s) · " if len(msgs) == 1 else "") + \
+            f"max deviation {_length_text(context, worst)}"
+        level = 'WARNING' if (self.rc_mode == "TOLERANCE" and worst > self.tolerance) else 'INFO'
+        self.report({level}, f"Rebuilt degree {'/'.join(map(str, sorted(degs)))} · " + ", ".join(msgs)
                     + f" · max deviation {worst:.3g}"
                     + (" (above Tolerance: raise CVs or the degree)" if level == 'WARNING' else ""))
         return {'FINISHED'}
@@ -816,7 +1020,7 @@ def draw_curve_info(layout, context, obj):
     if notes and editable:
         op = box.operator("nproto.rebuild_curve", text="Rebuild as Degree 3 (same shape, smooth comb)",
                           icon='FILE_REFRESH')
-        op.rc_degree, op.rc_cvs = "3", 0
+        op.rc_mode, op.rc_degree, op.rc_cvs = "TOLERANCE", "3", 0
     elif not editable:
         box.label(text="Built by its history: set the degree in its Feature box", icon='MODIFIER')
 

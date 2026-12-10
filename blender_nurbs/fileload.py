@@ -15,7 +15,7 @@ import copy
 import bpy
 from bpy.app.handlers import persistent
 
-from . import (anamesh, blendedit, brep_mesh, contlabels, cvnudge, cvs, curvejoin, curveoffset, diagnostics, draw,
+from . import (anamesh, blendedit, brep_mesh, contlabels, cvnudge, cvs, curvejoin, curveoffset, curvetools, diagnostics, draw,
                drawtools, extend, facetex, feature_ui, flow, pattern, features, hints, history, isocombs, isodetach, loft_rails, loftslide, merge, ops, patch, refit, repick,
                scanfit, scanpatch, sections, snapframes, snapping, square, steps, store, subd_brep, subsel, surfoffset, flange, network, railrevolve, measure, measureinfo, measurepair, measurepin, sweeps,
                symmetry, unroll, workplanes)
@@ -46,7 +46,7 @@ def _emptied():
         diagnostics._sag_cache, diagnostics._curv_batches, diagnostics._value_batches,
         snapping._CENTERS, snapping._FACES, snapping._SURF_FLAT, snapping.MESH_CACHE, snapframes._FACE_KIND,
         scanfit._SCANS, scanfit._SAMPLERS, scanfit.DEV_CACHE, scanfit.DEV_BATCHES, scanfit.STATS,
-        extend._EDGE_CACHE, blendedit._frames, isodetach._trim_cache, pattern._BUILD_CACHE, symmetry._last,
+        extend._EDGE_CACHE, curvetools.DEVIATION, blendedit._frames, isodetach._trim_cache, pattern._BUILD_CACHE, symmetry._last,
         facetex._cache, facetex.LAST, measureinfo._cache, measureinfo._errors, measureinfo._cost, measureinfo._seen,
         measurepair._world, measureinfo._pairs, measurepin._cache, measurepin._last,
         subsel._valid, subsel._ftris, subsel._epts, subsel._stepf, subsel._stepe, subsel._mtris, subsel._cpoly,
