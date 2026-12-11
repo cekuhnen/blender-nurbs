@@ -27,7 +27,7 @@ import os
 import numpy as np
 
 from . import geom, store
-from .step_export import _off_degenerate, _offset_basis, _vpt, exportable, spline_nurbs
+from .step_export import _eval_cubic, _interp_cubic, _off_degenerate, _offset_basis, _vpt, exportable, spline_nurbs
 
 # unit: (IGES unit flag, unit name, file units per metre)
 UNITS = {"MM": (2, "MM", 1000.0), "CM": (10, "CM", 100.0), "M": (6, "M", 1.0), "IN": (1, "INCH", 1000.0 / 25.4)}
@@ -179,6 +179,7 @@ class IgesExporter:
                       "uv_faces": 0, "uv_missing": 0, "offsets": 0}
         self.max_coord = 0.0
         self._names = {}
+        self._on_surface = False
         self._extra = []
 
     # -- entities ----------------------------------------------------------
@@ -276,8 +277,51 @@ class IgesExporter:
                 return find
         v_index, e_index = finder(all_v), finder(all_e)
 
+        # faces with no CV net: the kernel's exact offset surfaces. Their edges are the kernel's
+        # fits, ~1e-4 of the size off them: edges only such faces share are written refitted onto
+        # the exact offset (as the STEP writer does)
+        on_off, on_other = {}, set()
+        for f in brep.faces():
+            surf = f.surface()
+            try:
+                ext.surface_cvs(surf)
+                is_off = False
+            except Exception:
+                is_off = True
+            for e, _ in [x for L in f.boundary_loops() for x in L]:
+                k = e_index(e)
+                if k is None:
+                    continue
+                if is_off:
+                    on_off.setdefault(k, surf)
+                else:
+                    on_other.add(k)
+
+        border_feet = self._border_feet
+
+        def refit(e, surf):
+            """The edge as a cubic through its points carried onto the exact surface, to 1e-7 of the size."""
+            t0, t1 = e.parameter_range()
+            loc = 1e-7 * size
+            for m in (32, 64, 128, 256, 512):
+                F = border_feet(surf, e, np.linspace(t0, t1, 2 * m + 1), size)
+                Q = np.array([surf.evaluate(*uv) for uv in F], float)
+                dg, P, U = _interp_cubic(Q[::2])
+                ch = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(Q, axis=0), axis=1))]
+                tm = ch / ch[-1]
+                worst = max(float(np.linalg.norm(_eval_cubic(P, U, tm[2 * i + 1]) - Q[2 * i + 1])) for i in range(m))
+                if worst <= 0.5 * loc:
+                    break
+            return int(dg), np.array([X(p) for p in P], float), [float(u) for u in U], None
+
         def edge_data(e):
             """(deg, P (file), U, W or None) of the edge's exact curve, start to end."""
+            k = e_index(e)
+            if k is not None and k in on_off and k not in on_other:
+                try:
+                    return refit(e, on_off[k])
+                except Exception:
+                    pass
             d = ext.curve_cvs(_edge_curve(e))
             P = np.array([X(p) for p in d["points"]], float)
             W = list(d["weights"]) if d.get("weights") else None
@@ -366,6 +410,8 @@ class IgesExporter:
             uvs = None
             if self.uv_curves and not as_solid:     # solids: loops of 3D edges only, as readers take them
                 try:
+                    self._on_surface = off is not None    # offset faces: trims onto the exact surface
+                    self._size = size
                     uvs = self._uv_loops(surf, loops, edge_curve, reversed_data, X, flip_file, (u0, u1), (v0, v1), size,
                                          xsize)
                 except Exception:
@@ -621,13 +667,34 @@ class IgesExporter:
         return (deg, P, U, W) if W is not None and max(abs(w - 1.0) for w in W) > 1e-12 else (deg, P, U)
 
     @staticmethod
-    def _edge_uv_samples(e, fwd, m, ctx):
+    def _border_feet(surf, e, ts, size):
+        """UV feet of the edge's points at ts on the surface; where all of them
+        lie within the kernel's edge fits (1e-3 of the size) of one border of
+        the domain, the edge runs along it: put there exactly."""
+        from .square import _foot
+        F, uv = [], None
+        for tt in ts:
+            uv = _foot(surf, np.array(e.point_at(float(tt)), float), uv)
+            F.append(uv)
+        F = np.array(F, float)
+        (u0, u1), (v0, v1) = surf.u_domain(), surf.v_domain()
+        for ax, border in ((0, u0), (0, u1), (1, v0), (1, v1)):
+            G = F.copy()
+            G[:, ax] = border
+            if all(np.linalg.norm(np.subtract(surf.evaluate(*g), surf.evaluate(*f))) <= 1e-3 * size
+                   for f, g in zip(F, G)):
+                return G
+        return F
+
+    def _edge_uv_samples(self, e, fwd, m, ctx):
         """(t values, raw UV feet) of m samples along the edge in loop direction."""
         surf, S, foot, pole_dir, closed_u, closed_v, udom, vdom, ccw = ctx
         t0, t1 = e.parameter_range()
         ts = np.linspace(t0, t1, m)
         if not fwd:
             ts = ts[::-1]
+        if self._on_surface:
+            return ts, self._border_feet(surf, e, ts, self._size)
         Q, uv = [], None
         for tt in ts:
             uv = foot(surf, np.array(e.point_at(float(tt)), float), uv)
@@ -780,9 +847,13 @@ class IgesExporter:
             sm = 0.5 * (s[:-1] + s[1:])
             tm = ts[0] + sm * (ts[-1] - ts[0])
             err = 0.0
-            for si, tt in zip(sm, tm):
+            if self._on_surface:      # the edge as written: carried onto the exact surface
+                targets = [S(*f) for f in self._border_feet(surf, e, tm, self._size)]
+            else:
+                targets = [np.array(e.point_at(float(tt)), float) for tt in tm]
+            for si, target in zip(sm, targets):
                 q = _eval_bs(P, U, deg, si)
-                err = max(err, float(np.linalg.norm(S(q[0], q[1]) - np.array(e.point_at(float(tt)), float))))
+                err = max(err, float(np.linalg.norm(S(q[0], q[1]) - target)))
             if best is None or err < best[0]:
                 best = (err, (deg, P, U))
             if err <= tol:

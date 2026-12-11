@@ -4,7 +4,8 @@
 Round trips (trimmed surfaces and MSBO solids, mm and inch), the file's
 fixed format, UV trim curves against the 3D trims, the reader on entity
 types our writer doesn't use (100, 102, 104, 106, 108, 110, 112, 120, 122,
-124), and two files written by another CAD program (tests/data)."""
+124), offset faces (140), and two files written by another CAD program
+(tests/data)."""
 import math, os, sys, tempfile
 import bpy
 import numpy as np
@@ -299,6 +300,100 @@ for f, n_plate in (("iges_solidcraft.igs", 8), ("iges_cadmpeg.igs", 8)):
         - (3 * 60 + 3 * 60) + 0.5 * math.pi * 3 * 60 - 2 * (9 - math.pi * 9 / 4)
     want = sorted([4 * math.pi * 225, 2 * math.pi * 20 * 50 + 2 * math.pi * 400, plate])
     check(f"{f}: areas", all(abs(a - w) <= 1e-5 * w for a, w in zip(A, want)), f"{A} vs {want}")
+
+# --- offset faces: the kernel's exact offset surface has no CV net; written as an offset (140) of
+# its basis, its edges refitted onto the exact offset (the kernel's own are ~1e-4 of the size off),
+# edges along the surface's border put on it exactly
+import json
+from blender_nurbs.square import _foot
+
+
+def nurbs_curve(name, pts):
+    cu = bpy.data.curves.new(name, 'CURVE'); cu.dimensions = '3D'
+    sp = cu.splines.new('NURBS'); sp.points.add(len(pts) - 1)
+    for p, c in zip(sp.points, pts):
+        p.co = (*c, 1.0)
+    sp.order_u = 4; sp.use_endpoint_u = True
+    o = bpy.data.objects.new(name, cu); ctx.collection.objects.link(o)
+    return o
+
+
+def offset_of(o, d, name):
+    bpy.ops.object.select_all(action='DESELECT'); o.select_set(True); ctx.view_layer.objects.active = o
+    r = bpy.ops.nproto.offset(distance=d)
+    ctx.active_object.name = name
+    return r, ctx.active_object
+
+
+def exact_area_mm2(o, n=60):
+    """The whole (untrimmed) surface's area by Gauss-Legendre, in mm^2."""
+    s_ = list(store.get_brep(o).faces())[0].surface()
+    (u0, v0), (u1, v1) = s_.uv_domain()
+    M = np.array(o.matrix_world, float)[:3, :3] * 1000.0
+    xg, wg = np.polynomial.legendre.leggauss(n)
+    tot = 0.0
+    for u, wu in zip(u0 + (xg + 1) / 2 * (u1 - u0), wg):
+        for v, wv in zip(v0 + (xg + 1) / 2 * (v1 - v0), wg):
+            _, su, sv = s_.derivatives(u, v)
+            tot += wu * wv * np.linalg.norm(np.cross(M @ np.array(su), M @ np.array(sv)))
+    return tot * (u1 - u0) * (v1 - v0) / 4
+
+
+la = nurbs_curve("off_a", [(0, 0, 0), (0.01, 0, 0.004), (0.02, 0, -0.002), (0.03, 0, 0.003)])
+lb = nurbs_curve("off_b", [(0, 0.02, 0.002), (0.01, 0.02, -0.003), (0.02, 0.02, 0.004), (0.03, 0.02, 0)])
+bpy.ops.nproto.loft(inputs=json.dumps([[la.name, "S0"], [lb.name, "S0"]]))
+lo = ctx.active_object
+lo.location, lo.rotation_euler = (0.01, 0.3, 0.03), (0.3, 0.2, 0.1)
+ctx.view_layer.update()
+r1, of1 = offset_of(lo, 0.0015, "Offset Loft")
+r2, of2 = offset_of(of1, -0.0005, "Offset Twice")              # an offset of an offset: 1 mm off the loft
+r3, of3 = offset_of(lo, 0.001, "Offset Mirror")
+of3.scale = (-1, 1, 1)                                          # mirrored: the offset's sign turns round
+ctx.view_layer.update()
+offs = [of1, of2, of3]
+check("offsets: three Offset faces made", all(r == {'FINISHED'} for r in (r1, r2, r3)))
+want_d = {"Offset Loft": 1.5, "Offset Twice": 1.0, "Offset Mirror": 1.0}
+for unit, mm in (("MM", 1.0), ("IN", 25.4)):
+    path = os.path.join(TMP, f"offsets_{unit}.igs")
+    st = ie.export_iges(path, offs, unit=unit, mode="SURFACES")
+    check(f"offsets/{unit}: written as offset surfaces (140) with UV trims",
+          st["offsets"] == 3 and st["uv_faces"] == 3 and st["uv_missing"] == 0 and not st["failed"], f"{st}")
+    ig = ii.IgesFile(open(path).read())
+    ds = sorted(abs(float(e.params[3])) * mm for e in ig.ents.values() if e.etype == 140)
+    check(f"offsets/{unit}: the 140 distances in the file's unit", np.allclose(ds, sorted(want_d.values()), atol=1e-9),
+          f"{ds}")
+    res, _, rep = ii.read_iges(path, scale=1000.0)
+    got = {n: b for n, b, _ in res}
+    check(f"offsets/{unit}: read back by name, no failures", rep["failed"] == 0 and set(got) == set(want_d), f"{list(got)}")
+    for o in offs:
+        b = got.get(o.name)
+        if b is None:
+            continue
+        # the read surface through the exact offset's points (the side of the offset right, mirrored too)
+        s_ = list(store.get_brep(o).faces())[0].surface()
+        sr = list(b.faces())[0].surface()
+        M = np.array(o.matrix_world, float)
+        (u0, v0), (u1, v1) = s_.uv_domain()
+        dev, uv = 0.0, None
+        for u in np.linspace(u0, u1, 7):
+            for v in np.linspace(v0, v1, 7):
+                P = (M[:3, :3] @ np.array(s_.evaluate(u, v), float) + M[:3, 3]) * 1000.0
+                uv = _foot(sr, P, uv)
+                dev = max(dev, float(np.linalg.norm(np.array(sr.evaluate(*uv), float) - P)))
+        # its edges on the exact offset (the kernel's own edges are 2.5e-3 mm off it)
+        Mi = np.linalg.inv(M)
+        edev = 0.0
+        for e in b.edges():
+            t0, t1 = e.parameter_range()
+            q = None
+            for tt in np.linspace(t0, t1, 15):
+                pl = Mi[:3, :3] @ (np.array(e.point_at(tt), float) / 1000.0) + Mi[:3, 3]
+                q = _foot(s_, pl, q)
+                edev = max(edev, float(np.linalg.norm(M[:3, :3] @ (np.array(s_.evaluate(*q), float) - pl))) * 1000.0)
+        a1, a0 = area(b), exact_area_mm2(o)
+        check(f"offsets/{unit}: {o.name} the same surface, edges and area as the exact offset",
+              dev < 1e-6 and edev < 1e-6 and abs(a1 - a0) <= 1e-6 * a0,
+              f"surface {dev:.1e} mm, edges {edev:.1e} mm, area {a1:.6f}/{a0:.6f}")
 
 print("ALL OK" if ok else "FAILURES")
 sys.exit(0 if ok else 1)
