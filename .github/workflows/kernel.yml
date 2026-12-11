@@ -208,12 +208,10 @@ jobs:
           case "$f" in
             *.dmg)    hdiutil attach -quiet -nobrowse -mountpoint /tmp/bl ".blender/$f"
                       echo "BLENDER=/tmp/bl/Blender.app/Contents/MacOS/Blender" >> "$GITHUB_ENV" ;;
-            *.zip)    # some Windows runners lack unzip: fall back to 7-Zip
+            *.zip)    # the windows-2022 image's Git Bash lost unzip (2026-12-10): fall back to 7-Zip, then PowerShell
                       if command -v unzip >/dev/null; then unzip -q ".blender/$f"
-                      else
-                        z=$(command -v 7z || echo "/c/Program Files/7-Zip/7z.exe")
-                        "$z" x -y -bso0 -bsp0 ".blender/$f"
-                      fi
+                      elif command -v 7z >/dev/null; then 7z x -y -bso0 -bsp0 ".blender/$f"
+                      else powershell -NoProfile -Command "Expand-Archive -Path '.blender/$f' -DestinationPath ."; fi
                       echo "BLENDER=$PWD/${f%.zip}/blender.exe" >> "$GITHUB_ENV" ;;
             *.tar.xz) tar xf ".blender/$f"; echo "BLENDER=$PWD/${f%.tar.xz}/blender" >> "$GITHUB_ENV"
                       sudo apt-get update -qq

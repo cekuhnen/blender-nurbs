@@ -3180,7 +3180,7 @@ low = max(arcs, key=lambda o: _len(o))
 def _wsp(o): return _cj.transform_spans(_cj.spline_spans(o.data.splines[0]), geom.world_matrix(o))
 ends0 = _cj._ends(_wsp(low)); tan0 = _cv.end_tangents(_wsp(low))
 bpy.ops.object.select_all(action='DESELECT'); low.select_set(True); ctx.view_layer.objects.active = low
-r = bpy.ops.nproto.rebuild_curve(rc_degree="3", rc_cvs=0, tolerance=1e-4)
+r = bpy.ops.nproto.rebuild_curve(rc_mode="TOLERANCE", rc_degree="3", tolerance=1e-4)
 sp = low.data.splines[0]
 pts = _ct.sample_spans(_wsp(low), 40)[0]
 dev = float(np.abs(np.linalg.norm(pts[:, :2], axis=1) - 1).max())
@@ -3194,11 +3194,76 @@ check("rebuild curve: ends and end tangents kept",
 r = bpy.ops.nproto.rebuild_curve(rc_degree="5", rc_cvs=12)
 check("rebuild curve: fixed degree / CV count", len(low.data.splines[0].points) == 12 and low.data.splines[0].order_u == 6)
 bpy.ops.curve.primitive_nurbs_circle_add(radius=1.0, location=(4, 0, 0)); FC = ctx.active_object
-r = bpy.ops.nproto.rebuild_curve(rc_degree="3", rc_cvs=0, tolerance=1e-4)
+r = bpy.ops.nproto.rebuild_curve(rc_mode="TOLERANCE", rc_degree="3", tolerance=1e-4)
 pts = _ct.sample_spans(_wsp(FC), 40)[0] - np.array([4, 0, 0])
 dev = float(np.abs(np.linalg.norm(pts[:, :2], axis=1) - 1).max())
 check("rebuild curve: closed circle -> periodic cubic", FC.data.splines[0].use_cyclic_u and dev <= 1.2e-4,
       f"{len(FC.data.splines[0].points)} CVs dev {dev:.1e}")
+# Point Count (default) keeps the CV count; a degree 4 span rebuilt as degree 5 is exact (the fit starts from
+# the curve's own parameters); By Tolerance no longer piles on CVs (deviation measured on the exact curve)
+from blender_nurbs import draw as _drw
+_q4 = [(-4.0, -1.0, 0.0), (-4.5, 2.8, 0.0), (0.6, 3.4, 0.0), (0.6, 0.4, 0.0), (4.5, 1.0, 0.0)]
+def _deg4():
+    cu = bpy.data.curves.new("RQ4", 'CURVE'); cu.dimensions = '3D'
+    sp = cu.splines.new('NURBS'); sp.points.add(4)
+    for p_, c_ in zip(sp.points, _q4):
+        p_.co = (*c_, 1.0)
+    sp.order_u, sp.use_endpoint_u = 5, True
+    o = bpy.data.objects.new("RQ4", cu); ctx.collection.objects.link(o)
+    bpy.ops.object.select_all(action='DESELECT'); o.select_set(True); ctx.view_layer.objects.active = o
+    return o
+def _devq(o, ref):
+    return float(_cv._seg_dist(_ct.sample_spans(_wsp(o), 200)[0], ref).max())
+Q4 = _deg4(); _ref = _ct.sample_spans(_wsp(Q4), 4000)[0]
+r = bpy.ops.nproto.rebuild_curve(rc_degree="3", show_comb=True)
+_n3, _d3 = len(Q4.data.splines[0].points), _devq(Q4, _ref)
+_comb = ("nproto.rebuild_curve" in _drw._CURVE_PREVIEW_OPS     # background runs keep no F9 operator history
+         and "show_comb" in bpy.ops.nproto.rebuild_curve.get_rna_type().properties)
+bpy.data.objects.remove(Q4); Q4 = _deg4()
+r2 = bpy.ops.nproto.rebuild_curve(rc_degree="5")
+_n5, _d5 = len(Q4.data.splines[0].points), _devq(Q4, _ref)
+bpy.data.objects.remove(Q4); Q4 = _deg4()
+r3 = bpy.ops.nproto.rebuild_curve(rc_mode="TOLERANCE", rc_degree="5", tolerance=1e-4)
+_t5, _dt5 = len(Q4.data.splines[0].points), _devq(Q4, _ref)
+bpy.data.objects.remove(Q4); Q4 = _deg4()
+r4 = bpy.ops.nproto.rebuild_curve(rc_mode="TOLERANCE", rc_degree="3", tolerance=1e-4)
+_t3, _dt3 = len(Q4.data.splines[0].points), _devq(Q4, _ref)
+bpy.data.objects.remove(Q4)
+check("rebuild curve: Point Count keeps 5 CVs (degree 3), degree 4 -> 5 exact with 6 CVs, Tolerance 1e-4 takes "
+      "6 CVs at degree 5 and ~13 at degree 3, its F9 panel has the Comb switch",
+      all(x_ == {'FINISHED'} for x_ in (r, r2, r3, r4)) and _n3 == 5 and _d3 < 0.05 and _n5 == 6 and _d5 < 1e-5
+      and _t5 == 6 and _dt5 < 1e-5 and 8 <= _t3 <= 16 and _dt3 <= 1.2e-4 and _comb,
+      f"{_n3} {_d3:.1e} {_n5} {_d5:.1e} {_t5} {_dt5:.1e} {_t3} {_dt3:.1e} comb {_comb}")
+# Degree Same (default) keeps degree 4: exact, no deviation hairs; Keep Originals leaves the original object
+# untouched and makes a new one (selected); the deviation comb's maximum is the reported deviation
+Q4 = _deg4()
+r = bpy.ops.nproto.rebuild_curve()
+_sd = (Q4.data.splines[0].order_u, len(Q4.data.splines[0].points), _devq(Q4, _ref))
+_ex = _cv.DEVIATION.get(Q4.name, [{}])[0]
+bpy.data.objects.remove(Q4); Q4 = _deg4()
+_co0 = [tuple(p_.co) for p_ in Q4.data.splines[0].points]
+r2 = bpy.ops.nproto.rebuild_curve(rc_degree="3", keep_originals=True)
+_new = ctx.active_object
+_kept = [tuple(p_.co) for p_ in Q4.data.splines[0].points] == _co0 and Q4.data.splines[0].order_u == 5
+_dv = _cv.DEVIATION.get(_new.name, [{}])[0]
+_nd = _devq(_new, _ref)
+check("rebuild curve: Same degree keeps degree 4 exactly (no hairs, 'exact'); Keep Originals leaves the original "
+      "and selects the new curve; deviation comb max = the curve's deviation",
+      r == {'FINISHED'} and _sd[0] == 5 and _sd[1] == 5 and _sd[2] < 1e-5 and _ex.get("lines", 0) is None
+      and r2 == {'FINISHED'} and _kept and _new is not Q4 and _new.name.endswith("_rebuilt") and _new.select_get()
+      and not Q4.select_get() and _new.data.splines[0].order_u == 4 and _dv.get("lines") is not None
+      and abs(_dv["max"] - _nd) < 0.1 * _nd + 1e-6,
+      f"{_sd} {_ex.get('lines', 0) is None} {_kept} {_new.name} {_dv.get('max')} {_nd:.2e}")
+bpy.data.objects.remove(_new)
+Q4.select_set(True); ctx.view_layer.objects.active = Q4
+bpy.ops.object.mode_set(mode='EDIT')
+r3 = bpy.ops.nproto.rebuild_curve(rc_degree="3", keep_originals=True)
+bpy.ops.object.mode_set(mode='OBJECT')
+_sps = list(Q4.data.splines)
+check("rebuild curve, Edit Mode: Keep Originals adds the rebuilt spline and keeps the original one",
+      r3 == {'FINISHED'} and len(_sps) == 2 and sorted(s_.order_u for s_ in _sps) == [4, 5]
+      and any([tuple(p_.co) for p_ in s_.points] == _co0 for s_ in _sps), f"{r3} {[(s_.order_u, len(s_.points)) for s_ in _sps]}")
+bpy.data.objects.remove(Q4)
 # Extend: a short arc naturally / as an arc stays on its circle; a line grows by the distance
 for o in list(bpy.data.objects):
     bpy.data.objects.remove(o)
@@ -7485,12 +7550,12 @@ check("Curve box draws: degree / CVs / spans, Degree 1-MAX_DEGREE with 2 pressed
       "Rebuild as degree 3", any("degree 2 · 4 CVs · 2 span(s)" in l_ for l_ in _labels)
       and [e["text"] for e in _degs] == [str(d) for d in range(1, _ctl.MAX_DEGREE + 1)] and [e["depress"] for e in _degs].index(True) == 1
       and any("Order U 3" in l_ for l_ in _labels) and any(l_.startswith("Degree 2: the curvature jumps or kinks") for l_ in _labels)
-      and len(_reb) == 1 and _reb[0]["props"] == {"rc_degree": "3", "rc_cvs": 0}, str(_rec))
+      and len(_reb) == 1 and _reb[0]["props"] == {"rc_mode": "TOLERANCE", "rc_degree": "3", "rc_cvs": 0}, str(_rec))
 ctx.view_layer.objects.active = _q2
 for o in ctx.selected_objects:
     o.select_set(False)
 _q2.select_set(True)
-r = bpy.ops.nproto.rebuild_curve(rc_degree="3", rc_cvs=0)
+r = bpy.ops.nproto.rebuild_curve(rc_mode="TOLERANCE", rc_degree="3")
 _kr = _dgn.comb_knots(_q2, 64)[0]
 check("Rebuild as degree 3 (the box's button) leaves no curvature jump on the comb",
       r == {'FINISHED'} and _q2.data.splines[0].order_u == 4 and all(k_[2] == "smooth" for k_ in _kr),
