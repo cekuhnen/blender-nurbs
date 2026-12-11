@@ -22,7 +22,7 @@ STEP_FIELDS = {
     "edge_fillet": ["shape", "rail_type", "same_distance", "radius", "distance_b", "flip_distances", "variable",
                     "end_radius", "continuity", "thumbweight",
                     "smoothing", "fill_corners", "class_a", "ca_tolerance", "ca_angle", "ca_degree", "ca_continuity"],
-    "rebuild_surface": ["degree_u", "degree_v", "spans_u", "spans_v"],
+    "rebuild_surface": ["degree_u", "degree_v", "spans_u", "spans_v", "rebuild_smoothing"],
     "extend_surface": ["distance"],
     "push_pull": ["distance"],
     "shell": ["thickness", "shell_side"],
@@ -86,6 +86,8 @@ def _on_step_change(self, context):
             continue
         if name == "end_radius":
             p["end_radius"] = v if self.variable and self.rail_type != "CHORD" else None
+        elif name == "rebuild_smoothing":
+            p["smoothing"] = float(v)
         elif name in ("imprint_scope", "imprint_extend"):      # Imprint's own scope / extend
             p[name[len("imprint_"):]] = v
         elif name in ("continuity", "ca_continuity", "ca_degree"):
@@ -152,6 +154,8 @@ class NprotoStep(bpy.types.PropertyGroup):
     degree_v: IntProperty(name="Degree V", min=1, max=7, **_S())
     spans_u: IntProperty(name="Spans U", min=1, max=64, **_S())
     spans_v: IntProperty(name="Spans V", min=1, max=64, **_S())
+    rebuild_smoothing: FloatProperty(name="Smoothing", min=0.0, max=1.0, subtype='FACTOR',
+                                     description="Fairing of the CV net: calmer CVs, larger deviation", **_S())
     distance: FloatProperty(name="Distance", soft_min=-10.0, soft_max=10.0, unit='LENGTH', **_S())
     angle: FloatProperty(name="Angle", min=-179.0, max=179.0, **_S())
     thickness: FloatProperty(name="Thickness", min=0.0, soft_max=10.0, unit='LENGTH', **_S())
@@ -235,6 +239,8 @@ def sync_step(obj, k):
                     pg.ca_continuity = str(int(p.get("ca_continuity", 2)))
                 elif name == "smoothing":
                     pg.smoothing = float(p.get("smoothing", 0.6))
+                elif name == "rebuild_smoothing":           # older Rebuild steps: none
+                    pg.rebuild_smoothing = float(p.get("smoothing", 0.0))
                 elif name == "fill_corners":
                     pg.fill_corners = bool(p.get("fill_corners", True))
                 elif name == "reach":
@@ -553,6 +559,8 @@ def draw_steps(box, obj, only=None, bare=False):
             if e["op"] == "rebuild_surface":
                 inner.label(text=f"Result: {pg.degree_u + pg.spans_u} x {pg.degree_v + pg.spans_v} CVs  "
                                  "(viewport: amber = spans, purple = CVs)", icon='MESH_GRID')
+                from . import sweeps
+                sweeps.draw_rebuild_deviation(inner, bpy.context, [obj])
             if pg.error:
                 inner.label(text=pg.error, icon='ERROR')
 

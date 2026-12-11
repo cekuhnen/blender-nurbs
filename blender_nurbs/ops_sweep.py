@@ -2070,6 +2070,10 @@ class NPROTO_OT_rebuild_surface(bpy.types.Operator):
     degree_v: IntProperty(name="Degree V", default=3, min=1, max=7)
     spans_u: IntProperty(name="Spans U", default=4, min=1, max=64)
     spans_v: IntProperty(name="Spans V", default=4, min=1, max=64)
+    smoothing: FloatProperty(name="Smoothing", default=0.3, min=0.0, max=1.0, subtype='FACTOR',
+                             description="Fairing of the CV net. With too few spans for the shape, a plain fit "
+                                         "throws CVs far off the surface; smoothing keeps them calm at the cost "
+                                         "of a larger deviation (shown below). 0: plain least squares")
 
     def draw(self, context):
         lay = self.layout
@@ -2079,8 +2083,10 @@ class NPROTO_OT_rebuild_surface(bpy.types.Operator):
         col = lay.column(align=True)
         col.prop(self, "spans_u")
         col.prop(self, "spans_v")
+        lay.prop(self, "smoothing", slider=True)
         lay.label(text=f"Result: {self.degree_u + self.spans_u} x {self.degree_v + self.spans_v} CVs "
                        f"({self.spans_u} x {self.spans_v} spans)", icon='MESH_GRID')
+        sweeps.draw_rebuild_deviation(lay, context, [o for o in context.selected_objects if store.is_nurbs(o)])
         lay.label(text="Viewport: amber = span isoparms, purple = CV hull", icon='HIDE_OFF')
 
     def execute(self, context):
@@ -2091,16 +2097,21 @@ class NPROTO_OT_rebuild_surface(bpy.types.Operator):
             if not store.is_natural(o) or store.get_brep(o).face_count() != 1:
                 self.report({'WARNING'}, f"{o.name}: only untrimmed single surfaces can be rebuilt")
                 continue
-            p = {"degree_u": self.degree_u, "degree_v": self.degree_v, "spans_u": self.spans_u, "spans_v": self.spans_v}
+            p = {"degree_u": self.degree_u, "degree_v": self.degree_v, "spans_u": self.spans_u, "spans_v": self.spans_v,
+                 "smoothing": self.smoothing}
+            sweeps.REBUILD_INFO.pop(o.name, None)
             try:
                 if features.history_enabled(context):
                     features.push_step(o, "rebuild_surface", [], p)
                     features.rebuild(o, context, force=True)
                     o[store.PROP_NATURAL] = 1
                 else:
+                    info = {}
                     store.set_geometry_text(o, sweeps.rebuild_surface_text(o[store.PROP_BREP], self.degree_u,
-                                                                           self.degree_v, self.spans_u, self.spans_v),
+                                                                           self.degree_v, self.spans_u, self.spans_v,
+                                                                           self.smoothing, info),
                                             context, keep_untrimmed=False)
+                    sweeps.REBUILD_INFO[o.name] = info
                     o[store.PROP_NATURAL] = 1
                 done += 1
             except Exception as exc:

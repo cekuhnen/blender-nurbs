@@ -1553,8 +1553,96 @@ def _avg_chord(G, axis):
     return t
 
 
-def rebuild_surface_text(text, du, dv, su, sv):
-    """Refit an untrimmed surface with the given degrees / spans (uniform knots)."""
+def _fair_greville(U, p, n):
+    U = np.asarray(U, float)
+    return np.array([U[i + 1:i + p + 1].mean() for i in range(n)])
+
+
+def _second_diff(g):
+    """Second divided differences over the Greville abscissae g: zero for CVs
+    linear in g, i.e. for a flat surface with linear parameters (clamped
+    knots space those CVs unevenly, so plain differences would bend a plane)."""
+    n = len(g)
+    D = np.zeros((max(n - 2, 0), n))
+    for i in range(n - 2):
+        a, b = g[i + 1] - g[i], g[i + 2] - g[i + 1]
+        D[i, i:i + 3] = (1.0 / a, -(1.0 / a + 1.0 / b), 1.0 / b)
+        D[i] *= 2.0 / (a + b)
+    return D
+
+
+def _first_diff(g):
+    n = len(g)
+    D = np.zeros((max(n - 1, 0), n))
+    for i in range(n - 1):
+        D[i, i:i + 2] = np.array((-1.0, 1.0)) / (g[i + 1] - g[i])
+    return D
+
+
+REBUILD_FAIR_MAX = 0.3        # fairing weight at Smoothing 1 (relative to the fit's own weight)
+REBUILD_FAIR_DENSE = 2500     # CVs up to which the fairing is solved in one system
+
+
+def rebuild_fair_weight(smoothing):
+    """Smoothing 0..1 -> fairing weight; squared, so the low end is fine-grained."""
+    return REBUILD_FAIR_MAX * float(smoothing) ** 2
+
+
+def _fair_fit(G, Au, Av, gu, gv, w):
+    """CVs X (nu, nv, 3) minimising |Au X Av^T - G|^2 + lam * E(X), E the
+    discrete thin-plate energy of the CV net (second divided differences over
+    the Greville abscissae gu, gv along u and v, twice the squared mixed
+    difference). lam is w times the fit's own weight, so w does not depend on
+    the size or the sample count. A plane with linear parameters has E = 0: it
+    rebuilds exactly at any w."""
+    nu, nv = Au.shape[1], Av.shape[1]
+    Mu, Mv = Au.T @ Au, Av.T @ Av
+    B = np.einsum("ia,ijk,jb->abk", Au, G, Av)                   # Au^T G Av
+    Du, Dv = _second_diff(gu), _second_diff(gv)
+    Ru, Rv = Du.T @ Du, Dv.T @ Dv
+    Cu, Cv = (lambda D: D.T @ D)(_first_diff(gu)), (lambda D: D.T @ D)(_first_diff(gv))
+    Iu, Iv = np.eye(nu), np.eye(nv)
+    if nu * nv <= REBUILD_FAIR_DENSE:
+        M = np.kron(Mu, Mv)
+        R = np.kron(Ru, Iv) + np.kron(Iu, Rv) + 2.0 * np.kron(Cu, Cv)
+        lam = w * np.trace(M) / max(np.trace(R), 1e-300)
+        return np.linalg.solve(M + lam * R, B.reshape(nu * nv, 3)).reshape(nu, nv, 3)
+    # very dense nets: without the mixed term the system splits along u and v
+    # (generalised eigenvectors of each direction's fit and fairing matrices)
+    def geig(Rd, Md):
+        Li = np.linalg.inv(np.linalg.cholesky(Md))
+        e, Q = np.linalg.eigh(Li @ Rd @ Li.T)
+        return e, Li.T @ Q
+    lu = w * np.trace(Mu) / max(np.trace(Ru), 1e-300)
+    lv = w * np.trace(Mv) / max(np.trace(Rv), 1e-300)
+    eu, Su = geig(Ru, Mu)
+    ev, Sv = geig(Rv, Mv)
+    Y = np.einsum("ai,abk,bj->ijk", Su, B, Sv) / (1.0 + lu * eu[:, None, None] + lv * ev[None, :, None])
+    return np.einsum("ia,abk,jb->ijk", Su, Y, Sv)
+
+
+def _fit_deviation(G, tu, tv, X, Uu, Uv, du, dv):
+    """Largest distance from the old surface's samples to the new surface
+    (Newton feet from the fit parameters)."""
+    from . import merge
+    net = {"P": np.concatenate([X, np.ones(X.shape[:2] + (1,))], axis=2),
+           "Uu": np.asarray(Uu, float), "Uv": np.asarray(Uv, float), "pu": du, "pv": dv}
+    U, V = np.meshgrid(tu, tv, indexing="ij")
+    Q = G.reshape(-1, 3)
+    S = merge._project(net, Q, U.ravel().copy(), V.ravel().copy())
+    return float(np.linalg.norm(S - Q, axis=1).max())
+
+
+# last Rebuild per object name: {"deviation", "size"} (for the F9 panel and the history row)
+REBUILD_INFO = {}
+
+
+def rebuild_surface_text(text, du, dv, su, sv, smoothing=0.0, info=None):
+    """Refit an untrimmed surface with the given degrees / spans (uniform knots).
+    smoothing 0..1 adds a fairing term: with too few CVs for the shape a plain
+    least-squares fit throws CVs far off the surface to cancel each other out;
+    fairing keeps the net calm at the cost of a larger deviation. info (a dict)
+    receives the deviation and the surface's size."""
     _, ext = _k()
     surf = store.brep_from_text(text).faces()[0].surface()
     (u0, u1), (v0, v1) = surf.u_domain(), surf.v_domain()
@@ -1569,23 +1657,61 @@ def rebuild_surface_text(text, du, dv, su, sv):
     tu, tv = _avg_chord(G, 0), _avg_chord(G, 1)
     Uu, Uv = geom.clamped_uniform_knots(nu, du), geom.clamped_uniform_knots(nv, dv)
     Av, Au = geom.interp_matrix(tv, Uv, dv, nv), geom.interp_matrix(tu, Uu, du, nu)
-    # least squares in v for every u row, then in u for every CV column
-    Xv = np.array([np.linalg.lstsq(Av, G[i], rcond=None)[0] for i in range(mu)])      # (mu, nv, 3)
-    X = np.array([np.linalg.lstsq(Au, Xv[:, j, :], rcond=None)[0] for j in range(nv)])  # (nv, nu, 3)
-    pts = [tuple(map(float, X[j, i])) for i in range(nu) for j in range(nv)]
+    w = rebuild_fair_weight(smoothing)
+    if w > 0.0:
+        X = _fair_fit(G, Au, Av, _fair_greville(Uu, du, nu), _fair_greville(Uv, dv, nv), w)                                                   # (nu, nv, 3)
+    else:
+        # least squares in v for every u row, then in u for every CV column
+        Xv = np.array([np.linalg.lstsq(Av, G[i], rcond=None)[0] for i in range(mu)])      # (mu, nv, 3)
+        X = np.array([np.linalg.lstsq(Au, Xv[:, j, :], rcond=None)[0] for j in range(nv)]).transpose(1, 0, 2)
+    if info is not None:
+        info["deviation"] = _fit_deviation(G, tu, tv, X, Uu, Uv, du, dv)
+        info["size"] = float(np.linalg.norm(G.reshape(-1, 3).max(0) - G.reshape(-1, 3).min(0)))
+    pts = [tuple(map(float, X[i, j])) for i in range(nu) for j in range(nv)]
     s = ext.surface_from_cvs(du, dv, pts, Uu, Uv)
     return store.brep_to_text(ext.brep_from_surface(s))
 
 
+REBUILD_DEV_WARN = 0.01      # deviation over this share of the surface's size: say so
+
+
+def draw_rebuild_deviation(lay, context, objs):
+    """The largest deviation of the last Rebuild of these objects (F9 panel,
+    history row), red with a hint once it is a visible part of the size."""
+    infos = [REBUILD_INFO[o.name] for o in objs if o is not None and o.name in REBUILD_INFO]
+    if not infos:
+        return
+    worst = max(infos, key=lambda i: i["deviation"])
+    us = context.scene.unit_settings
+    try:
+        import bpy
+        txt = bpy.utils.units.to_string(us.system, 'LENGTH', worst["deviation"] * (us.scale_length or 1.0),
+                                        precision=4)
+    except Exception:
+        txt = f"{worst['deviation']:.4g}"
+    rel = worst["deviation"] / max(worst["size"], 1e-300)
+    bad = rel > REBUILD_DEV_WARN
+    row = lay.row()
+    row.alert = bad
+    row.label(text=f"Max deviation {txt} ({100 * rel:.2g}% of size)", icon='ERROR' if bad else 'CHECKMARK')
+    if bad:
+        lay.label(text="Too few spans for this shape: add spans, or raise Smoothing for calmer CVs", icon='INFO')
+
+
 def apply_rebuild_surface(obj, text, inputs, p):
-    return rebuild_surface_text(text, int(p["degree_u"]), int(p["degree_v"]), int(p["spans_u"]), int(p["spans_v"]))
+    info = {}
+    out = rebuild_surface_text(text, int(p["degree_u"]), int(p["degree_v"]), int(p["spans_u"]), int(p["spans_v"]),
+                               float(p.get("smoothing", 0.0)), info)
+    REBUILD_INFO[obj.name] = info
+    return out
 
 
 def _register_step():
     from . import steps
     steps.APPLY["rebuild_surface"] = apply_rebuild_surface
     steps.LABEL["rebuild_surface"] = lambda p: (f"Rebuild · degree {p['degree_u']}x{p['degree_v']}, "
-                                                f"spans {p['spans_u']}x{p['spans_v']}")
+                                                f"spans {p['spans_u']}x{p['spans_v']}"
+                                                + (f", smoothing {p['smoothing']:.2f}" if p.get("smoothing") else ""))
 
 
 _register_step()
