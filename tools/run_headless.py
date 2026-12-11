@@ -16,7 +16,7 @@ and stderr, so a `2>&1 | grep` keeps it when its pattern includes WATCHDOG. Exit
 status: the run's own (1 when a Blender script raises), 124 on timeout, 125 when over memory. At the end a one-line
 summary gives the peak memory and the time.
 
-Defaults come from NURBS_TEST_MAX_MEM (16G) and NURBS_TEST_TIMEOUT (900 s); Blender is
+Defaults come from NURBS_TEST_MAX_MEM (8G) and NURBS_TEST_TIMEOUT (900 s); Blender is
 $BLENDER, else /Applications/Blender.app, else `blender` on the PATH.
 Blender runs get `-b --factory-startup`; a guard inside Blender also exits it when this
 wrapper dies (killed by a tool timeout, say), so no orphaned run keeps growing.
@@ -145,8 +145,8 @@ def say(msg):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--max-mem", default=os.environ.get("NURBS_TEST_MAX_MEM", "16G"),
-                    help="kill above this much memory for the whole run (default 16G)")
+    ap.add_argument("--max-mem", default=os.environ.get("NURBS_TEST_MAX_MEM", "8G"),
+                    help="kill above this much memory for the whole run (default 8G)")
     ap.add_argument("--timeout", type=float, default=float(os.environ.get("NURBS_TEST_TIMEOUT", 900)),
                     help="kill after this many seconds (default 900; 0 = none)")
     ap.add_argument("--blender", help="Blender executable (default $BLENDER or /Applications/Blender.app)")
