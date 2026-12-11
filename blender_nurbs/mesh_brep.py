@@ -37,14 +37,32 @@ their facets. Then the other cylinders are added, holes cut and each radius fill
 kernel's rolling-ball fillet (kernel/worker.py, job "mesh_to_brep"). The
 fillets become Edge Fillet steps in the object's history, so their radius
 stays editable. What is not recognised keeps its facets; if the rebuild
-fails, the body is made of the mesh's flat regions."""
+fails, the body is made of the mesh's flat regions.
+
+CV Patch (convert_cage) is the other way in: a quad-grid sheet modelled as
+the cage of a Subdivision Surface, standing in for one NURBS patch. Its
+vertices are taken as they are -- the cage, not the subdivided mesh -- as the
+CVs of one NURBS surface with the same U x V layout: up to 8 x 8 vertices is
+one span of degree vertices - 1 each way (degree 7 at most); a larger grid
+gets uniform spans of the highest degree. Auto uses it for a sheet that is one
+rectangular quad grid with a Subdivision Surface modifier.
+
+Faceted (convert_faceted) keeps the mesh's look: every face -- of the
+subdivided mesh or of its cage -- one BREP face, a flat face a plane on its
+outline, a twisted quad the bilinear patch through its corners, sewn into a
+body.
+
+Started from the UI the tool first shows its result, made for real (a NURBS
+object, removed again on Esc) and made again as Tab, +/- and S change the
+settings; the view stays free to turn, H draws the meshes as wire, hidden or
+as they are. Enter or a click keeps it; the redo panel adjusts it afterwards."""
 
 import math
 
 import bmesh
 import bpy
 import numpy as np
-from bpy.props import BoolProperty, FloatProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty
 from mathutils import Matrix, Vector
 
 from . import features, jobs, store
@@ -62,12 +80,12 @@ GRID_TURN = math.cos(math.radians(50.0))    # a grid line bending more than this
 WIDTH_RATIO = 3.0                           # neighbouring quads of one patch: this much wider at most (not a face)
 
 
-def mesh_arrays(obj, depsgraph, rel_tol):
-    """World-space vertices, faces and size of the evaluated mesh, welded
-    within the tolerance; a warped n-gon is split into triangles (a warped
-    quad stays: it may be part of a free-form patch)."""
-    ev = obj.evaluated_get(depsgraph)
-    me = ev.to_mesh()
+def mesh_arrays(obj, depsgraph, rel_tol, evaluated=True):
+    """World-space vertices, faces and size of the evaluated mesh (evaluated=False: the object's own mesh, no
+    modifiers), welded within the tolerance; a warped n-gon is split into triangles (a warped quad stays: it
+    may be part of a free-form patch)."""
+    ev = obj.evaluated_get(depsgraph) if evaluated else obj
+    me = ev.to_mesh() if evaluated else obj.data
     try:
         bm = bmesh.new()
         bm.from_mesh(me)
@@ -80,7 +98,8 @@ def mesh_arrays(obj, depsgraph, rel_tol):
         F = [[v.index for v in f.verts] for f in bm.faces]
         bm.free()
     finally:
-        ev.to_mesh_clear()
+        if evaluated:
+            ev.to_mesh_clear()
     out = []
     for f in F:
         P = V[f]
@@ -1633,14 +1652,7 @@ def convert(context, obj, rel_tol=1e-5, fillets=True, rings=True, cones=True):
         info, breps = jobs.run("mesh_to_brep", {}, ["base", "result"], xform=xf, **rec.job(faceted=True))
         summary = f"{len(rec.regs)} flat faces"
         note = f"kept the mesh's facets ({exc})"
-    new = store.new_object_text(context, obj.name + " BREP", breps["result"], M)
-    for coll in obj.users_collection:
-        if new.name not in coll.objects:
-            coll.objects.link(new)
-    if context.collection and new.name in context.collection.objects and context.collection not in obj.users_collection:
-        context.collection.objects.unlink(new)
-    for mat in obj.data.materials:
-        new.data.materials.append(mat)
+    new = _place_new(context, obj, obj.name + " BREP", breps["result"], M)
     done = info.get("filleted", [])
     if done and features.history_enabled(context):
         Mi = M.inverted()
@@ -1666,14 +1678,166 @@ def convert(context, obj, rel_tol=1e-5, fillets=True, rings=True, cones=True):
     return new, summary, note
 
 
+CAGE_MAX_DEGREE = 7
+
+
+def cage_grid(obj):
+    """The vertex grid (nu x nv indices) of a mesh object's own mesh (its cage: no modifiers) if it is one
+    rectangular grid of quads, else None."""
+    from .scanpatch import grid_order
+    me = obj.data
+    if len(me.polygons) == 0:
+        return None
+    try:
+        return grid_order(len(me.vertices), [tuple(p.vertices) for p in me.polygons])
+    except ValueError:
+        return None
+
+
+def has_subsurf(obj):
+    return any(m.type == 'SUBSURF' for m in obj.modifiers)
+
+
+def cage_cvs(obj):
+    """(CVs nu x nv x 3 in world space, the grid's vertex indices) of a quad-grid mesh object's cage, the grid
+    turned so that u x v points the way its faces do. RuntimeError for anything but one rectangular quad grid."""
+    from .scanpatch import grid_order
+    from . import geom
+    me = obj.data
+    if len(me.polygons) == 0:
+        raise RuntimeError("the mesh has no faces")
+    try:
+        G = grid_order(len(me.vertices), [tuple(p.vertices) for p in me.polygons])
+    except ValueError:
+        raise RuntimeError("CV Patch needs one rectangular grid of quads (the cage of a single patch)") from None
+    V = np.empty(len(me.vertices) * 3)
+    me.vertices.foreach_get("co", V)
+    V = V.reshape(-1, 3)
+    # the patch faces the way the mesh's faces do: u x v at the corner along the normal of the quad there
+    a, b, c = G[0, 0], G[1, 0], G[0, 1]
+    quad = next(p for p in me.polygons if {a, b, c} <= set(p.vertices))
+    if float(np.dot(np.cross(V[b] - V[a], V[c] - V[a]), np.array(quad.normal))) < 0.0:
+        G = G.T.copy()
+    W = np.array(geom.world_matrix(obj))
+    return (V @ W[:3, :3].T + W[:3, 3])[G], G
+
+
+def cage_layout(nu, nv, max_degree=CAGE_MAX_DEGREE):
+    """(degree u, knots u, degree v, knots v) for an nu x nv CV grid."""
+    from .scanpatch import degree_and_knots
+    max_degree = max(1, min(int(max_degree), CAGE_MAX_DEGREE))
+    return (*degree_and_knots(nu, max_degree), *degree_and_knots(nv, max_degree))
+
+
+def convert_cage(context, obj, max_degree=CAGE_MAX_DEGREE):
+    """(new NURBS object, summary, warning or None): the mesh's cage vertices as the CVs of one NURBS patch."""
+    me = obj.data
+    Cw, _ = cage_cvs(obj)
+    loc, rot, _ = obj.matrix_world.decompose()
+    M = Matrix.Translation(loc) @ rot.to_matrix().to_4x4()     # the patch keeps place and turn, the scale is in its CVs
+    Mi = np.array(M.inverted())
+    C = Cw @ Mi[:3, :3].T + Mi[:3, 3]                           # nu x nv x 3 in the new object's frame
+    nu, nv = C.shape[:2]
+    du, Ku, dv, Kv = cage_layout(nu, nv, max_degree)
+    _, ext = store._k()
+    pts = [tuple(map(float, C[i, j])) for i in range(nu) for j in range(nv)]
+    surf = ext.surface_from_cvs(du, dv, pts, Ku, Kv)
+    new = store.new_object(context, obj.name + " Patch", surf, M)
+    for coll in obj.users_collection:
+        if new.name not in coll.objects:
+            coll.objects.link(new)
+    if context.collection and new.name in context.collection.objects and context.collection not in obj.users_collection:
+        context.collection.objects.unlink(new)
+    for mat in me.materials:
+        new.data.materials.append(mat)
+    spans = (nu - du, nv - dv)
+    summary = f"CV patch {nu} x {nv} CVs, degree {du} x {dv}" + (
+        "" if spans == (1, 1) else f", {spans[0]} x {spans[1]} spans")
+    note = None
+    cr = me.attributes.get("crease_edge")
+    if cr is not None and any(d.value > 0.0 for d in cr.data):
+        note = "edge creases are not carried over (the patch is smooth)"
+    return new, summary, note
+
+
+def convert_faceted(context, obj, subdivided=True, rel_tol=1e-5):
+    """(new NURBS object, summary, warning or None): every face of the mesh one BREP face -- a flat face a
+    plane on its outline, a twisted quad the bilinear patch through its corners -- sewn into a body (a sheet if
+    the mesh is open). subdivided: the mesh as its modifiers make it, else its own faces (the cage)."""
+    V, F, size = mesh_arrays(obj, context.evaluated_depsgraph_get(), rel_tol, evaluated=subdivided)
+    if not F:
+        raise RuntimeError("the mesh has no faces")
+    tol = rel_tol * size + 1e-12
+    faces, patches = [], []
+    for f in F:
+        P = V[f]
+        n = np.cross(P, np.roll(P, -1, 0)).sum(0)
+        nn = float(np.linalg.norm(n))
+        if nn <= 1e-300:
+            continue                                   # a face with no area
+        flat = np.abs((P - P.mean(0)) @ (n / nn)).max() <= tol
+        if flat or len(f) != 4:                        # (mesh_arrays split twisted n-gons into triangles)
+            faces.append([[tuple(map(float, p)) for p in P]])
+        else:                                          # u-major 2 x 2 net: corners 0, 3 / 1, 2
+            patches.append({"degree": 1, "net": [tuple(map(float, P[k])) for k in (0, 3, 1, 2)],
+                            "ku": [0.0, 0.0, 1.0, 1.0], "kv": [0.0, 0.0, 1.0, 1.0]})
+    loc, rot, _ = obj.matrix_world.decompose()
+    M = Matrix.Translation(loc) @ rot.to_matrix().to_4x4()
+    axis, angle = rot.to_axis_angle()
+    xf = {"loc": list(loc), "axis": list(axis), "angle": math.degrees(angle), "scale": [1.0, 1.0, 1.0]}
+    info, breps = jobs.run("mesh_to_brep", {}, ["result"], xform=xf, faces=faces, cylinders=[], fillets=[],
+                           sweeps=[], patches=patches, tol=10 * tol)
+    new = _place_new(context, obj, obj.name + " Faceted", breps["result"], M)
+    summary = (f"faceted, {len(faces)} flat face{'s' if len(faces) != 1 else ''}"
+               + (f" · {len(patches)} twisted quad{'s' if len(patches) != 1 else ''} as bilinear patches"
+                  if patches else "") + (" · solid" if info.get("solid") else ""))
+    note = None if info.get("solid") else "the mesh is open: a sheet, not a solid"
+    return new, summary, note
+
+
+def _place_new(context, obj, name, text, M):
+    """A new NURBS object from brep text, in obj's collections, with its materials."""
+    new = store.new_object_text(context, name, text, M)
+    for coll in obj.users_collection:
+        if new.name not in coll.objects:
+            coll.objects.link(new)
+    if context.collection and new.name in context.collection.objects and context.collection not in obj.users_collection:
+        context.collection.objects.unlink(new)
+    for mat in obj.data.materials:
+        new.data.materials.append(mat)
+    return new
+
+
+MODE_ITEMS = [('AUTO', "Auto", "CV Patch for a mesh that is one rectangular grid of quads with a Subdivision "
+                               "Surface modifier, Body for anything else"),
+              ('BODY', "Body", "Recognise planes, fillets, holes, cylinders and cones and rebuild the mesh as a "
+                               "NURBS body"),
+              ('CV_PATCH', "CV Patch", "The mesh is the cage of one patch (a quad grid, as for a Subdivision "
+                                       "Surface): its vertices become the CVs of one NURBS surface with the same "
+                                       "U x V layout"),
+              ('FACETED', "Faceted", "Every face of the mesh one BREP face: flat faces planes, twisted quads "
+                                     "bilinear patches through their corners")]
+MESH_SHOW = ("Wire", "Hidden", "Shown")         # how the meshes are drawn while the tool runs
+
+
 class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
-    """Rebuild the selected mesh objects as NURBS bodies: flat faces become planes,
-    round holes and cylinders exact cylinders, round tapers exact cones, bevels (Profile 0.5) fillets of the
-    bevel's radius, which stay editable in the Feature panel. The meshes are kept (hidden)"""
+    """Rebuild the selected mesh objects as NURBS: as bodies (flat faces planes, round holes and cylinders exact
+    cylinders, round tapers exact cones, bevels fillets that stay editable), as one CV patch (a Subdivision
+    Surface cage: its vertices the CVs) or faceted (every face one BREP face). The result is shown before it is
+    made; the meshes are kept (hidden)"""
     bl_idname = "nproto.mesh_to_brep"
     bl_label = "Mesh to BREP"
     bl_options = {'REGISTER', 'UNDO'}
 
+    mode: EnumProperty(name="Convert", default='AUTO', items=MODE_ITEMS, description="How the mesh becomes NURBS")
+    max_degree: IntProperty(name="Max Degree", default=CAGE_MAX_DEGREE, min=1, max=CAGE_MAX_DEGREE,
+                            description="CV Patch: highest degree each way. A grid of up to degree + 1 vertices "
+                                        "is one span of degree vertices - 1; more vertices make more spans")
+    faceted_from: EnumProperty(name="Faces Of", default='SUBDIVIDED',
+                               items=[('SUBDIVIDED', "Subdivided", "The mesh as its modifiers make it (a "
+                                                                   "Subdivision Surface at its viewport level)"),
+                                      ('CAGE', "Cage", "The mesh's own faces, without its modifiers")],
+                               description="Faceted: which faces become BREP faces")
     fillets: BoolProperty(name="Fillets", default=True,
                           description="Bevels with a round profile (Profile 0.5, 2 or more segments) become "
                                       "fillets of the bevel's radius; off: they keep their facets")
@@ -1694,12 +1858,42 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
         return context.mode == 'OBJECT' and any(o.type == 'MESH' and not store.is_nurbs(o)
                                                 for o in context.selected_objects)
 
-    def execute(self, context):
-        srcs = [o for o in context.selected_objects if o.type == 'MESH' and not store.is_nurbs(o)]
+    def draw(self, context):
+        lay = self.layout
+        lay.use_property_split = True
+        lay.prop(self, "mode", expand=True)
+        col = lay.column()
+        col.active = self.mode in ('AUTO', 'CV_PATCH')
+        col.prop(self, "max_degree")
+        col = lay.column()
+        col.active = self.mode == 'FACETED'
+        col.prop(self, "faceted_from", expand=True)
+        col = lay.column()
+        col.active = self.mode in ('AUTO', 'BODY')
+        col.prop(self, "fillets")
+        col.prop(self, "rings")
+        col.prop(self, "cones")
+        col = lay.column()
+        col.active = self.mode != 'CV_PATCH'
+        col.prop(self, "tolerance")
+        lay.prop(self, "hide_original")
+
+    def _as_patch(self, obj):
+        if self.mode == 'AUTO':
+            return has_subsurf(obj) and cage_grid(obj) is not None
+        return self.mode == 'CV_PATCH'
+
+    def _convert_all(self, context, srcs):
         made, lines, warn = [], [], []
         for src in srcs:
             try:
-                new, summary, note = convert(context, src, self.tolerance, self.fillets, self.rings, self.cones)
+                if self.mode == 'FACETED':
+                    new, summary, note = convert_faceted(context, src, self.faceted_from == 'SUBDIVIDED',
+                                                         self.tolerance)
+                elif self._as_patch(src):
+                    new, summary, note = convert_cage(context, src, self.max_degree)
+                else:
+                    new, summary, note = convert(context, src, self.tolerance, self.fillets, self.rings, self.cones)
             except (jobs.JobError, RuntimeError) as exc:
                 warn.append(f"{src.name}: not converted ({exc})")
                 continue
@@ -1707,6 +1901,9 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
             lines.append(f"{new.name}: {summary}")
             if note:
                 warn.append(f"{src.name}: {note}")
+        return made, lines, warn
+
+    def _finish(self, context, made, lines, warn):
         if not made:
             self.report({'WARNING'}, "; ".join(warn) or "Nothing converted")
             return {'CANCELLED'}
@@ -1720,6 +1917,146 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
         context.view_layer.objects.active = made[-1][1]
         self.report({'WARNING'} if warn else {'INFO'}, "Mesh to BREP: " + "; ".join(lines + warn))
         return {'FINISHED'}
+
+    def execute(self, context):
+        srcs = [o for o in context.selected_objects if o.type == 'MESH' and not store.is_nurbs(o)]
+        return self._finish(context, *self._convert_all(context, srcs))
+
+    # -- the live stage: the result made as the settings change, the view free to turn ---------------------
+    def invoke(self, context, event):
+        srcs = [o for o in context.selected_objects if o.type == 'MESH' and not store.is_nurbs(o)]
+        if bpy.app.background or not srcs or context.area is None or context.area.type != 'VIEW_3D':
+            return self.execute(context)
+        self._srcs = [o.name for o in srcs]
+        act = context.view_layer.objects.active
+        self._active = act.name if act is not None else None
+        self._display = {o.name: (o.display_type, o.hide_get()) for o in srcs}
+        self._show = 0
+        self._made, self._lines, self._warn = [], [], []
+        self._key, self._secs = None, 0.0
+        context.window_manager.modal_handler_add(self)
+        self._rebuild(context)
+        return {'RUNNING_MODAL'}
+
+    def _sources(self):
+        return [bpy.data.objects[n] for n in self._srcs if n in bpy.data.objects]
+
+    def _drop_made(self):
+        for _, n in self._made:
+            o = bpy.data.objects.get(n)
+            if o is not None:
+                store._discard(o)
+        self._made = []
+
+    def _restore_display(self, context, select=True):
+        for o in self._sources():
+            dt, hidden = self._display[o.name]
+            o.display_type = dt
+            o.hide_set(hidden)
+            if select and not hidden:
+                o.select_set(True)
+        act = bpy.data.objects.get(self._active or "")
+        if select and act is not None:
+            context.view_layer.objects.active = act
+
+    def _show_meshes(self):
+        how = MESH_SHOW[self._show]
+        for o in self._sources():
+            dt, hidden = self._display[o.name]
+            if hidden:
+                continue
+            o.hide_set(how == "Hidden")
+            o.display_type = 'WIRE' if how == "Wire" else dt
+
+    def _rebuild(self, context):
+        import time
+        key = (self.mode, self.max_degree, self.faceted_from)
+        if key != self._key:
+            self._key = key
+            self._drop_made()
+            self._restore_display(context, select=False)      # converted as they are (shown, own display)
+            t0 = time.perf_counter()
+            made, self._lines, self._warn = self._convert_all(context, self._sources())
+            self._secs = time.perf_counter() - t0
+            self._made = [(s.name, n.name) for s, n in made]
+            for _, n in made:
+                n.select_set(False)
+        self._show_meshes()
+        self._hints(context)
+        for a in context.screen.areas if context.screen else ():
+            if a.type == 'VIEW_3D':
+                a.tag_redraw()
+
+    def _hints(self, context):
+        from . import hints
+        names = [lab for k, lab, _ in MODE_ITEMS]
+        cur = names[[k for k, _, _ in MODE_ITEMS].index(self.mode)]
+        state = [ln.split(": ", 1)[-1] for ln in self._lines] + self._warn
+        if self._secs > 0.3:
+            state.append(f"{self._secs:.1f} s")
+        rows = [("Convert", [hints.cycle("Tab", names, cur)])]
+        if self.mode in ('AUTO', 'CV_PATCH'):
+            rows.append(("CV Patch", [hints.key("+ -", f"Max Degree {self.max_degree}")]))
+        if self.mode == 'FACETED':
+            rows.append(("Faceted", [hints.cycle("S", ["Subdivided", "Cage"],
+                                                 "Subdivided" if self.faceted_from == 'SUBDIVIDED' else "Cage",
+                                                 "faces of")]))
+        rows.append(("Mesh", [hints.cycle("H", list(MESH_SHOW), MESH_SHOW[self._show])]))
+        rows.append(("", [hints.note("click in the view, Enter or Space: make it · Esc: cancel · "
+                                     "the redo panel (F9) adjusts it afterwards")]))
+        hints.show(context, "Mesh to BREP", state, rows,
+                   [("MOUSE_LMB", "Make it"), ("MOUSE_MMB", "Turn the view"), ("EVENT_ESC", "Cancel")])
+
+    def _end(self, context):
+        from . import hints
+        hints.clear(context)
+        for a in context.screen.areas if context.screen else ():
+            if a.type == 'VIEW_3D':
+                a.tag_redraw()
+
+    def modal(self, context, event):
+        from . import hints
+        from .ops import PickMixin
+        from .valuedrag import NAV
+        et = event.type
+        if et == 'INBETWEEN_MOUSEMOVE' or et in NAV:
+            return {'PASS_THROUGH'}             # the view turns; a gizmo drag needs the in-between moves
+        if hints.handle(event):
+            context.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+        if et in {'LEFTMOUSE', 'RIGHTMOUSE', 'MOUSEMOVE'} and not PickMixin._in_view(context, event):
+            return {'PASS_THROUGH'}             # the sidebar, a header, the navigation gizmo
+        if et == 'MOUSEMOVE' or event.value != 'PRESS':
+            return {'RUNNING_MODAL'}
+        if et in {'LEFTMOUSE', 'RET', 'NUMPAD_ENTER', 'SPACE'}:
+            self._rebuild(context)
+            self._restore_display(context)
+            self._end(context)
+            made = [(bpy.data.objects[s], bpy.data.objects[n]) for s, n in self._made
+                    if s in bpy.data.objects and n in bpy.data.objects]
+            r = self._finish(context, made, self._lines, self._warn)
+            return r if r == {'FINISHED'} else {'CANCELLED'}
+        if et in {'ESC', 'RIGHTMOUSE'}:
+            self._drop_made()
+            self._restore_display(context)
+            self._end(context)
+            return {'CANCELLED'}
+        ch = getattr(event, "unicode", "") or ""
+        keys = [k for k, _, _ in MODE_ITEMS]
+        if et == 'TAB':
+            self.mode = keys[(keys.index(self.mode) + (-1 if event.shift else 1)) % len(keys)]
+        elif et in {'NUMPAD_PLUS', 'UP_ARROW'} or ch in "+=" and ch:
+            self.max_degree = min(CAGE_MAX_DEGREE, self.max_degree + 1)
+        elif et in {'NUMPAD_MINUS', 'DOWN_ARROW'} or ch in "-_" and ch:
+            self.max_degree = max(1, self.max_degree - 1)
+        elif et == 'S':
+            self.faceted_from = 'CAGE' if self.faceted_from == 'SUBDIVIDED' else 'SUBDIVIDED'
+        elif et == 'H':
+            self._show = (self._show + 1) % len(MESH_SHOW)
+        else:
+            return {'RUNNING_MODAL'}
+        self._rebuild(context)
+        return {'RUNNING_MODAL'}
 
 
 def menu_convert(self, context):
