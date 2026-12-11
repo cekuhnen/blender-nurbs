@@ -1819,6 +1819,9 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
                                                 for o in context.selected_objects)
 
     def _sources(self, context):
+        names = getattr(self, "_srcs", None)          # the dialog's: a mesh hidden for the preview is unselected
+        if names is not None:
+            return [bpy.data.objects[n] for n in names if n in bpy.data.objects]
         return [o for o in context.selected_objects if o.type == 'MESH' and not store.is_nurbs(o)]
 
     def _refresh_preview(self, context):
@@ -1848,6 +1851,13 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
             tris.append(pv["tris"])
             lines += pv["lines"]
             guides += pv["guides"]
+        # a mesh shown as a patch is hidden while the dialog is open, so the preview is not inside it
+        shown = {n for n, text in self._info if "CVs" in text}
+        for o in self._sources(context):
+            hide = o.name in shown and o.name not in self._was_hidden
+            if hide != (o.name in self._hid):
+                o.hide_set(hide)
+                (self._hid.add if hide else self._hid.discard)(o.name)
         from . import draw
         draw.pick_overlay["preview"] = ({"tris": np.concatenate(tris), "lines": lines, "guides": guides}
                                         if tris else None)
@@ -1856,9 +1866,19 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
                 a.tag_redraw()
 
     def _clear_preview(self, context):
+        """Preview off, the meshes hidden for it shown and selected again as they were."""
         from . import draw
         draw.pick_overlay["preview"] = None
         self._pv_key = None
+        srcs = self._sources(context)
+        for o in srcs:
+            if o.name in getattr(self, "_hid", ()):
+                o.hide_set(False)
+            o.select_set(True)
+        self._hid = set()
+        act = bpy.data.objects.get(getattr(self, "_active", "") or "")
+        if act is not None:
+            context.view_layer.objects.active = act
         for a in context.screen.areas if context.screen else ():
             if a.type == 'VIEW_3D':
                 a.tag_redraw()
@@ -1868,6 +1888,11 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
         if bpy.app.background:
             return self.execute(context)
         self._pv_key = None
+        srcs = self._sources(context)
+        self._srcs = [o.name for o in srcs]
+        self._active = context.view_layer.objects.active.name if context.view_layer.objects.active else None
+        self._was_hidden = {o.name for o in srcs if o.hide_get()}
+        self._hid = set()
         self._refresh_preview(context)
         return context.window_manager.invoke_props_dialog(self, width=340, title="Mesh to BREP",
                                                           confirm_text="Convert")
