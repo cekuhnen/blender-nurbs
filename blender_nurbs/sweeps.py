@@ -1637,12 +1637,38 @@ def _fit_deviation(G, tu, tv, X, Uu, Uv, du, dv):
 REBUILD_INFO = {}
 
 
+def _holds_source(knots, p, d0, d1, U_new, p_new, tol=1e-9):
+    """True when the new uniform clamped space (U_new, p_new) contains the
+    source's non-rational spline space along one direction: the source's knots
+    (normalised to its domain d0..d1) are clamped, the degree does not drop,
+    and every interior knot of multiplicity m is in U_new at least
+    m + (p_new - p) times (knot insertion + degree elevation). Then the
+    source's own parameters give an exact refit."""
+    if p_new < p:
+        return False
+    K = (np.asarray(knots, float) - d0) / max(d1 - d0, 1e-300)
+    if len(K) < 2 * (p + 1) or np.abs(K[:p + 1]).max() > tol or np.abs(K[-(p + 1):] - 1.0).max() > tol:
+        return False
+    U_new = np.asarray(U_new, float)
+    inner = K[p + 1:len(K) - p - 1]
+    k = 0
+    while k < len(inner):
+        m = int(np.sum(np.abs(inner - inner[k]) <= tol))
+        if int(np.sum(np.abs(U_new - inner[k]) <= tol)) < m + (p_new - p):
+            return False
+        k += m
+    return True
+
+
 def rebuild_surface_text(text, du, dv, su, sv, smoothing=0.0, info=None):
     """Refit an untrimmed surface with the given degrees / spans (uniform knots).
     smoothing 0..1 adds a fairing term: with too few CVs for the shape a plain
     least-squares fit throws CVs far off the surface to cancel each other out;
-    fairing keeps the net calm at the cost of a larger deviation. info (a dict)
-    receives the deviation and the surface's size."""
+    fairing keeps the net calm at the cost of a larger deviation. When the new
+    degrees / spans can hold the source exactly (same layout, more spans that
+    split the old ones, a higher degree over a single span) the refit is exact
+    and smoothing does not apply. info (a dict) receives the deviation, the
+    surface's size and whether the refit was exact."""
     _, ext = _k()
     surf = store.brep_from_text(text).faces()[0].surface()
     (u0, u1), (v0, v1) = surf.u_domain(), surf.v_domain()
@@ -1651,13 +1677,25 @@ def rebuild_surface_text(text, du, dv, su, sv, smoothing=0.0, info=None):
     mu, mv = max(mu, 40), max(mv, 40)
     us, vs = np.linspace(0, 1, mu), np.linspace(0, 1, mv)
     G = np.array([[surf.evaluate(u0 + (u1 - u0) * a, v0 + (v1 - v0) * b) for b in vs] for a in us])
-    # fit against averaged chord-length parameters, not the old surface's own
-    # parameters: a surface whose parameter speed varies (e.g. a plane with evenly
-    # spaced cubic CVs) would otherwise bunch the new CVs together
-    tu, tv = _avg_chord(G, 0), _avg_chord(G, 1)
     Uu, Uv = geom.clamped_uniform_knots(nu, du), geom.clamped_uniform_knots(nv, dv)
+    # where the new space holds the source's (a non-rational spline), fit on the
+    # source's own parameters: the refit is exact. Elsewhere fit against averaged
+    # chord-length parameters: a surface whose parameter speed varies (e.g. a
+    # plane with evenly spaced cubic CVs, rebuilt to fewer spans) would otherwise
+    # bunch the new CVs together
+    hold_u = hold_v = False
+    try:
+        d = ext.surface_cvs(surf)
+        if not d["weights"] or np.allclose(d["weights"], 1.0, rtol=0.0, atol=1e-12):
+            hold_u = _holds_source(d["knots_u"], int(d["degree_u"]), u0, u1, Uu, du)
+            hold_v = _holds_source(d["knots_v"], int(d["degree_v"]), v0, v1, Uv, dv)
+    except Exception:          # no CV net (e.g. an exact offset): fit as before
+        pass
+    tu = us.copy() if hold_u else _avg_chord(G, 0)
+    tv = vs.copy() if hold_v else _avg_chord(G, 1)
+    exact = hold_u and hold_v
     Av, Au = geom.interp_matrix(tv, Uv, dv, nv), geom.interp_matrix(tu, Uu, du, nu)
-    w = rebuild_fair_weight(smoothing)
+    w = 0.0 if exact else rebuild_fair_weight(smoothing)
     if w > 0.0:
         X = _fair_fit(G, Au, Av, _fair_greville(Uu, du, nu), _fair_greville(Uv, dv, nv), w)                                                   # (nu, nv, 3)
     else:
@@ -1667,6 +1705,7 @@ def rebuild_surface_text(text, du, dv, su, sv, smoothing=0.0, info=None):
     if info is not None:
         info["deviation"] = _fit_deviation(G, tu, tv, X, Uu, Uv, du, dv)
         info["size"] = float(np.linalg.norm(G.reshape(-1, 3).max(0) - G.reshape(-1, 3).min(0)))
+        info["exact"] = exact
     pts = [tuple(map(float, X[i, j])) for i in range(nu) for j in range(nv)]
     s = ext.surface_from_cvs(du, dv, pts, Uu, Uv)
     return store.brep_to_text(ext.brep_from_surface(s))
@@ -1694,6 +1733,8 @@ def draw_rebuild_deviation(lay, context, objs):
     row = lay.row()
     row.alert = bad
     row.label(text=f"Max deviation {txt} ({100 * rel:.2g}% of size)", icon='ERROR' if bad else 'CHECKMARK')
+    if all(i.get("exact") for i in infos):
+        lay.label(text="Exact: these spans hold the original (Smoothing not used)", icon='INFO')
     if bad:
         lay.label(text="Too few spans for this shape: add spans, or raise Smoothing for calmer CVs", icon='INFO')
 

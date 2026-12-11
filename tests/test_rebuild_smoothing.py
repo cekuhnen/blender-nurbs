@@ -80,17 +80,30 @@ check("readout matches the kernel's closest-point distance", abs(far - dev1) < 0
       f"readout {dev1:.4f} kernel {far:.4f}")
 bpy.data.objects.remove(src)
 
-# the source's own layout: close (not exact: the fit runs on chord-length
-# parameters, and the bump makes those differ from the source's), and the
-# default smoothing adds little to it
-ex = bumped("Exact"); select(ex)
-bpy.ops.nproto.rebuild_surface(degree_u=3, degree_v=3, spans_u=4, spans_v=3, smoothing=0.0)
-d1 = sweeps.REBUILD_INFO[ex.name]["deviation"]
-ex2 = bumped("ExactSmooth"); select(ex2)
-bpy.ops.nproto.rebuild_surface(degree_u=3, degree_v=3, spans_u=4, spans_v=3)        # default smoothing
-d2 = sweeps.REBUILD_INFO[ex2.name]["deviation"]
-check("same layout: under 1% of the size, default smoothing adds under 0.2%", d1 < 0.01 * 7.2
-      and d2 < d1 + 0.002 * 7.2, f"{d1:.4f} -> {d2:.4f}")
+# a layout that holds the source (its own, spans split, a higher degree over
+# one span): the refit is exact, with any smoothing, and its CVs are the
+# source's own where the layout is the same
+def exact_case(name, **kw):
+    o = bumped(name); select(o)
+    bpy.ops.nproto.rebuild_surface(**kw)
+    inf = sweeps.REBUILD_INFO[o.name]
+    return o, inf["deviation"], inf.get("exact")
+
+ex, d1, e1 = exact_case("Exact", degree_u=3, degree_v=3, spans_u=4, spans_v=3, smoothing=0.0)
+_, d2, e2 = exact_case("ExactSmooth", degree_u=3, degree_v=3, spans_u=4, spans_v=3)          # default smoothing
+got = np.array(ext.surface_cvs(store.get_surfaces(ex)[0])["points"]).reshape(7, 6, 3)
+check("own layout: exact, the source's own CVs, smoothing not applied", e1 and e2 and d1 < 1e-9 and d2 < 1e-9
+      and np.abs(got - P).max() < 1e-9, f"{d1:.1e} {d2:.1e} CVs off {np.abs(got - P).max():.1e}")
+_, d3, e3 = exact_case("Split", degree_u=3, degree_v=3, spans_u=8, spans_v=6)
+check("spans split in two: exact", e3 and d3 < 1e-9, f"{d3:.1e}")
+_, d4, e4 = exact_case("Fewer", degree_u=3, degree_v=3, spans_u=3, spans_v=3, smoothing=0.0)
+check("fewer spans: a fit, not exact", not e4 and d4 > 1e-3, f"{d4:.1e}")
+bez = store.new_object(ctx, "Bez", ext.surface_from_cvs(3, 3, [tuple(map(float, P[i, j])) for i in (0, 2, 4, 6) for j in (0, 2, 3, 5)],
+                                                        geom.clamped_uniform_knots(4, 3), geom.clamped_uniform_knots(4, 3), None))
+bez[store.PROP_NATURAL] = 1; select(bez)
+bpy.ops.nproto.rebuild_surface(degree_u=5, degree_v=4, spans_u=2, spans_v=3)
+check("one-span cubic to degree 5 x 4, more spans: exact", sweeps.REBUILD_INFO[bez.name].get("exact")
+      and sweeps.REBUILD_INFO[bez.name]["deviation"] < 1e-9, f"{sweeps.REBUILD_INFO[bez.name]['deviation']:.1e}")
 
 # a flat evenly spaced plane is unbiased by smoothing (fairing energy 0)
 bpy.ops.nproto.add_primitive(kind="PLANE", width=3, depth=3, pl_degree_u=3, pl_degree_v=3, spans_u=5, spans_v=5)
