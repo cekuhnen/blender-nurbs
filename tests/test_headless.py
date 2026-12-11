@@ -9776,17 +9776,20 @@ _m2r["CV Patch by hand on a grid without the modifier, Max Degree 2: two spans e
 _r, _S, _d, _f = _cage_run(_cage("M2B_CageAuto", 4, 4, sub=False))
 _m2r["Auto on a grid without Subdivision Surface: Body (not a CV patch)"] = \
     _r == {'FINISHED'} and ctx.active_object.name.endswith("BREP")
-from blender_nurbs import mesh_brep as _mb
-_cpv = _cage("M2B_CagePreview", 5, 4)
-_C, _ = _mb.cage_cvs(_cpv)
-_pv = _mb.cage_preview(_C, per_span=400)
-_r, _S, _d, _f = _cage_run(_cpv)
-_Mn = np.array(geom.world_matrix(ctx.active_object))
-_uv = np.random.default_rng(0).random((40, 2))
-_E = _S.at(_uv[:, 0], _uv[:, 1], 0)[0, 0] @ _Mn[:3, :3].T + _Mn[:3, 3]
-_m2r["the dialog's preview lies on the patch it makes, with its 5 + 4 CV net lines"] = \
-    np.linalg.norm(_E[:, None] - _pv["tris"].reshape(-1, 3)[None], axis=2).min(1).max() < 0.01 \
-    and len(_pv["guides"]) == 9
+bpy.ops.mesh.primitive_cube_add(location=(60, 40, 40))
+_fc = ctx.active_object
+_fc.modifiers.new("Subdivision", 'SUBSURF').levels = 2
+_cage_run(_fc, mode='FACETED')
+_fb = store.get_brep(ctx.active_object)
+_m2r["Faceted: a subdivided cube (level 2) is 96 BREP faces, a closed solid"] = \
+    len(_fb.faces()) == 96 and bool(_fb.is_manifold_solid())
+_fc.hide_set(False)
+_cage_run(_fc, mode='FACETED', faceted_from='CAGE')
+_m2r["Faceted from the cage: the cube's 6 planes"] = len(store.get_brep(ctx.active_object).faces()) == 6
+_fg = _cage("M2B_FacetGrid", 4, 4)
+_cage_run(_fg, mode='FACETED', faceted_from='CAGE')
+_m2r["Faceted: a twisted 4 x 4 cage sheet, one face per quad (bilinear where twisted)"] = \
+    len(store.get_brep(ctx.active_object).faces()) == 9
 bpy.ops.mesh.primitive_cube_add(location=(40, 40, 40))
 _r, _S, _d, _f = _cage_run(ctx.active_object, mode='CV_PATCH')
 _m2r["CV Patch refuses a mesh that is not one quad grid"] = _r == {'CANCELLED'}
