@@ -400,12 +400,11 @@ def trimmed_mesh(brep, fi, E, angle_deg, chord_rel, diag, curv=False, edge_abs=0
     every triangle split in (u, v) as finely as it needs, neighbouring
     triangles meeting point for point along their shared edges."""
     single = _single_face(brep, fi)
-    pb, _ = single.tessellate(chord_height_tolerance=max(chord_rel, 0.002) * diag,
-                              curve_angle_tolerance_deg=angle_deg,
-                              surface_angle_tolerance_deg=COARSE_ANGLE,
-                              max_edge_length=4.0 * edge_abs,
-                              allow_partial=True, return_failures=True)
-    a = pb.to_numpy_arrays()
+    a, _ = store.mesh_arrays(store._k()[0], single, chord_height_tolerance=max(chord_rel, 0.002) * diag,
+                             curve_angle_tolerance_deg=angle_deg,
+                             surface_angle_tolerance_deg=COARSE_ANGLE,
+                             max_edge_length=4.0 * edge_abs,
+                             allow_partial=True, return_failures=True)
     P0 = np.asarray(a["points"], float)
     f = np.asarray(a["faces"])
     if not len(f):
