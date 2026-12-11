@@ -37,14 +37,22 @@ their facets. Then the other cylinders are added, holes cut and each radius fill
 kernel's rolling-ball fillet (kernel/worker.py, job "mesh_to_brep"). The
 fillets become Edge Fillet steps in the object's history, so their radius
 stays editable. What is not recognised keeps its facets; if the rebuild
-fails, the body is made of the mesh's flat regions."""
+fails, the body is made of the mesh's flat regions.
+
+CV Patch (convert_cage) is the other way in: a quad-grid sheet modelled as
+the cage of a Subdivision Surface, standing in for one NURBS patch. Its
+vertices are taken as they are -- the cage, not the subdivided mesh -- as the
+CVs of one NURBS surface with the same U x V layout: up to 8 x 8 vertices is
+one span of degree vertices - 1 each way (degree 7 at most); a larger grid
+gets uniform spans of the highest degree. Auto uses it for a sheet that is one
+rectangular quad grid with a Subdivision Surface modifier."""
 
 import math
 
 import bmesh
 import bpy
 import numpy as np
-from bpy.props import BoolProperty, FloatProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty
 from mathutils import Matrix, Vector
 
 from . import features, jobs, store
@@ -1666,14 +1674,130 @@ def convert(context, obj, rel_tol=1e-5, fillets=True, rings=True, cones=True):
     return new, summary, note
 
 
+CAGE_MAX_DEGREE = 7
+
+
+def cage_grid(obj):
+    """The vertex grid (nu x nv indices) of a mesh object's own mesh (its cage: no modifiers) if it is one
+    rectangular grid of quads, else None."""
+    from .scanpatch import grid_order
+    me = obj.data
+    if len(me.polygons) == 0:
+        return None
+    try:
+        return grid_order(len(me.vertices), [tuple(p.vertices) for p in me.polygons])
+    except ValueError:
+        return None
+
+
+def has_subsurf(obj):
+    return any(m.type == 'SUBSURF' for m in obj.modifiers)
+
+
+def cage_cvs(obj):
+    """(CVs nu x nv x 3 in world space, the grid's vertex indices) of a quad-grid mesh object's cage, the grid
+    turned so that u x v points the way its faces do. RuntimeError for anything but one rectangular quad grid."""
+    from .scanpatch import grid_order
+    from . import geom
+    me = obj.data
+    if len(me.polygons) == 0:
+        raise RuntimeError("the mesh has no faces")
+    try:
+        G = grid_order(len(me.vertices), [tuple(p.vertices) for p in me.polygons])
+    except ValueError:
+        raise RuntimeError("CV Patch needs one rectangular grid of quads (the cage of a single patch)") from None
+    V = np.empty(len(me.vertices) * 3)
+    me.vertices.foreach_get("co", V)
+    V = V.reshape(-1, 3)
+    # the patch faces the way the mesh's faces do: u x v at the corner along the normal of the quad there
+    a, b, c = G[0, 0], G[1, 0], G[0, 1]
+    quad = next(p for p in me.polygons if {a, b, c} <= set(p.vertices))
+    if float(np.dot(np.cross(V[b] - V[a], V[c] - V[a]), np.array(quad.normal))) < 0.0:
+        G = G.T.copy()
+    W = np.array(geom.world_matrix(obj))
+    return (V @ W[:3, :3].T + W[:3, 3])[G], G
+
+
+def cage_layout(nu, nv, max_degree=CAGE_MAX_DEGREE):
+    """(degree u, knots u, degree v, knots v) for an nu x nv CV grid."""
+    from .scanpatch import degree_and_knots
+    max_degree = max(1, min(int(max_degree), CAGE_MAX_DEGREE))
+    return (*degree_and_knots(nu, max_degree), *degree_and_knots(nv, max_degree))
+
+
+def cage_preview(C, max_degree=CAGE_MAX_DEGREE, per_span=16):
+    """The patch a world-space CV grid makes, for the live preview: {"tris": (k, 3, 3), "lines": its outline and
+    span lines, "guides": the CV net}."""
+    from . import geom
+    nu, nv = C.shape[:2]
+    du, Ku, dv, Kv = cage_layout(nu, nv, max_degree)
+    su, sv = nu - du, nv - dv
+    tu = np.linspace(0.0, 1.0, su * per_span + 1)
+    tv = np.linspace(0.0, 1.0, sv * per_span + 1)
+    Bu = np.asarray(geom.interp_matrix(tu, Ku, du, nu), float)
+    Bv = np.asarray(geom.interp_matrix(tv, Kv, dv, nv), float)
+    S = np.einsum("ai,ijk,bj->abk", Bu, C, Bv)                  # (len tu, len tv, 3)
+    q00, q10, q01, q11 = S[:-1, :-1], S[1:, :-1], S[:-1, 1:], S[1:, 1:]
+    tris = np.concatenate([np.stack([q00, q10, q11], -2).reshape(-1, 3, 3),
+                           np.stack([q00, q11, q01], -2).reshape(-1, 3, 3)])
+    lines = [S[i * per_span] for i in range(su + 1)] + [S[:, j * per_span] for j in range(sv + 1)]
+    net = (0.75, 0.75, 0.78, 0.9)
+    guides = [(C[i], net) for i in range(nu)] + [(C[:, j], net) for j in range(nv)]
+    return {"tris": tris, "lines": [l.tolist() for l in lines], "guides": [(g.tolist(), c) for g, c in guides]}
+
+
+def convert_cage(context, obj, max_degree=CAGE_MAX_DEGREE):
+    """(new NURBS object, summary, warning or None): the mesh's cage vertices as the CVs of one NURBS patch."""
+    me = obj.data
+    Cw, _ = cage_cvs(obj)
+    loc, rot, _ = obj.matrix_world.decompose()
+    M = Matrix.Translation(loc) @ rot.to_matrix().to_4x4()     # the patch keeps place and turn, the scale is in its CVs
+    Mi = np.array(M.inverted())
+    C = Cw @ Mi[:3, :3].T + Mi[:3, 3]                           # nu x nv x 3 in the new object's frame
+    nu, nv = C.shape[:2]
+    du, Ku, dv, Kv = cage_layout(nu, nv, max_degree)
+    _, ext = store._k()
+    pts = [tuple(map(float, C[i, j])) for i in range(nu) for j in range(nv)]
+    surf = ext.surface_from_cvs(du, dv, pts, Ku, Kv)
+    new = store.new_object(context, obj.name + " Patch", surf, M)
+    for coll in obj.users_collection:
+        if new.name not in coll.objects:
+            coll.objects.link(new)
+    if context.collection and new.name in context.collection.objects and context.collection not in obj.users_collection:
+        context.collection.objects.unlink(new)
+    for mat in me.materials:
+        new.data.materials.append(mat)
+    spans = (nu - du, nv - dv)
+    summary = f"CV patch {nu} x {nv} CVs, degree {du} x {dv}" + (
+        "" if spans == (1, 1) else f", {spans[0]} x {spans[1]} spans")
+    note = None
+    cr = me.attributes.get("crease_edge")
+    if cr is not None and any(d.value > 0.0 for d in cr.data):
+        note = "edge creases are not carried over (the patch is smooth)"
+    return new, summary, note
+
+
 class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
     """Rebuild the selected mesh objects as NURBS bodies: flat faces become planes,
     round holes and cylinders exact cylinders, round tapers exact cones, bevels (Profile 0.5) fillets of the
-    bevel's radius, which stay editable in the Feature panel. The meshes are kept (hidden)"""
+    bevel's radius, which stay editable in the Feature panel. A quad-grid sheet (a Subdivision Surface cage)
+    becomes one NURBS patch whose CVs are its vertices (CV Patch). The meshes are kept (hidden)"""
     bl_idname = "nproto.mesh_to_brep"
     bl_label = "Mesh to BREP"
     bl_options = {'REGISTER', 'UNDO'}
 
+    mode: EnumProperty(name="Convert", default='AUTO',
+                       items=[('AUTO', "Auto", "CV Patch for a mesh that is one rectangular grid of quads with a "
+                                               "Subdivision Surface modifier, Body for anything else"),
+                              ('BODY', "Body", "Recognise planes, fillets, holes, cylinders and cones and rebuild "
+                                               "the mesh as a NURBS body"),
+                              ('CV_PATCH', "CV Patch", "The mesh is the cage of one patch (a quad grid, as for a "
+                                                       "Subdivision Surface): its vertices become the CVs of one "
+                                                       "NURBS surface with the same U x V layout")],
+                       description="How the mesh becomes NURBS")
+    max_degree: IntProperty(name="Max Degree", default=CAGE_MAX_DEGREE, min=1, max=CAGE_MAX_DEGREE,
+                            description="CV Patch: highest degree each way. A grid of up to degree + 1 vertices "
+                                        "is one span of degree vertices - 1; more vertices make more spans")
     fillets: BoolProperty(name="Fillets", default=True,
                           description="Bevels with a round profile (Profile 0.5, 2 or more segments) become "
                                       "fillets of the bevel's radius; off: they keep their facets")
@@ -1694,12 +1818,103 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
         return context.mode == 'OBJECT' and any(o.type == 'MESH' and not store.is_nurbs(o)
                                                 for o in context.selected_objects)
 
+    def _sources(self, context):
+        return [o for o in context.selected_objects if o.type == 'MESH' and not store.is_nurbs(o)]
+
+    def _refresh_preview(self, context):
+        """The CV patches the dialog's settings make, drawn in the viewport (Body has no preview: it needs the
+        kernel run)."""
+        key = (self.mode, self.max_degree)
+        if getattr(self, "_pv_key", None) == key:
+            return
+        self._pv_key = key
+        self._info = []
+        tris, lines, guides = [], [], []
+        for o in self._sources(context):
+            if not self._as_patch(o):
+                self._info.append((o.name, "Body (recognised on Convert)"))
+                continue
+            try:
+                C, _ = cage_cvs(o)
+            except RuntimeError as exc:
+                self._info.append((o.name, str(exc)))
+                continue
+            nu, nv = C.shape[:2]
+            du, _, dv, _ = cage_layout(nu, nv, self.max_degree)
+            spans = (nu - du, nv - dv)
+            self._info.append((o.name, f"{nu} x {nv} CVs, degree {du} x {dv}"
+                               + ("" if spans == (1, 1) else f", {spans[0]} x {spans[1]} spans")))
+            pv = cage_preview(C, self.max_degree)
+            tris.append(pv["tris"])
+            lines += pv["lines"]
+            guides += pv["guides"]
+        from . import draw
+        draw.pick_overlay["preview"] = ({"tris": np.concatenate(tris), "lines": lines, "guides": guides}
+                                        if tris else None)
+        for a in context.screen.areas if context.screen else ():
+            if a.type == 'VIEW_3D':
+                a.tag_redraw()
+
+    def _clear_preview(self, context):
+        from . import draw
+        draw.pick_overlay["preview"] = None
+        self._pv_key = None
+        for a in context.screen.areas if context.screen else ():
+            if a.type == 'VIEW_3D':
+                a.tag_redraw()
+
+    def invoke(self, context, event):
+        """Ask first, with the CV patch shown as it will be made; the redo panel adjusts it again afterwards."""
+        if bpy.app.background:
+            return self.execute(context)
+        self._pv_key = None
+        self._refresh_preview(context)
+        return context.window_manager.invoke_props_dialog(self, width=340, title="Mesh to BREP",
+                                                          confirm_text="Convert")
+
+    def check(self, context):
+        self._refresh_preview(context)
+        return True
+
+    def cancel(self, context):
+        self._clear_preview(context)
+
+    def draw(self, context):
+        lay = self.layout
+        lay.use_property_split = True
+        lay.prop(self, "mode", expand=True)
+        if getattr(self, "_pv_key", None) is not None:          # the dialog (not the redo panel)
+            self._refresh_preview(context)
+            box = lay.box().column(align=True)
+            for name, text in getattr(self, "_info", ()):
+                box.label(text=f"{name}: {text}", icon='SURFACE_NSURFACE' if "CVs" in text else 'MESH_CUBE')
+        col = lay.column()
+        col.active = self.mode != 'BODY'
+        col.prop(self, "max_degree")
+        col = lay.column()
+        col.active = self.mode != 'CV_PATCH'
+        col.prop(self, "fillets")
+        col.prop(self, "rings")
+        col.prop(self, "cones")
+        col.prop(self, "tolerance")
+        lay.prop(self, "hide_original")
+
+    def _as_patch(self, obj):
+        if self.mode == 'AUTO':
+            return has_subsurf(obj) and cage_grid(obj) is not None
+        return self.mode == 'CV_PATCH'
+
     def execute(self, context):
-        srcs = [o for o in context.selected_objects if o.type == 'MESH' and not store.is_nurbs(o)]
+        if getattr(self, "_pv_key", None) is not None:
+            self._clear_preview(context)
+        srcs = self._sources(context)
         made, lines, warn = [], [], []
         for src in srcs:
             try:
-                new, summary, note = convert(context, src, self.tolerance, self.fillets, self.rings, self.cones)
+                if self._as_patch(src):
+                    new, summary, note = convert_cage(context, src, self.max_degree)
+                else:
+                    new, summary, note = convert(context, src, self.tolerance, self.fillets, self.rings, self.cones)
             except (jobs.JobError, RuntimeError) as exc:
                 warn.append(f"{src.name}: not converted ({exc})")
                 continue

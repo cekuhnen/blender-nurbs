@@ -9721,6 +9721,75 @@ _m2r["the operator converts the selected meshes, hides them and selects the new 
     _r == {'FINISHED'} and len(_sel) == 2 and all(store.is_nurbs(o_) for o_ in _sel) \
     and all(o_.hide_get() and o_.hide_render for o_ in _srcs)
 _m2r["the operator needs a mesh selected (not a NURBS body)"] = not bpy.ops.nproto.mesh_to_brep.poll()
+# CV Patch: a quad-grid cage (Subdivision Surface) -> one NURBS patch whose CVs are its vertices
+from blender_nurbs import surfeval as _sfe
+def _cage(name, nu, nv, sub=True, flip=False):
+    b_ = _bmx.new()
+    vs_ = [[b_.verts.new((i_, j_, 0.3 * math.sin(i_) * math.cos(0.7 * j_))) for j_ in range(nv)] for i_ in range(nu)]
+    for i_ in range(nu - 1):
+        for j_ in range(nv - 1):
+            q_ = [vs_[i_][j_], vs_[i_ + 1][j_], vs_[i_ + 1][j_ + 1], vs_[i_][j_ + 1]]
+            b_.faces.new(q_[::-1] if flip else q_)
+    me_ = bpy.data.meshes.new(name)
+    b_.to_mesh(me_)
+    b_.free()
+    o_ = bpy.data.objects.new(name, me_)
+    ctx.scene.collection.objects.link(o_)
+    if sub:
+        o_.modifiers.new("Subdivision", 'SUBSURF')
+    return o_
+def _cage_run(o_, **kw):
+    for x_ in ctx.view_layer.objects:
+        x_.select_set(x_ is o_)
+    ctx.view_layer.objects.active = o_
+    r_ = bpy.ops.nproto.mesh_to_brep(**kw)
+    n_ = ctx.active_object
+    if r_ != {'FINISHED'} or n_ is o_:
+        return r_, None, 1.0, False
+    S_ = _sfe.Surf(store.get_brep(n_).faces()[0].surface())
+    Mn_, Mo_ = np.array(geom.world_matrix(n_)), np.array(geom.world_matrix(o_))
+    P_ = S_.Pw[..., :3].reshape(-1, 3) @ Mn_[:3, :3].T + Mn_[:3, 3]
+    V_ = np.array([v_.co for v_ in o_.data.vertices]) @ Mo_[:3, :3].T + Mo_[:3, 3]
+    d_ = max(np.linalg.norm(V_ - P_[:, None], axis=2).min(0).max(), np.linalg.norm(P_ - V_[:, None], axis=2).min(0).max())
+    D_ = S_.at(np.array([0.5]), np.array([0.5]), 1)
+    nrm_ = np.cross(D_[1, 0][0] @ Mn_[:3, :3].T, D_[0, 1][0] @ Mn_[:3, :3].T)
+    fn_ = np.mean([np.linalg.inv(Mo_[:3, :3]).T @ np.array(p_.normal) for p_ in o_.data.polygons], axis=0)
+    return r_, S_, d_, float(np.dot(nrm_, fn_)) > 0.0
+_c4 = _cage("M2B_Cage4", 4, 4)
+_r, _S, _d, _f = _cage_run(_c4)
+_m2r["Auto: a 4 x 4 cage with Subdivision Surface is one degree 3 x 3 patch on its vertices, facing its way"] = \
+    _S is not None and (_S.p, _S.q, _S.nu, _S.nv) == (3, 3, 4, 4) and _d < 1e-9 and _f
+_c53 = _cage("M2B_Cage53", 5, 3, flip=True)
+_c53.location, _c53.rotation_euler, _c53.scale = (3, -2, 1), (0.3, 0.5, 1.1), (2, 1, 0.5)
+ctx.view_layer.update()
+_r, _S, _d, _f = _cage_run(_c53)
+_m2r["a moved, turned, scaled 5 x 3 cage (faces wound the other way): degree 4 x 2 (or 2 x 4) on its vertices"] = \
+    _S is not None and {_S.p, _S.q} == {4, 2} and _S.nu * _S.nv == 15 and _d < 1e-5 and _f
+_r, _S, _d, _f = _cage_run(_cage("M2B_Cage8", 8, 8))
+_m2r["an 8 x 8 cage: one span of degree 7 each way"] = _S is not None and (_S.p, _S.q) == (7, 7) and _d < 1e-9
+_r, _S, _d, _f = _cage_run(_cage("M2B_Cage10", 10, 4))
+_m2r["a 10 x 4 cage: degree 7 in more spans, 3 the other way"] = \
+    _S is not None and {_S.p, _S.q} == {7, 3} and _S.nu * _S.nv == 40 and _d < 1e-9
+_r, _S, _d, _f = _cage_run(_cage("M2B_CagePlain", 4, 4, sub=False), mode='CV_PATCH', max_degree=2)
+_m2r["CV Patch by hand on a grid without the modifier, Max Degree 2: two spans each way"] = \
+    _S is not None and (_S.p, _S.q, _S.nu, _S.nv) == (2, 2, 4, 4) and _d < 1e-9
+_r, _S, _d, _f = _cage_run(_cage("M2B_CageAuto", 4, 4, sub=False))
+_m2r["Auto on a grid without Subdivision Surface: Body (not a CV patch)"] = \
+    _r == {'FINISHED'} and ctx.active_object.name.endswith("BREP")
+from blender_nurbs import mesh_brep as _mb
+_cpv = _cage("M2B_CagePreview", 5, 4)
+_C, _ = _mb.cage_cvs(_cpv)
+_pv = _mb.cage_preview(_C, per_span=400)
+_r, _S, _d, _f = _cage_run(_cpv)
+_Mn = np.array(geom.world_matrix(ctx.active_object))
+_uv = np.random.default_rng(0).random((40, 2))
+_E = _S.at(_uv[:, 0], _uv[:, 1], 0)[0, 0] @ _Mn[:3, :3].T + _Mn[:3, 3]
+_m2r["the dialog's preview lies on the patch it makes, with its 5 + 4 CV net lines"] = \
+    np.linalg.norm(_E[:, None] - _pv["tris"].reshape(-1, 3)[None], axis=2).min(1).max() < 0.01 \
+    and len(_pv["guides"]) == 9
+bpy.ops.mesh.primitive_cube_add(location=(40, 40, 40))
+_r, _S, _d, _f = _cage_run(ctx.active_object, mode='CV_PATCH')
+_m2r["CV Patch refuses a mesh that is not one quad grid"] = _r == {'CANCELLED'}
 for k_, v_ in _m2r.items():
     check("Mesh to BREP: " + k_, v_)
 
