@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _nproto_kernel as sm  # noqa: E402
 from harden import harden  # noqa: E402
 from natext import extend_curve, extend_grid  # noqa: E402
+from polymesh import mesh_arrays  # noqa: E402
 
 harden(sm)               # end-of-range curve evaluation that every kernel build accepts
 
@@ -235,7 +236,7 @@ class SurfaceCutter:
     def __init__(self, job, key, brep=None):
         np = _np()
         self.job, self.key, self.brep = job, key, brep    # brep: the cutter extended to reach across
-        arr = self._brep().tessellate(chord_height_tolerance=0.0005).to_numpy_arrays()
+        arr, _ = mesh_arrays(sm, self._brep(), chord_height_tolerance=0.0005)
         self.P = arr["points"].astype(float)
         self.N = arr["normals"].astype(float)
 
@@ -1462,7 +1463,7 @@ class PullCutter(SurfaceCutter):
         self.sheets = pull_sheets(target, data)
         P, N = [], []
         for sh in self.sheets:
-            arr = sh.tessellate(chord_height_tolerance=0.0005).to_numpy_arrays()
+            arr, _ = mesh_arrays(sm, sh, chord_height_tolerance=0.0005)
             P.append(arr["points"].astype(float))
             N.append(arr["normals"].astype(float))
         self.P, self.N = np.concatenate(P), np.concatenate(N)
@@ -2211,10 +2212,9 @@ def _mesh_volume(b):
     try:
         lo, hi = (np.array(v, float) for v in b.bounding_box())
         size = float(np.linalg.norm(hi - lo)) or 1.0
-        pb, fails = b.tessellate(chord_height_tolerance=0.02 * size, curve_angle_tolerance_deg=45.0,
-                                 surface_angle_tolerance_deg=45.0, max_edge_length=0.0,
-                                 allow_partial=True, return_failures=True)
-        a = pb.to_numpy_arrays()
+        a, fails = mesh_arrays(sm, b, chord_height_tolerance=0.02 * size, curve_angle_tolerance_deg=45.0,
+                               surface_angle_tolerance_deg=45.0, max_edge_length=0.0,
+                               allow_partial=True, return_failures=True)
         P, f = np.asarray(a["points"], float), np.asarray(a["faces"])
         if not fails and len(f) and len(f) % 4 == 0 and np.all(f[0::4] == 3):
             T = f.reshape(-1, 4)[:, 1:]
