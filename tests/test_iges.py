@@ -141,7 +141,8 @@ def uv_report(path):
         for a, b in zip(pieces, pieces[1:] + pieces[:1]):
             closes &= bool(np.linalg.norm(ii._ends(a)[1][:2] - ii._ends(b)[0][:2]) < 1e-9)
         P3 = np.array([uvmap(u, v) for u, v in Q])
-        dense = np.vstack([ii._eval_spans(p, 2049) for p in R.components(e.params[3])])
+        # about 2000 points per trim piece (per span on curves of few spans, fewer on many)
+        dense = np.vstack([ii._eval_spans(p, max(17, 2049 // max(1, len(p)))) for p in R.components(e.params[3])])
         worst = max(worst, float(_seg_dist(P3, dense).max()))
     return n, worst, closes, inside
 
@@ -353,18 +354,32 @@ ctx.view_layer.update()
 offs = [of1, of2, of3]
 check("offsets: three Offset faces made", all(r == {'FINISHED'} for r in (r1, r2, r3)))
 want_d = {"Offset Loft": 1.5, "Offset Twice": 1.0, "Offset Mirror": 1.0}
-for unit, mm in (("MM", 1.0), ("IN", 25.4)):
-    path = os.path.join(TMP, f"offsets_{unit}.igs")
-    st = ie.export_iges(path, offs, unit=unit, mode="SURFACES")
-    check(f"offsets/{unit}: written as offset surfaces (140) with UV trims",
-          st["offsets"] == 3 and st["uv_faces"] == 3 and st["uv_missing"] == 0 and not st["failed"], f"{st}")
+for omode, unit, mm in (("FITTED", "MM", 1.0), ("FITTED", "IN", 25.4), ("EXACT", "MM", 1.0), ("EXACT", "IN", 25.4)):
+    tag = f"offsets {omode}/{unit}"
+    path = os.path.join(TMP, f"offsets_{omode}_{unit}.igs")
+    st = ie.export_iges(path, offs, unit=unit, mode="SURFACES", offsets=omode)
     ig = ii.IgesFile(open(path).read())
-    ds = sorted(abs(float(e.params[3])) * mm for e in ig.ents.values() if e.etype == 140)
-    check(f"offsets/{unit}: the 140 distances in the file's unit", np.allclose(ds, sorted(want_d.values()), atol=1e-9),
-          f"{ds}")
+    n140 = sum(1 for e in ig.ents.values() if e.etype == 140)
+    if omode == "EXACT":
+        check(f"{tag}: written as offset surfaces (140) with UV trims",
+              st["offsets"] == 3 and n140 == 3 and st["uv_faces"] == 3 and st["uv_missing"] == 0 and not st["failed"],
+              f"{st}")
+        ds = sorted(abs(float(e.params[3])) * mm for e in ig.ents.values() if e.etype == 140)
+        check(f"{tag}: the 140 distances in the file's unit", np.allclose(ds, sorted(want_d.values()), atol=1e-9),
+              f"{ds}")
+        surf_tol = 1e-6
+    else:
+        # fitted within 1e-7 of the body's size (about 37 mm here)
+        check(f"{tag}: written as fitted B-splines (128, no 140) with UV trims, within 1e-7 of the size",
+              st["offsets_fitted"] == 3 and n140 == 0 and st["uv_faces"] == 3 and st["uv_missing"] == 0
+              and not st["failed"] and st["offset_fit_dev"] <= 1e-7 * 40 / mm, f"{st}")
+        surf_tol = 1e-7 * 40
+        n, worst, closes, inside = uv_report(path)
+        check(f"{tag}: UV trims on the fitted surface lie on the 3D trims, close, stay in the domain",
+              n == 3 and worst * mm < 1e-5 and closes and inside, f"{n} loops, {worst * mm:.2e} mm")
     res, _, rep = ii.read_iges(path, scale=1000.0)
     got = {n: b for n, b, _ in res}
-    check(f"offsets/{unit}: read back by name, no failures", rep["failed"] == 0 and set(got) == set(want_d), f"{list(got)}")
+    check(f"{tag}: read back by name, no failures", rep["failed"] == 0 and set(got) == set(want_d), f"{list(got)}")
     for o in offs:
         b = got.get(o.name)
         if b is None:
@@ -391,8 +406,8 @@ for unit, mm in (("MM", 1.0), ("IN", 25.4)):
                 q = _foot(s_, pl, q)
                 edev = max(edev, float(np.linalg.norm(M[:3, :3] @ (np.array(s_.evaluate(*q), float) - pl))) * 1000.0)
         a1, a0 = area(b), exact_area_mm2(o)
-        check(f"offsets/{unit}: {o.name} the same surface, edges and area as the exact offset",
-              dev < 1e-6 and edev < 1e-6 and abs(a1 - a0) <= 1e-6 * a0,
+        check(f"{tag}: {o.name} the same surface, edges and area as the exact offset",
+              dev < surf_tol and edev < 1e-6 and abs(a1 - a0) <= 1e-6 * a0,
               f"surface {dev:.1e} mm, edges {edev:.1e} mm, area {a1:.6f}/{a0:.6f}")
 
 print("ALL OK" if ok else "FAILURES")

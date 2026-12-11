@@ -1,9 +1,11 @@
 """IGES 5.3 export of NURBS objects.
 
 Exact geometry, as IGES carries free-form CAD data: every face's surface is a
-rational B-spline surface (type 128; the kernel's exact offsets as offset
-surfaces, 140, of their basis), every edge a rational B-spline curve (126)
-cut exactly to the edge. Two ways to write a body:
+rational B-spline surface (type 128), every edge a rational B-spline curve
+(126) cut exactly to the edge. The kernel's exact offsets (no CV net) are
+written either as B-splines fitted to them within 1e-7 of the size (Offsets:
+Fitted, the default, read everywhere) or as offset surfaces (140) of their
+basis (Exact, which not every reader takes). Two ways to write a body:
 
 * Trimmed Surfaces (the default, read everywhere): each face a trimmed
   surface (144) bounded by curves on its surface (142): the model-space
@@ -168,15 +170,16 @@ class IgesExporter:
     UV_REL = 1e-6           # UV curves fitted to this much of the body's size
     UV_GIVE_UP = 2e-5       # ... and left out of a face beyond this
 
-    def __init__(self, scale=1.0, unit="MM", mode="SURFACES", uv_curves=True):
+    def __init__(self, scale=1.0, unit="MM", mode="SURFACES", uv_curves=True, offsets="FITTED"):
         self.w = IgesWriter()
         self.unit = unit
         self.flag, self.unit_name, unit_factor = UNITS[unit]
         self.scale = scale * unit_factor
         self.mode = mode
         self.uv_curves = uv_curves
+        self.offsets = offsets          # FITTED: B-spline surfaces (128) fitted to the exact offset; EXACT: 140
         self.stats = {"bodies": 0, "faces": 0, "edges": 0, "solids": 0, "sheets": 0, "wires": 0, "curves": 0,
-                      "uv_faces": 0, "uv_missing": 0, "offsets": 0}
+                      "uv_faces": 0, "uv_missing": 0, "offsets": 0, "offsets_fitted": 0, "offset_fit_dev": 0.0}
         self.max_coord = 0.0
         self._names = {}
         self._on_surface = False
@@ -307,9 +310,20 @@ class IgesExporter:
                 F = border_feet(surf, e, np.linspace(t0, t1, 2 * m + 1), size)
                 Q = np.array([surf.evaluate(*uv) for uv in F], float)
                 dg, P, U = _interp_cubic(Q[::2])
-                ch = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(Q, axis=0), axis=1))]
-                tm = ch / ch[-1]
-                worst = max(float(np.linalg.norm(_eval_cubic(P, U, tm[2 * i + 1]) - Q[2 * i + 1])) for i in range(m))
+                # each in-between sample's distance from the curve (its foot by Newton from the
+                # chord parameter: the chord parameter alone measures sliding along the curve too)
+                ch = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(Q[::2], axis=0), axis=1))]
+                tc = ch / ch[-1]
+                worst = 0.0
+                for i in range(m):
+                    q, tt = Q[2 * i + 1], 0.5 * (tc[i] + tc[i + 1])
+                    for _ in range(4):
+                        c = _eval_cubic(P, U, tt)
+                        h = 1e-7
+                        dc = (_eval_cubic(P, U, min(tt + h, 1.0)) - _eval_cubic(P, U, max(tt - h, 0.0))) / \
+                            (min(tt + h, 1.0) - max(tt - h, 0.0))
+                        tt = min(max(tt - float((c - q) @ dc) / max(float(dc @ dc), 1e-300), tc[i]), tc[i + 1])
+                    worst = max(worst, float(np.linalg.norm(_eval_cubic(P, U, tt) - q)))
                 if worst <= 0.5 * loc:
                     break
             return int(dg), np.array([X(p) for p in P], float), [float(u) for u in U], None
@@ -384,12 +398,20 @@ class IgesExporter:
             if off is not None:
                 Eb, dist = off
                 db = ext.surface_cvs(Eb.surf)
-                base = self.surface128(db, flip_file, X, ST_DEPENDENT)
-                s = float(np.linalg.norm(A, 2))
-                # the offset of the u-reversed basis runs along the reversed normal
-                dd = (-dist if flip_file != mirrored else dist) * s
-                srf = self.w.add(140, [0.0, 0.0, 0.0, float(dd), base], 0, ST_DEPENDENT)
                 self.stats["offsets"] += 1
+                if self.offsets == "EXACT":
+                    base = self.surface128(db, flip_file, X, ST_DEPENDENT)
+                    s = float(np.linalg.norm(A, 2))
+                    # the offset of the u-reversed basis runs along the reversed normal
+                    dd = (-dist if flip_file != mirrored else dist) * s
+                    srf = self.w.add(140, [0.0, 0.0, 0.0, float(dd), base], 0, ST_DEPENDENT)
+                else:
+                    # a B-spline fitted to the exact offset over the same (u, v): read everywhere
+                    fit, dev = self._fit_offset(Eb, dist, db, self.OFFSET_FIT_REL * size)
+                    srf = self.surface128(fit, flip_file, X, ST_DEPENDENT)
+                    self.stats["offsets_fitted"] += 1
+                    self.stats["offset_fit_dev"] = max(self.stats["offset_fit_dev"],
+                                                       dev * float(np.linalg.norm(A, 2)))
             else:
                 srf = self.surface128(d, flip_file, X, ST_DEPENDENT)
 
@@ -450,6 +472,91 @@ class IgesExporter:
         else:
             self.stats["sheets"] += 1
         return "solid" if solid else "sheet"
+
+    # -- offset faces as B-splines -----------------------------------------
+    OFFSET_FIT_REL = 1e-7        # fitted offset surfaces: within this of the body's size of the exact offset
+    OFFSET_FIT_SPANS = 96        # most spans per direction
+
+    @staticmethod
+    def _offset_grid(Eb, dist, us, vs):
+        """The exact offset (basis + dist x unit normal) on the grid us x vs."""
+        D = Eb.grid(us, vs, 1)
+        N = np.cross(D[1, 0], D[0, 1])
+        return D[0, 0] + dist * N / np.maximum(np.linalg.norm(N, axis=-1), 1e-300)[..., None]
+
+    def _fit_offset(self, Eb, dist, db, tol):
+        """(surface dict as ext.surface_cvs gives it, deviation) of a
+        non-rational B-spline within tol of the exact offset, over the
+        basis' own domain (so the face's UV trims carry over). Degree at least
+        3, the basis' knots one multiplicity up (an offset is one order less
+        smooth across them); every span that misses is split in two until it
+        fits."""
+        from .kernel.classa import basis
+
+        def start(U, pb):
+            U = [float(x) for x in U]
+            p = max(3, pb)
+            a, b = U[pb], U[len(U) - pb - 1]
+            br = []                                   # [break, multiplicity]
+            for x in U[pb + 1:len(U) - pb - 1]:
+                if br and abs(x - br[-1][0]) <= 1e-12 * (b - a):
+                    br[-1][1] += 1
+                else:
+                    br.append([x, 1])
+            return [p, a, b, [[x, min(p, p - pb + m + 1)] for x, m in br]]
+
+        def knots(p, a, b, br):
+            return [a] * (p + 1) + [x for x, m in br for _ in range(m)] + [b] * (p + 1)
+
+        def ends(a, b, br):
+            return [a] + [x for x, _ in br] + [b]
+
+        def samples(a, b, br, k=7):
+            e = ends(a, b, br)
+            return np.unique(np.concatenate([np.linspace(e[i], e[i + 1], k) for i in range(len(e) - 1)]))
+
+        dirs = [start(db["knots_u"], int(db["degree_u"])), start(db["knots_v"], int(db["degree_v"]))]
+        best = None
+        for _ in range(10):
+            (pu, au, bu, bru), (pv, av, bv, brv) = dirs
+            Uu, Uv = knots(pu, au, bu, bru), knots(pv, av, bv, brv)
+            su, sv = samples(au, bu, bru), samples(av, bv, brv)
+            G = self._offset_grid(Eb, dist, su, sv)
+            Bu, Bv = basis(Uu, pu, su), basis(Uv, pv, sv)
+            # least squares, one direction then the other (the tensor product's own solution)
+            X = np.linalg.lstsq(Bu, G.reshape(len(su), -1), rcond=None)[0].reshape(-1, len(sv), 3)
+            P = np.linalg.lstsq(Bv, X.transpose(1, 0, 2).reshape(len(sv), -1), rcond=None)[0]
+            P = P.reshape(Bv.shape[1], Bu.shape[1], 3).transpose(1, 0, 2)
+            # checked halfway between the samples too, in both directions
+            tu = np.sort(np.r_[su, 0.5 * (su[:-1] + su[1:])])
+            tv = np.sort(np.r_[sv, 0.5 * (sv[:-1] + sv[1:])])
+            F = np.einsum("ia,abk,jb->ijk", basis(Uu, pu, tu), P, basis(Uv, pv, tv))
+            E = np.linalg.norm(F - self._offset_grid(Eb, dist, tu, tv), axis=-1)
+            dev = float(E.max())
+            if best is None or dev < best[0]:
+                best = (dev, P, Uu, Uv, pu, pv)
+            if dev <= tol:
+                break
+            grew = False
+            for d, (t_, err) in enumerate(((tu, E.max(axis=1)), (tv, E.max(axis=0)))):
+                p, a, b, br = dirs[d]
+                e = ends(a, b, br)
+                if len(e) - 1 >= self.OFFSET_FIT_SPANS:
+                    continue
+                new = []
+                for i in range(len(e) - 1):
+                    inside = (t_ >= e[i]) & (t_ <= e[i + 1])
+                    if inside.any() and err[inside].max() > tol:
+                        new.append([0.5 * (e[i] + e[i + 1]), 1])
+                if new:
+                    dirs[d][3] = sorted(br + new)
+                    grew = True
+            if not grew:
+                break
+        dev, P, Uu, Uv, pu, pv = best
+        nu, nv = P.shape[0], P.shape[1]
+        return {"degree_u": pu, "degree_v": pv, "count_u": nu, "count_v": nv, "knots_u": Uu, "knots_v": Uv,
+                "points": [tuple(P[i, j]) for i in range(nu) for j in range(nv)], "weights": None}, dev
 
     # -- faces -------------------------------------------------------------
     def _face144(self, srf, loops, uvs, edge_curve, reversed_data, label, xsize):
@@ -678,11 +785,21 @@ class IgesExporter:
             F.append(uv)
         F = np.array(F, float)
         (u0, u1), (v0, v1) = surf.u_domain(), surf.v_domain()
+        near = lambda a, b: float(np.linalg.norm(np.subtract(surf.evaluate(*a), surf.evaluate(*b)))) <= 1e-3 * size
         for ax, border in ((0, u0), (0, u1), (1, v0), (1, v1)):
             G = F.copy()
             G[:, ax] = border
-            if all(np.linalg.norm(np.subtract(surf.evaluate(*g), surf.evaluate(*f))) <= 1e-3 * size
-                   for f, g in zip(F, G)):
+            if all(near(f, g) for f, g in zip(F, G)):
+                # an end at a corner: there exactly too, so the edges round the corner meet
+                # (each snapped in its own direction only, they missed by the kernel's fit error)
+                oa = 1 - ax
+                for end in (0, -1):
+                    for other in ((v0, v1) if oa else (u0, u1)):
+                        g = G[end].copy()
+                        g[oa] = other
+                        if near(g, G[end]):
+                            G[end] = g
+                            break
                 return G
         return F
 
@@ -912,8 +1029,9 @@ class IgesExporter:
         return self.stats
 
 
-def export_iges(path, objects, unit="MM", scale=1.0, mode="SURFACES", uv_curves=True, curves=True):
-    ex = IgesExporter(scale=scale, unit=unit, mode=mode, uv_curves=uv_curves)
+def export_iges(path, objects, unit="MM", scale=1.0, mode="SURFACES", uv_curves=True, curves=True,
+                offsets="FITTED"):
+    ex = IgesExporter(scale=scale, unit=unit, mode=mode, uv_curves=uv_curves, offsets=offsets)
     return ex.write(path, [o for o in objects if exportable(o, curves)])
 
 
@@ -951,6 +1069,13 @@ class NPROTO_OT_export_iges(bpy.types.Operator, ExportHelper):
                                         "programs expect; the exact 3D trim curves are always written")
     curves: BoolProperty(name="Curves", default=True,
                          description="Also write curve objects (sketches, guide curves) as exact B-spline curves")
+    offsets: EnumProperty(
+        name="Offsets", default="FITTED",
+        items=[("FITTED", "Fitted B-Spline", "Offset faces as B-spline surfaces (type 128) fitted to the exact "
+                                             "offset within 1e-7 of the body's size: read by every program"),
+               ("EXACT", "Exact Offset", "Offset faces as exact offset surfaces (type 140) of their basis surface; "
+                                         "not every program reads type 140")],
+        description="How faces made by Offset (no CV net of their own) are written")
 
     def execute(self, context):
         sc = context.scene.unit_settings.scale_length or 1.0
@@ -964,7 +1089,7 @@ class NPROTO_OT_export_iges(bpy.types.Operator, ExportHelper):
             for o in context.objects_in_mode:
                 o.update_from_editmode()
         stats = export_iges(self.filepath, objs, unit=self.unit, scale=self.global_scale * sc, mode=self.mode,
-                            uv_curves=self.uv_curves, curves=self.curves)
+                            uv_curves=self.uv_curves, curves=self.curves, offsets=self.offsets)
         msg = f"IGES: {stats['bodies']} bodies, {stats['faces']} faces"
         if self.mode == "SOLIDS":
             msg += f" ({stats['solids']} solid)"

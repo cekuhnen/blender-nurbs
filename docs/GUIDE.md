@@ -1158,17 +1158,23 @@ IGES is the older exchange format many CAD, CAM and surfacing programs still use
 * **Curves** (on by default): free-standing curves become one curve object, every curve one NURBS spline in Bezier knot mode, exact (rational where needed). UV curves and annotation are skipped.
 * **Units:** the file's unit (inch, mm, cm, m, foot…) and model scale are converted, with an optional extra **Scale**. Faces are built in millimetres and scaled at the end, as with STEP.
 * **Origin:** **Keep** puts each object's origin at the world origin; **Centered** moves it to the centre of the body, which stays where it is.
-* **Not read:** colours, levels and layers, names from name properties (the entity label is used), subfigures (308 / 408), offset curves (130), annotation.
+* **Names:** objects are named from the file's name properties (406 form 15), else from the entity label, else after the file. Curves with the same name go into one curve object.
+* **Not read:** colours, levels and layers, subfigures (308 / 408), offset curves (130), annotation.
 * **Faces that can't be built** are skipped and listed in the import report, with the surface type they were on.
 
 ### IGES export
 
 **File → Export → IGES (.igs)**. Exports the selected NURBS objects and curves (or all visible ones with **Selection Only** off), in world space, in mm, cm, m or inches, with a scale.
 
-* **Geometry is exact:** every face's surface is a rational B-spline surface (128), every edge a B-spline curve (126) cut exactly to the edge. The kernel's exact offset surfaces are written as offset surfaces (140) of their basis. Every face's surface is turned to the face's outward side (u reversed where the kernel's face runs against its surface), so all faces of a solid face out.
+* **Geometry is exact:** every face's surface is a rational B-spline surface (128), every edge a B-spline curve (126) cut exactly to the edge. Every face's surface is turned to the face's outward side (u reversed where the kernel's face runs against its surface), so all faces of a solid face out.
 * **Write As:**
   * **Trimmed Surfaces** (the default, what most programs read and write): each face a trimmed surface (144), bounded by curves on the surface (142). The model-space loop is a composite (102) of the edges' exact curves; the receiving program joins the faces into bodies.
   * **Solids (MSBO):** closed bodies as IGES 5.3 solids (186) with full topology: one vertex list and one edge list per body, so neighbouring faces share their edges. Open bodies are written as trimmed surfaces either way. The solid loops carry only the 3D edges, as CAD programs write them.
 * **UV Trim Curves** (on by default, trimmed surfaces only): every loop is also written in its surface's (u, v), as most programs expect. On flat faces these are exact (the edge's curve carried over by the plane's map); elsewhere they are fitted to 1e-6 of the body's size, checked half way between the samples at the edge's own parameter. On closed surfaces (a cylinder's side, a sphere) the seam's two sides are told apart by the loop's direction and poles are crossed by a straight UV line, so every UV loop closes and stays inside its surface's domain. A face whose UV curves can't be fitted within 2e-5 of the body's size is written with its 3D trims only, and the export report counts them.
 * **Curves** (on by default): curve objects (sketches, guide curves) go out as exact B-spline curves, one per spline, Bezier, poly and NURBS of every knot mode alike.
+* **Offsets:** faces made by **Offset** have no CV net of their own (the kernel keeps them as exact offsets), so they are written one of two ways:
+  * **Fitted B-Spline** (the default): a B-spline surface (128) fitted to the exact offset within 1e-7 of the body's size, over the same (u, v), so every program reads it. It starts from the basis surface's knots, at least cubic; spans that miss are split until it fits.
+  * **Exact Offset:** an offset surface (140) of the basis surface, as STEP writes it. Not every program reads type 140 (SolidCraft doesn't).
+  * Either way, the edges are refitted onto the exact offset; the kernel's own edges on an offset are about 1e-4 of the size off it. An edge along the surface's border is put exactly on the border, its ends exactly on the corners.
+* **Names:** every object's full name is written as a name property (406 form 15), and its first 8 characters as the entity label.
 * Checked by reading the files in SolidCraft (its IGES reader and the cadmpeg decoder): a sphere, a rotated capped cylinder, a box with a drilled hole, a mirrored slot and a plate with 24 holes come back as closed solids with their volumes right to 9 digits, from trimmed surfaces in mm and inches and from solids. Files written by SolidCraft's two IGES writers (MSBO solids with planes, cylinders, a sphere and a fillet) read back here as closed solids with their areas right.

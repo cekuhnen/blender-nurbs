@@ -161,7 +161,8 @@ For CAD, CAM and surfacing programs that work in IGES: **File → Import / Expor
 - **Import:** trimmed and bounded surfaces, IGES 5.3 solids (MSBO) and free curves, as exact
   trimmed NURBS; loose surfaces are joined into bodies, units converted
 - **Export:** exact B-spline surfaces and curves, each face a trimmed surface with 3D and UV trim
-  curves, or closed bodies as IGES 5.3 solids; curve objects as exact curves; in mm, cm, m or inches
+  curves, or closed bodies as IGES 5.3 solids; curve objects as exact curves; in mm, cm, m or inches;
+  offset faces as fitted B-splines (read everywhere) or exact offset surfaces (type 140)
 
 ## Learn more
 
