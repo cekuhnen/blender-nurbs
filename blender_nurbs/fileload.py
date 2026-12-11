@@ -34,7 +34,7 @@ def _emptied():
         # last-operation reports (Adjust Last Operation panels, notes)
         curvejoin.LAST_INFO, curveoffset.LAST_INFO, surfoffset.LAST_INFO, flange.LAST_INFO, network.LAST_INFO, railrevolve.LAST_INFO, loft_rails.LAST_INFO, merge.LAST_INFO, refit.LAST_INFO,
         square.LAST_INFO, square.LAST_NOTES, brep_mesh.LAST, features.LOFT_NOTES, features.LAST_EASES,
-        sweeps.boundary_info, patch.info, diagnostics.LAST_RANGE, merge.DEVMAP, scanfit.LAST_INFO, scanpatch.LAST_INFO, unroll.LAST_INFO, flow.LAST_INFO,
+        sweeps.boundary_info, sweeps.REBUILD_INFO, patch.info, diagnostics.LAST_RANGE, merge.DEVMAP, scanfit.LAST_INFO, scanpatch.LAST_INFO, unroll.LAST_INFO, flow.LAST_INFO,
         # pending work on object names of the old file
         history._dirty, history._just_built, history._held, history._drafted, history._g1, history._built, cvs._dirty, cvs._modes, cvs._finish,
         feature_ui._resyncing, workplanes._anims, subd_brep._LAST,
