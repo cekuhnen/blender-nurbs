@@ -40,9 +40,13 @@ stays editable. What is not recognised keeps its facets; if the rebuild
 fails, the body is made of the mesh's flat regions.
 
 CV Patch (convert_cage) is the other way in: a quad-grid sheet modelled as
-the cage of a Subdivision Surface, standing in for one NURBS patch. Its
-vertices are taken as they are -- the cage, not the subdivided mesh -- as the
-CVs of one NURBS surface with the same U x V layout: up to 8 x 8 vertices is
+the cage of a Subdivision Surface, standing in for one NURBS patch. Match SubD
+(the default) makes the surface the modifier makes: on a regular grid
+Catmull-Clark is the uniform cubic B-spline on the cage, and with sharp borders
+(Keep Corners) the border rows extend by a phantom 2 P0 - P1, so knot
+insertion clamps it to a cubic of one span per cage face, (n + 2) CVs a side,
+exact. Cage CVs takes the vertices as they are -- the cage, not the subdivided
+mesh -- as the CVs of one NURBS surface with the same U x V layout: up to 8 x 8 vertices is
 one span of degree vertices - 1 each way (degree 7 at most); a larger grid
 gets uniform spans of the highest degree. Auto uses it for a sheet that is one
 rectangular quad grid with a Subdivision Surface modifier.
@@ -1729,8 +1733,37 @@ def cage_layout(nu, nv, max_degree=CAGE_MAX_DEGREE):
     return (*degree_and_knots(nu, max_degree), *degree_and_knots(nv, max_degree))
 
 
-def convert_cage(context, obj, max_degree=CAGE_MAX_DEGREE):
-    """(new NURBS object, summary, warning or None): the mesh's cage vertices as the CVs of one NURBS patch."""
+def _insert_knot(U, C, u):
+    """Boehm: knot u inserted once into a cubic B-spline (knots U, CVs C along axis 0). (U', C')."""
+    p = 3
+    k = int(np.searchsorted(U, u, side="left")) - 1               # U[k] < u <= U[k + 1]
+    Q = [C[i] for i in range(k - p + 1)]
+    for i in range(k - p + 1, k + 1):
+        a = (u - U[i]) / (U[i + p] - U[i])
+        Q.append((1.0 - a) * C[i - 1] + a * C[i])
+    Q += [C[i] for i in range(k, len(C))]
+    return np.insert(U, k + 1, u), np.array(Q)
+
+
+def subd_limit_cvs(P, axis):
+    """The CVs (n + 2 along axis) of the clamped uniform cubic B-spline that is the Catmull-Clark limit of a
+    regular grid with sharp borders and corners (Blender's Keep Corners), n cage vertices along axis: the uniform
+    cubic on the cage with a phantom 2 P0 - P1 past each end (OpenSubdiv's boundary rule), clamped by knot
+    insertion at both ends of its n - 1 spans."""
+    P = np.moveaxis(np.asarray(P, float), axis, 0)
+    n = len(P)
+    Q = np.concatenate([2.0 * P[:1] - P[1:2], P, 2.0 * P[-1:] - P[-2:-1]])
+    U = np.arange(n + 6, dtype=float) - 3.0                    # uniform; the curve runs over [0, n - 1]
+    for u in (0.0, 0.0, float(n - 1), float(n - 1)):
+        U, Q = _insert_knot(U, Q, u)
+    return np.moveaxis(Q[2:-2], 0, axis)
+
+
+def convert_cage(context, obj, max_degree=CAGE_MAX_DEGREE, fit='SUBD'):
+    """(new NURBS object, summary, warning or None): one NURBS patch from a quad-grid cage. fit 'SUBD': the
+    surface the Subdivision Surface modifier makes (its limit: cubic, one span per cage face, exact for sharp
+    borders); 'CAGE': the cage vertices themselves the CVs, degree up to max_degree."""
+    from .geom import clamped_uniform_knots
     me = obj.data
     Cw, _ = cage_cvs(obj)
     loc, rot, _ = obj.matrix_world.decompose()
@@ -1738,7 +1771,13 @@ def convert_cage(context, obj, max_degree=CAGE_MAX_DEGREE):
     Mi = np.array(M.inverted())
     C = Cw @ Mi[:3, :3].T + Mi[:3, 3]                           # nu x nv x 3 in the new object's frame
     nu, nv = C.shape[:2]
-    du, Ku, dv, Kv = cage_layout(nu, nv, max_degree)
+    if fit == 'SUBD':
+        C = subd_limit_cvs(subd_limit_cvs(C, 0), 1)
+        nu, nv = C.shape[:2]
+        du = dv = 3
+        Ku, Kv = clamped_uniform_knots(nu, 3), clamped_uniform_knots(nv, 3)
+    else:
+        du, Ku, dv, Kv = cage_layout(nu, nv, max_degree)
     _, ext = store._k()
     pts = [tuple(map(float, C[i, j])) for i in range(nu) for j in range(nv)]
     surf = ext.surface_from_cvs(du, dv, pts, Ku, Kv)
@@ -1751,13 +1790,16 @@ def convert_cage(context, obj, max_degree=CAGE_MAX_DEGREE):
     for mat in me.materials:
         new.data.materials.append(mat)
     spans = (nu - du, nv - dv)
-    summary = f"CV patch {nu} x {nv} CVs, degree {du} x {dv}" + (
+    summary = ("SubD patch" if fit == 'SUBD' else "CV patch") + f" {nu} x {nv} CVs, degree {du} x {dv}" + (
         "" if spans == (1, 1) else f", {spans[0]} x {spans[1]} spans")
-    note = None
+    notes = []
     cr = me.attributes.get("crease_edge")
     if cr is not None and any(d.value > 0.0 for d in cr.data):
-        note = "edge creases are not carried over (the patch is smooth)"
-    return new, summary, note
+        notes.append("edge creases are not carried over (the patch is smooth)")
+    subs = [m for m in obj.modifiers if m.type == 'SUBSURF']
+    if fit == 'SUBD' and subs and subs[-1].boundary_smooth == 'ALL':
+        notes.append("the modifier smooths the corners (Smooth All): the patch keeps them, as Keep Corners does")
+    return new, summary, "; ".join(notes) or None
 
 
 def convert_faceted(context, obj, subdivided=True, rel_tol=1e-5):
@@ -1813,8 +1855,8 @@ MODE_ITEMS = [('AUTO', "Auto", "CV Patch for a mesh that is one rectangular grid
               ('BODY', "Body", "Recognise planes, fillets, holes, cylinders and cones and rebuild the mesh as a "
                                "NURBS body"),
               ('CV_PATCH', "CV Patch", "The mesh is the cage of one patch (a quad grid, as for a Subdivision "
-                                       "Surface): its vertices become the CVs of one NURBS surface with the same "
-                                       "U x V layout"),
+                                       "Surface): one NURBS surface, the one the modifier makes or with the cage "
+                                       "vertices as its CVs"),
               ('FACETED', "Faceted", "Every face of the mesh one BREP face: flat faces planes, twisted quads "
                                      "bilinear patches through their corners")]
 MESH_SHOW = ("Wire", "Hidden", "Shown")         # how the meshes are drawn while the tool runs
@@ -1830,8 +1872,14 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     mode: EnumProperty(name="Convert", default='AUTO', items=MODE_ITEMS, description="How the mesh becomes NURBS")
+    patch_fit: EnumProperty(name="Patch", default='SUBD',
+                            items=[('SUBD', "Match SubD", "The surface the Subdivision Surface modifier makes: "
+                                                          "cubic, one span per cage face (exact with Keep Corners)"),
+                                   ('CAGE', "Cage CVs", "The cage vertices themselves become the CVs, degree up "
+                                                        "to Max Degree")],
+                            description="CV Patch: the subdivided surface, or the cage vertices as CVs")
     max_degree: IntProperty(name="Max Degree", default=CAGE_MAX_DEGREE, min=1, max=CAGE_MAX_DEGREE,
-                            description="CV Patch: highest degree each way. A grid of up to degree + 1 vertices "
+                            description="CV Patch, Cage CVs: highest degree each way. A grid of up to degree + 1 vertices "
                                         "is one span of degree vertices - 1; more vertices make more spans")
     faceted_from: EnumProperty(name="Faces Of", default='SUBDIVIDED',
                                items=[('SUBDIVIDED', "Subdivided", "The mesh as its modifiers make it (a "
@@ -1864,7 +1912,10 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
         lay.prop(self, "mode", expand=True)
         col = lay.column()
         col.active = self.mode in ('AUTO', 'CV_PATCH')
-        col.prop(self, "max_degree")
+        col.prop(self, "patch_fit", expand=True)
+        sub = col.column()
+        sub.active = self.patch_fit == 'CAGE'
+        sub.prop(self, "max_degree")
         col = lay.column()
         col.active = self.mode == 'FACETED'
         col.prop(self, "faceted_from", expand=True)
@@ -1891,7 +1942,7 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
                     new, summary, note = convert_faceted(context, src, self.faceted_from == 'SUBDIVIDED',
                                                          self.tolerance)
                 elif self._as_patch(src):
-                    new, summary, note = convert_cage(context, src, self.max_degree)
+                    new, summary, note = convert_cage(context, src, self.max_degree, self.patch_fit)
                 else:
                     new, summary, note = convert(context, src, self.tolerance, self.fillets, self.rings, self.cones)
             except (jobs.JobError, RuntimeError) as exc:
@@ -1970,7 +2021,7 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
 
     def _rebuild(self, context):
         import time
-        key = (self.mode, self.max_degree, self.faceted_from)
+        key = (self.mode, self.patch_fit, self.max_degree, self.faceted_from)
         if key != self._key:
             self._key = key
             self._drop_made()
@@ -1996,7 +2047,11 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
             state.append(f"{self._secs:.1f} s")
         rows = [("Convert", [hints.cycle("Tab", names, cur)])]
         if self.mode in ('AUTO', 'CV_PATCH'):
-            rows.append(("CV Patch", [hints.key("+ -", f"Max Degree {self.max_degree}")]))
+            row = [hints.cycle("C", ["Match SubD", "Cage CVs"],
+                               "Match SubD" if self.patch_fit == 'SUBD' else "Cage CVs")]
+            if self.patch_fit == 'CAGE':
+                row.append(hints.key("+ -", f"Max Degree {self.max_degree}"))
+            rows.append(("CV Patch", row))
         if self.mode == 'FACETED':
             rows.append(("Faceted", [hints.cycle("S", ["Subdivided", "Cage"],
                                                  "Subdivided" if self.faceted_from == 'SUBDIVIDED' else "Cage",
@@ -2049,6 +2104,8 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
             self.max_degree = min(CAGE_MAX_DEGREE, self.max_degree + 1)
         elif et in {'NUMPAD_MINUS', 'DOWN_ARROW'} or ch in "-_" and ch:
             self.max_degree = max(1, self.max_degree - 1)
+        elif et == 'C':
+            self.patch_fit = 'CAGE' if self.patch_fit == 'SUBD' else 'SUBD'
         elif et == 'S':
             self.faceted_from = 'CAGE' if self.faceted_from == 'SUBDIVIDED' else 'SUBDIVIDED'
         elif et == 'H':

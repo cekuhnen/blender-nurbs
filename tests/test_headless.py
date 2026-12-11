@@ -9756,23 +9756,55 @@ def _cage_run(o_, **kw):
     fn_ = np.mean([np.linalg.inv(Mo_[:3, :3]).T @ np.array(p_.normal) for p_ in o_.data.polygons], axis=0)
     return r_, S_, d_, float(np.dot(nrm_, fn_)) > 0.0
 _c4 = _cage("M2B_Cage4", 4, 4)
-_r, _S, _d, _f = _cage_run(_c4)
-_m2r["Auto: a 4 x 4 cage with Subdivision Surface is one degree 3 x 3 patch on its vertices, facing its way"] = \
+_r, _S, _d, _f = _cage_run(_c4, patch_fit='CAGE')
+_m2r["Auto, Cage CVs: a 4 x 4 cage with Subdivision Surface is one degree 3 x 3 patch on its vertices, facing its way"] = \
     _S is not None and (_S.p, _S.q, _S.nu, _S.nv) == (3, 3, 4, 4) and _d < 1e-9 and _f
 _c53 = _cage("M2B_Cage53", 5, 3, flip=True)
 _c53.location, _c53.rotation_euler, _c53.scale = (3, -2, 1), (0.3, 0.5, 1.1), (2, 1, 0.5)
 ctx.view_layer.update()
-_r, _S, _d, _f = _cage_run(_c53)
+_r, _S, _d, _f = _cage_run(_c53, patch_fit='CAGE')
 _m2r["a moved, turned, scaled 5 x 3 cage (faces wound the other way): degree 4 x 2 (or 2 x 4) on its vertices"] = \
     _S is not None and {_S.p, _S.q} == {4, 2} and _S.nu * _S.nv == 15 and _d < 1e-5 and _f
-_r, _S, _d, _f = _cage_run(_cage("M2B_Cage8", 8, 8))
+_r, _S, _d, _f = _cage_run(_cage("M2B_Cage8", 8, 8), patch_fit='CAGE')
 _m2r["an 8 x 8 cage: one span of degree 7 each way"] = _S is not None and (_S.p, _S.q) == (7, 7) and _d < 1e-9
-_r, _S, _d, _f = _cage_run(_cage("M2B_Cage10", 10, 4))
+_r, _S, _d, _f = _cage_run(_cage("M2B_Cage10", 10, 4), patch_fit='CAGE')
 _m2r["a 10 x 4 cage: degree 7 in more spans, 3 the other way"] = \
     _S is not None and {_S.p, _S.q} == {7, 3} and _S.nu * _S.nv == 40 and _d < 1e-9
-_r, _S, _d, _f = _cage_run(_cage("M2B_CagePlain", 4, 4, sub=False), mode='CV_PATCH', max_degree=2)
+_r, _S, _d, _f = _cage_run(_cage("M2B_CagePlain", 4, 4, sub=False), mode='CV_PATCH', patch_fit='CAGE', max_degree=2)
 _m2r["CV Patch by hand on a grid without the modifier, Max Degree 2: two spans each way"] = \
     _S is not None and (_S.p, _S.q, _S.nu, _S.nv) == (2, 2, 4, 4) and _d < 1e-9
+def _limit_gap(o_, S_, n_, k_=3):
+    """Largest distance between Blender's limit-surface vertices (level k_) and the patch at the matching
+    dyadic parameters, both ways."""
+    m_ = o_.modifiers[0]
+    m_.levels, m_.use_limit_surface, m_.quality = k_, True, 10
+    dg_ = ctx.evaluated_depsgraph_get()
+    dg_.update()
+    Wo_, Wn_ = np.array(geom.world_matrix(o_)), np.array(geom.world_matrix(n_))
+    V_ = np.array([v_.co[:] for v_ in o_.evaluated_get(dg_).data.vertices]) @ Wo_[:3, :3].T + Wo_[:3, 3]
+    m_.levels = 1
+    u_, v_ = np.meshgrid(np.linspace(0, 1, (S_.nu - 3) * 2 ** k_ + 1), np.linspace(0, 1, (S_.nv - 3) * 2 ** k_ + 1),
+                         indexing="ij")
+    P_ = np.asarray(S_.at(u_.ravel(), v_.ravel(), 0)[0, 0]).reshape(-1, 3) @ Wn_[:3, :3].T + Wn_[:3, 3]
+    dd_ = np.linalg.norm(V_[:, None] - P_[None], axis=2)
+    return max(dd_.min(0).max(), dd_.min(1).max()) if len(V_) == len(P_) else 1.0
+for nm_, nu_, nv_, xf_ in (("M2B_Match4", 4, 4, None), ("M2B_Match53", 5, 3, ((1, 2, -1), (0.4, -0.2, 0.9), (1.5, 0.7, 2)))):
+    o_ = _cage(nm_, nu_, nv_, flip=xf_ is not None)
+    o_.modifiers[0].boundary_smooth = 'PRESERVE_CORNERS'
+    if xf_:
+        o_.location, o_.rotation_euler, o_.scale = xf_
+        ctx.view_layer.update()
+    _r, _S, _d, _f = _cage_run(o_)
+    _m2r[f"Auto, Match SubD: a {nu_} x {nv_} cage (Keep Corners) is the modifier's limit surface, cubic, "
+         f"(n + 2) CVs a side"] = _S is not None and (_S.p, _S.q) == (3, 3) and \
+        sorted((_S.nu, _S.nv)) == sorted((nu_ + 2, nv_ + 2)) and _f and \
+        _limit_gap(o_, _S, ctx.active_object) < 1e-5
+o_ = _cage("M2B_MatchAll", 4, 4)
+bpy.ops.object.select_all(action='DESELECT')
+o_.select_set(True)
+ctx.view_layer.objects.active = o_
+_m2r["Match SubD on a cage with Smooth All borders (corners kept, a warning) still makes the patch"] = \
+    bpy.ops.nproto.mesh_to_brep() == {"FINISHED"} and ctx.active_object.name == "M2B_MatchAll Patch"
 _r, _S, _d, _f = _cage_run(_cage("M2B_CageAuto", 4, 4, sub=False))
 _m2r["Auto on a grid without Subdivision Surface: Body (not a CV patch)"] = \
     _r == {'FINISHED'} and ctx.active_object.name.endswith("BREP")
