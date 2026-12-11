@@ -208,7 +208,13 @@ jobs:
           case "$f" in
             *.dmg)    hdiutil attach -quiet -nobrowse -mountpoint /tmp/bl ".blender/$f"
                       echo "BLENDER=/tmp/bl/Blender.app/Contents/MacOS/Blender" >> "$GITHUB_ENV" ;;
-            *.zip)    unzip -q ".blender/$f"; echo "BLENDER=$PWD/${f%.zip}/blender.exe" >> "$GITHUB_ENV" ;;
+            *.zip)    # some Windows runners lack unzip: fall back to 7-Zip
+                      if command -v unzip >/dev/null; then unzip -q ".blender/$f"
+                      else
+                        z=$(command -v 7z || echo "/c/Program Files/7-Zip/7z.exe")
+                        "$z" x -y -bso0 -bsp0 ".blender/$f"
+                      fi
+                      echo "BLENDER=$PWD/${f%.zip}/blender.exe" >> "$GITHUB_ENV" ;;
             *.tar.xz) tar xf ".blender/$f"; echo "BLENDER=$PWD/${f%.tar.xz}/blender" >> "$GITHUB_ENV"
                       sudo apt-get update -qq
                       sudo apt-get install -y -qq libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 \
