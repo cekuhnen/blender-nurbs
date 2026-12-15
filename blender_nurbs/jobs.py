@@ -1,5 +1,9 @@
 """Run crash-prone kernel jobs (trim, fillet) in kernel/worker.py, in a
-separate Python process, and bring the results back into Blender."""
+separate Python process, and bring the results back into Blender.
+
+A command's job gets a process of its own, started beforehand (warm): the job
+does not wait for Python and the kernel to load, and nothing is carried over
+from one job to the next. Live rebuilds share one kept worker instead."""
 
 import json
 import os
@@ -58,14 +62,17 @@ class _Server:
             q.put(None)                   # the worker is gone
         threading.Thread(target=pump, args=(self.proc.stdout, self.lines), daemon=True).start()
 
-    def ask(self, jpath, timeout):
-        """The worker's result line for one job (None: it died during the job)."""
+    def ask(self, jpath, timeout, meanwhile=None):
+        """The worker's result line for one job (None: it died during the job). meanwhile(): called once
+        the job is under way."""
         import queue
         import time
         self.jobs += 1
         self.proc.stdin.write((jpath + "\n").encode())
         self.proc.stdin.flush()
         end = time.monotonic() + timeout
+        if meanwhile is not None:
+            meanwhile()
         while True:
             left = end - time.monotonic()
             if left <= 0:
@@ -85,6 +92,58 @@ class _Server:
             self.proc.wait(timeout=2)
         except Exception:
             pass
+
+
+SPARES = 2                                # processes kept ready for the next commands' jobs
+_spares = []                              # [_Server], started and not used yet, oldest first
+
+
+def warm():
+    """Have SPARES worker processes started and waiting. Returns at once (they load on their own). One that
+    can't be started is no error here: the job that needs it starts its own."""
+    _spares[:] = [s for s in _spares if s.proc.poll() is None]
+    try:
+        while len(_spares) < SPARES:
+            _spares.append(_Server())
+    except OSError:
+        pass
+
+
+def _ask_fresh(op, jpath, timeout):
+    """One job in a process of its own, a waiting one if there is one; the next one starts while it runs."""
+    s = None
+    while _spares and s is None:
+        s = _spares.pop(0)
+        if s.proc.poll() is not None:
+            s = None
+    waited = s is not None
+    s = s or _Server()
+    try:
+        try:
+            line = s.ask(jpath, timeout, warm)
+        except subprocess.TimeoutExpired:
+            raise JobTimeout(f"kernel {op} timed out after {timeout:.0f}s")
+        except OSError:                   # (the pipe broke: it had died before this job)
+            if not waited:
+                raise JobError(f"the kernel process for {op} could not be started")
+            s.stop()
+            s = _Server()
+            try:
+                line = s.ask(jpath, timeout)
+            except subprocess.TimeoutExpired:
+                raise JobTimeout(f"kernel {op} timed out after {timeout:.0f}s")
+            except OSError:
+                raise JobError(f"the kernel process for {op} could not be started")
+        if line is None:
+            try:
+                code = s.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                code = "?"
+            raise JobError(f"kernel crashed during {op} (exit {code}); "
+                           "Blender is fine -- try other inputs or settings")
+        return json.loads(line)
+    finally:
+        s.stop()
 
 
 _server = [None]
@@ -190,11 +249,18 @@ def poll():
     return out
 
 
-def shutdown():
-    """End the kept workers (the add-on is switched off; Blender quits)."""
+def _stop_server():
+    """End live rebuilds' kept worker (the background solves in theirs go on)."""
     if _server[0] is not None:
         _server[0].stop()
         _server[0] = None
+
+
+def shutdown():
+    """End every worker (the add-on is switched off; Blender quits)."""
+    _stop_server()
+    while _spares:
+        _spares.pop().stop()
     if _async[0] is not None:
         try:
             _async[0].proc.kill()
@@ -217,25 +283,25 @@ def _ask_server(op, jpath, timeout):
 def _ask_server_locked(op, jpath, timeout):
     s = _server[0]
     if s is None or s.proc.poll() is not None or s.jobs >= _Server.MAX_JOBS:
-        shutdown()
+        _stop_server()
         s = _server[0] = _Server()
     try:
         line = s.ask(jpath, timeout)
     except subprocess.TimeoutExpired:
-        shutdown()
+        _stop_server()
         raise JobTimeout(f"kernel {op} timed out after {timeout:.0f}s")
     except OSError:                       # (the pipe broke: it had died before this job)
-        shutdown()
+        _stop_server()
         line = None
     if line is None:
-        shutdown()
+        _stop_server()
         raise JobError(f"kernel crashed during {op}; Blender is fine -- try other inputs or settings")
     return json.loads(line)
 
 
 def run(op, objects, out_keys, timeout=120.0, persistent=False, **params):
     """objects: {key: blender object (NURBS)}. Returns (result dict, {key: Brep}). persistent: in the kept
-    worker (no start-up per job; SubD to BREP's live rebuilds) instead of a new process. While KEEP is on
+    worker (SubD to BREP's live rebuilds) instead of a process of its own. While KEEP is on
     (history's live rebuilds) every job goes to the kept worker; one that fails there (but not one that
     timed out) is run again in a new process, so nothing the kept worker carried over between jobs can
     change a result."""
@@ -272,16 +338,7 @@ def _run(op, objects, out_keys, timeout, persistent, params):
         if persistent:
             res = _ask_server(op, jpath, timeout)
         else:
-            try:
-                proc = subprocess.run([sys.executable, "-I", WORKER, jpath], capture_output=True,
-                                      text=True, timeout=timeout)
-            except subprocess.TimeoutExpired:
-                raise JobTimeout(f"kernel {op} timed out after {timeout:.0f}s")
-            lines = [l for l in proc.stdout.splitlines() if l.startswith("{")]
-            if proc.returncode != 0 or not lines:
-                raise JobError(f"kernel crashed during {op} (exit {proc.returncode}); "
-                               "Blender is fine -- try other inputs or settings")
-            res = json.loads(lines[-1])
+            res = _ask_fresh(op, jpath, timeout)
         if not res.get("ok"):
             raise JobError(res.get("error", "kernel error"))
         breps = {}

@@ -59,20 +59,39 @@ def curve_point(Pw, U, p, t):
     return q[:3] / q[3]
 
 
+def _points(G, U, p, ts):
+    """Points (rows, len(ts), 3) of the curves G (rows, n, 4: homogeneous CVs sharing knots U) at the
+    parameters ts: curve_point on whole arrays (same spans, same de Boor steps)."""
+    U = np.asarray(U, float)
+    n = G.shape[1] - 1
+    k = np.where(ts >= U[n], n, np.clip(np.searchsorted(U, ts, side="right") - 1, p, n))
+    d = [G[:, k - p + j] for j in range(p + 1)]
+    for r in range(1, p + 1):
+        for j in range(p, r - 1, -1):
+            i = k - p + j
+            den = U[i + p + 1 - r] - U[i]
+            a = np.where(den != 0, (ts - U[i]) / np.where(den != 0, den, 1.0), 0.0)[None, :, None]
+            d[j] = (1.0 - a) * d[j - 1] + a * d[j]
+    q = d[p]
+    return q[..., :3] / q[..., 3:]
+
+
+def _chords(G, U, p, a, b, m):
+    """Length of the curves G from a to b over m sample points, averaged."""
+    X = _points(G, U, p, np.linspace(a, b, m))
+    return float(np.linalg.norm(np.diff(X, axis=1), axis=2).sum()) / len(G)
+
+
 def end_parameter(rows, U, p, distance):
     """End parameter that moves the end of the curves `rows` (homogeneous CV
     lists sharing knots U) by `distance` along them (arc length, averaged;
     negative: shrink)."""
-    n = len(rows[0])
+    G = np.array(rows, float)
+    n = G.shape[1]
     b = U[n]
 
     def length(t):   # signed arc length from b to t along the rows (averaged)
-        tot = 0.0
-        ts = np.linspace(b, t, 65)
-        for R in rows:
-            pts = np.array([curve_point(R, U, p, x) for x in ts])
-            tot += np.linalg.norm(np.diff(pts, axis=0), axis=1).sum()
-        return np.sign(t - b) * tot / len(rows)
+        return np.sign(t - b) * _chords(G, U, p, b, t, 65)
 
     span0 = U[n] - U[p]
     if distance > 0:
@@ -115,11 +134,7 @@ def _last_span(U, p, n):
 
 
 def _arc(rows, U, p, a, b):
-    tot = 0.0
-    for R in rows:
-        pts = np.array([curve_point(R, U, p, x) for x in np.linspace(a, b, 33)])
-        tot += np.linalg.norm(np.diff(pts, axis=0), axis=1).sum()
-    return tot / len(rows)
+    return _chords(np.array(rows, float), U, p, a, b, 33)
 
 
 def extend_rows(rows, U, p, distance, chunks=False):

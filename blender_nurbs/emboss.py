@@ -451,8 +451,8 @@ def build_emboss(inputs, p):
     op = "DIFFERENCE" if p.get("em_op", "EMBOSS") == "DEBOSS" else "UNION"
     objs = {"s0": body, "s1": (store.brep_to_text(tool), IDENT)}
     res, breps = jobs.run("boolean", objs, ["result"], order=list(objs), into="_world_", operation=op,
-                          names={"s0": body.name, "s1": "the lettering"})
-    LAST_INFO.update(faces=res.get("faces"), volume=res.get("volume"))
+                          names={"s0": body.name, "s1": "the lettering"}, volume=False)
+    LAST_INFO.update(faces=res.get("faces"))
     return ("brep_text", breps["result"])
 
 
