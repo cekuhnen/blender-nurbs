@@ -357,7 +357,8 @@ def curve_cage(obj):
 
 
 _CURVE_PREVIEW_OPS = ("NPROTO_OT_blend_curve", "nproto.blend_curve", "NPROTO_OT_align_curve", "nproto.align_curve",
-                      "NPROTO_OT_draw_curve", "nproto.draw_curve", "NPROTO_OT_rebuild_curve", "nproto.rebuild_curve")
+                      "NPROTO_OT_draw_curve", "nproto.draw_curve", "NPROTO_OT_rebuild_curve", "nproto.rebuild_curve",
+                      "NPROTO_OT_smooth_curve", "nproto.smooth_curve")
 
 
 def curve_panel(ctx):
@@ -415,7 +416,8 @@ def draw_curve_show(layout, op):
     row.prop(op, "show_comb", toggle=True, icon='IPO_ELASTIC')
 
 
-_PREVIEW_OPS = ("NPROTO_OT_rebuild_surface", "nproto.rebuild_surface", "NPROTO_OT_square", "nproto.square",
+_PREVIEW_OPS = ("NPROTO_OT_rebuild_surface", "nproto.rebuild_surface", "NPROTO_OT_smooth_surface",
+                "nproto.smooth_surface", "NPROTO_OT_square", "nproto.square",
                 "NPROTO_OT_refit_trim", "nproto.refit_trim",
                 "NPROTO_OT_merge_patches", "nproto.merge_patches")
 
@@ -469,7 +471,7 @@ def _rebuild_step_open(obj):
         raw = json.loads(obj["nproto_stack"])
     except ValueError:
         return False
-    return k < len(raw) and raw[k]["op"] in ("rebuild_surface", "refit_trim") and not raw[k]["params"].get("_off")
+    return k < len(raw) and raw[k]["op"] in ("rebuild_surface", "refit_trim", "smooth_cvs") and not raw[k]["params"].get("_off")
 
 
 def cv_net_shown(ctx, obj):

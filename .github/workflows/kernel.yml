@@ -257,6 +257,9 @@ jobs:
           "$BLENDER" -b --factory-startup --python tests/test_replace_face.py 2>&1 | tee replace.log
           grep -E "^FAIL" replace.log || true
           grep -q "^ALL OK" replace.log
+          "$BLENDER" -b --factory-startup --python tests/test_smooth_cvs.py 2>&1 | tee smoothcvs.log
+          grep -E "^FAIL" smoothcvs.log || true
+          grep -q "^ALL OK" smoothcvs.log
           "$BLENDER" -b --factory-startup --python tests/test_rotate_face.py 2>&1 | tee rotface.log
           grep -E "^FAIL" rotface.log || true
           grep -q "^ALL OK" rotface.log

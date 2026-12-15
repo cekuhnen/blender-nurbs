@@ -115,15 +115,15 @@ SUGGEST = {
     "CURVE": (                                       # one curve
         ("Surfaces", ("nproto.extrude", "nproto.revolve", "nproto.pipe", "nproto.planar", "nproto.flange",
                       "nproto.sweep")),
-        ("Curve", ("nproto.offset_curve", "nproto.rebuild_curve", "nproto.extend_curve", "nproto.align_curve",
-                   ("nproto.pattern", {"auto": True}), "nproto.mirror")),
+        ("Curve", ("nproto.offset_curve", "nproto.rebuild_curve", "nproto.smooth_curve", "nproto.extend_curve",
+                   "nproto.align_curve", ("nproto.pattern", {"auto": True}), "nproto.mirror")),
     ),
     "CURVES": (                                      # two or more curves
         ("Surfaces", ("nproto.loft", "nproto.loft_rails", "nproto.network", "nproto.sweep",
                       "nproto.rail_revolve", "nproto.boundary", "nproto.patch", "nproto.planar",
                       "nproto.extrude")),
         ("Curves", ("nproto.blend_curve", "nproto.fillet_curves", "nproto.trim_curves", "nproto.split_curves",
-                    "nproto.join_curves", "nproto.offset_curve", "nproto.rebuild_curve")),
+                    "nproto.join_curves", "nproto.offset_curve", "nproto.rebuild_curve", "nproto.smooth_curve")),
     ),
     "BODIES": (                                      # two or more NURBS bodies
         ("Between Bodies", (("nproto.boolean", {"operation": "UNION"}),
@@ -140,7 +140,7 @@ SUGGEST = {
                             "nproto.brep_to_mesh")),
     ),
     "BODY": (                                        # an open surface (or several)
-        ("Surface", ("nproto.edit_cvs", "nproto.rebuild_surface", "nproto.extend", "nproto.offset",
+        ("Surface", ("nproto.edit_cvs", "nproto.rebuild_surface", "nproto.smooth_surface", "nproto.extend", "nproto.offset",
                      "nproto.thicken", "nproto.untrim", "nproto.detach_iso", "nproto.flip_normal")),
         ("From the Surface", ("nproto.edge_fillet", "nproto.iso_curve", "nproto.dup_edge", "nproto.continuity",
                               "nproto.section_add", ("nproto.pattern", {"auto": True}), "nproto.mirror",

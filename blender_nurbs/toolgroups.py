@@ -108,7 +108,8 @@ GROUPS = (
     ("CURVE_EDIT", "Curve Edit", (                         # in Surface Edit's order: shape, trim, join
         ("Shape", (
             (_t("nproto.rebuild_curve", "Rebuild Curve", 'FILE_REFRESH'),
-             _t("nproto.extend_curve", "Extend Curve", 'FORWARD')),
+             _t("nproto.smooth_curve", "Smooth Curve", 'MOD_SMOOTH')),
+            (_t("nproto.extend_curve", "Extend Curve", 'FORWARD'),),
             (_t("nproto.align_curve", icon='SNAP_MIDPOINT'),),
         ), {CURVE}),
         ("Trim and Split", (
@@ -124,7 +125,9 @@ GROUPS = (
             MenuOnly((_t("nproto.edit_cvs", "Edit CVs (Tab)", 'EDITMODE_HLT'),)),
         )),
         ("Shape", (
-            (_t("nproto.rebuild_surface", icon='MOD_REMESH'), _t("nproto.extend", icon='FULLSCREEN_ENTER')),
+            (_t("nproto.rebuild_surface", icon='MOD_REMESH'),
+             _t("nproto.smooth_surface", "Smooth Surface", 'MOD_SMOOTH')),
+            (_t("nproto.extend", icon='FULLSCREEN_ENTER'),),
             (_t("nproto.surface_align", icon='SNAP_EDGE'), _t("nproto.match_surface", icon='SNAP_FACE')),
             (_t("nproto.refit_trim", icon='MOD_LATTICE'), _t("nproto.merge_patches", icon='MESH_GRID')),
             (("nproto.deform", "Twist", 'FORCE_VORTEX', {"kind": "TWIST"}, frozenset(EDGES)),   # in place, along an

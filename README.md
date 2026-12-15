@@ -60,7 +60,7 @@ everything built from it rebuilds.
 
 ### Curve Edit
 
-- **Shape:** Rebuild Curve, Extend Curve, Align Curve
+- **Shape:** Rebuild Curve, Smooth Curve, Extend Curve, Align Curve
 - **Trim and split:** Trim Curves, Split Curves
 - **Join:** Join Curves, Unjoin Curves
 
@@ -87,7 +87,7 @@ everything built from it rebuilds.
 ### Surface Edit
 
 - **Edit CVs:** Tab on a NURBS surface switches between Object and CV editing (also in the NURBS menu)
-- **Shape:** Rebuild Surface, Extend Surface, Surface Align, Match Surface, Refit to Trim, Merge Patches, Flip Normal
+- **Shape:** Rebuild Surface, Smooth Surface, Extend Surface, Surface Align, Match Surface, Refit to Trim, Merge Patches, Flip Normal
 - **Merge Patches:** a four-sided grid of patches rebuilt as one surface. **Exact** joins them with full seam knots,
   **Reduce** removes knots within a tolerance, **Refit** finds the fewest spans of a chosen degree, with adaptive
   knots placed where the shape needs them. The outer edges hold Free, G0, G1 or G2 (all sides or each side), so
