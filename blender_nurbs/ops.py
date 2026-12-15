@@ -894,6 +894,20 @@ class NPROTO_OT_loft(SolidBody, PickMixin, bpy.types.Operator):
                                description="With two rails: G2 at the profiles eases off over this share of each "
                                            "profile toward the rails (a source whose curvature runs wild at the "
                                            "corner is not chased there: a much lighter net). 0: G2 all along")
+    rebuild: BoolProperty(name="Rebuild", default=False,
+                          description="Refit the finished loft to the degrees and spans below, its sides held "
+                                      "G0 / G1 / G2 as set above")
+    rb_degree_u: IntProperty(name="Degree U", default=0, min=0, max=7,
+                             description="Degree across the loft, from side A to side B (0: as it was built)")
+    rb_degree_v: IntProperty(name="Degree V", default=0, min=0, max=7,
+                             description="Degree along the sides (0: as it was built)")
+    rb_spans_u: IntProperty(name="Spans U", default=0, min=0, max=64,
+                            description="Evenly spaced spans across the loft (0: the fewest within Tolerance)")
+    rb_spans_v: IntProperty(name="Spans V", default=0, min=0, max=64,
+                            description="Evenly spaced spans along the sides (0: the fewest within Tolerance)")
+    rb_tolerance: FloatProperty(name="Tolerance", default=0.0, min=0.0, soft_max=0.1, precision=5, unit='LENGTH',
+                                description="Spans 0: how far the rebuilt loft may lie from the one built "
+                                            "(0: 1e-4 of its size)")
     even_net: BoolProperty(name="Even Net", default=False,
                            description="With rails: space the CVs evenly (a cleaner, more regular net; G1 can "
                                        "need a few more CVs). Off: the net follows the boundaries' own layout")
@@ -1036,7 +1050,7 @@ class NPROTO_OT_loft(SolidBody, PickMixin, bpy.types.Operator):
         p = {k: getattr(self, k) for k in (
             "cont_a", "cont_b", "tan_a", "tan_b", "cur_a", "cur_b",
             "auto_align", "flip_b", "ruled", "closed", "samples", "edges_a", "edges_b",
-            "fit", "span_degree", "span_faces")}
+            "fit", "span_degree", "span_faces") + tuple(features.REBUILD_KEYS)}
         counts = self._side_counts()
         if counts and (any(c > 1 for c in counts) or self.rails):
             p["sides"] = counts
@@ -1138,6 +1152,7 @@ class NPROTO_OT_loft(SolidBody, PickMixin, bpy.types.Operator):
             sub = row.row(align=True)
             sub.active = self.chain == 'TANGENT'
             sub.prop(self, "chain_angle", text="°")
+            self._draw_rebuild(context)
             return
         col = lay.column()
         row = col.row()
@@ -1163,6 +1178,31 @@ class NPROTO_OT_loft(SolidBody, PickMixin, bpy.types.Operator):
         sub = row.row(align=True)
         sub.active = self.chain == 'TANGENT'
         sub.prop(self, "chain_angle", text="°")
+        self._draw_rebuild(context)
+
+    def _draw_rebuild(self, context):
+        box = self.layout.box()
+        box.prop(self, "rebuild")
+        if not self.rebuild:
+            return
+        draw_loft_rebuild_fields(box, self)
+        try:
+            info = features.LOFT_REBUILD.get(features.rebuild_key(_decode_inputs(self.inputs), self._params()))
+        except ValueError:
+            info = None
+        features.draw_loft_rebuild(box, context, info)
+
+
+def draw_loft_rebuild_fields(lay, src):
+    col = lay.column(align=True)
+    for txt, a in (("Degree (0 as built)", "rb_degree"), ("Spans (0 auto)", "rb_spans")):
+        row = col.row(align=True)
+        row.label(text=txt)
+        row.prop(src, a + "_u", text="U")
+        row.prop(src, a + "_v", text="V")
+    row = col.row()
+    row.active = not (src.rb_spans_u and src.rb_spans_v)
+    row.prop(src, "rb_tolerance")
 
 
 # --------------------------------------------------------------------------

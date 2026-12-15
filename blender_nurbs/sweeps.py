@@ -1660,7 +1660,7 @@ def _holds_source(knots, p, d0, d1, U_new, p_new, tol=1e-9):
     return True
 
 
-def rebuild_surface_text(text, du, dv, su, sv, smoothing=0.0, info=None):
+def rebuild_surface_text(text, du, dv, su, sv, smoothing=0.0, info=None, cont=None):
     """Refit an untrimmed surface with the given degrees / spans (uniform knots).
     smoothing 0..1 adds a fairing term: with too few CVs for the shape a plain
     least-squares fit throws CVs far off the surface to cancel each other out;
@@ -1668,9 +1668,18 @@ def rebuild_surface_text(text, du, dv, su, sv, smoothing=0.0, info=None):
     degrees / spans can hold the source exactly (same layout, more spans that
     split the old ones, a higher degree over a single span) the refit is exact
     and smoothing does not apply. info (a dict) receives the deviation, the
-    surface's size and whether the refit was exact."""
+    surface's size and whether the refit was exact. cont: what the edges keep
+    (FREE / G0 / G1 / G2, one for all or per side u0, u1, v0, v1); with any of
+    them held the fit is heldfit.rebuild's."""
     _, ext = _k()
     surf = store.brep_from_text(text).faces()[0].surface()
+    if cont is not None:
+        from . import heldfit
+        if max(heldfit.levels(cont).values()) >= 0:
+            s, inf = heldfit.rebuild(surf, du, dv, su, sv, cont, smoothing)
+            if info is not None:
+                info.update(inf)
+            return store.brep_to_text(ext.brep_from_surface(s))
     (u0, u1), (v0, v1) = surf.u_domain(), surf.v_domain()
     nu, nv = du + su, dv + sv
     mu, mv = max(4 * nu, 24), max(4 * nv, 24)
@@ -1737,12 +1746,34 @@ def draw_rebuild_deviation(lay, context, objs):
         lay.label(text="Exact: these spans hold the original (Smoothing not used)", icon='INFO')
     if bad:
         lay.label(text="Too few spans for this shape: add spans, or raise Smoothing for calmer CVs", icon='INFO')
+    from . import heldfit
+    for i in infos:
+        for note in i.get("notes", []):
+            lay.label(text=note, icon='INFO')
+        off = heldfit.edge_text(i)
+        if off:
+            row = lay.row()
+            row.alert = True
+            row.label(text=off, icon='ERROR')
+
+
+REBUILD_SIDES = ("u0", "u1", "v0", "v1")
+
+
+def rebuild_cont(p):
+    """The edges a Rebuild step keeps, per side (steps made before: free)."""
+    return {s: p.get(f"rebuild_cont_{s}", "FREE") for s in REBUILD_SIDES}
+
+
+def rebuild_cont_label(p):
+    c = set(rebuild_cont(p).values())
+    return "" if c == {"FREE"} else f", edges {c.pop()}" if len(c) == 1 else ", edges per side"
 
 
 def apply_rebuild_surface(obj, text, inputs, p):
     info = {}
     out = rebuild_surface_text(text, int(p["degree_u"]), int(p["degree_v"]), int(p["spans_u"]), int(p["spans_v"]),
-                               float(p.get("smoothing", 0.0)), info)
+                               float(p.get("smoothing", 0.0)), info, rebuild_cont(p))
     REBUILD_INFO[obj.name] = info
     return out
 
@@ -1752,7 +1783,8 @@ def _register_step():
     steps.APPLY["rebuild_surface"] = apply_rebuild_surface
     steps.LABEL["rebuild_surface"] = lambda p: (f"Rebuild · degree {p['degree_u']}x{p['degree_v']}, "
                                                 f"spans {p['spans_u']}x{p['spans_v']}"
-                                                + (f", smoothing {p['smoothing']:.2f}" if p.get("smoothing") else ""))
+                                                + (f", smoothing {p['smoothing']:.2f}" if p.get("smoothing") else "")
+                                                + rebuild_cont_label(p))
 
 
 _register_step()
