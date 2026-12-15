@@ -791,6 +791,8 @@ class NPROTO_OT_bake_feature(bpy.types.Operator):
         obj = bpy.data.objects.get(self.name)
         if obj is None or not features.has_history(obj):
             return {'CANCELLED'}
+        from . import history
+        history.finish_now()                    # (a rebuild put off during a live edit: bake what it gives)
         try:
             freed = features.bake(obj, self.step)
         except Exception as exc:

@@ -36,7 +36,8 @@ def _emptied():
         square.LAST_INFO, square.LAST_NOTES, brep_mesh.LAST, features.LOFT_NOTES, features.LAST_EASES, features.LOFT_REBUILD,
         sweeps.boundary_info, sweeps.REBUILD_INFO, patch.info, diagnostics.LAST_RANGE, merge.DEVMAP, scanfit.LAST_INFO, scanpatch.LAST_INFO, unroll.LAST_INFO, flow.LAST_INFO,
         # pending work on object names of the old file
-        history._dirty, history._just_built, history._held, history._drafted, history._g1, history._built, cvs._dirty, cvs._modes, cvs._finish,
+        history._dirty, history._just_built, history._held, history._drafted, history._g1, history._built,
+        history._deferred, history._cost, history._touched, history._results, features.REBUILT, history._lived, store.PREVIEWS, cvs._dirty, cvs._modes, cvs._finish,
         cvnudge.cvref.CURRENT, feature_ui._resyncing, workplanes._anims, subd_brep._LAST,
         # caches of the old file's objects
         store._cache, store._disp_cache, store.QUICK, draw._label_cache, draw._topo_cache, draw._span_cache,
@@ -75,6 +76,7 @@ def _on_load(*_):
         print("NURBS file load flush:", exc)
     if any(store.PROP_BREP in o for o in bpy.data.objects):
         store._expect_jobs()
+    history.resume()                    # (an autosaved file can hold a rebuild that was put off: finished now)
 
 
 def register():

@@ -1081,6 +1081,8 @@ class NPROTO_OT_export_iges(bpy.types.Operator, ExportHelper):
         sc = context.scene.unit_settings.scale_length or 1.0
         objs = context.selected_objects if self.use_selection else context.scene.objects
         objs = [o for o in objs if exportable(o, self.curves) and o.visible_get()]
+        from . import history
+        history.finish_now()                    # rebuilds put off during a live edit: export what they give
         if not objs:
             self.report({'WARNING'}, "No NURBS objects to export" + (" or curves" if self.curves else ""))
             return {'CANCELLED'}
