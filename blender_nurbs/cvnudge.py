@@ -1,7 +1,8 @@
 """Nudge CVs: fine CV moves on the CV cage, as Alias's Transform CV, with
 continuity guides at the edges that meet another surface.
 
-Runs in the CV cage's Edit Mode (Tab on a surface) on the selected CVs:
+Runs in the CV cage's Edit Mode (Tab on a surface) or in a curve's Edit Mode,
+on the selected CVs:
 
     click a CV          select it (Shift: add / remove); press and drag to move
     drag anywhere       the selection moves along the active direction, 1 / Sensitivity
@@ -9,6 +10,11 @@ Runs in the CV cage's Edit Mode (Tab on a surface) on the selected CVs:
     arrow keys          one Step along it (Up / Right +, Down / Left -; Shift a tenth, Ctrl ten)
     N U V               each CV's own normal / U hull / V hull direction (Alias NUV)
     X Y Z               world axes;  F  free, in the view plane
+    R                   a reference: click a hull line, an edge, a curve or a flat face;
+                        the CVs then move along it (or in the plane). R again: another
+    M                   Parallel (each CV keeps its distance from the reference) or
+                        Project (each goes onto it first) -- Alias PARA / PROJ, cvref.py
+    O                   put the selected CVs onto the reference
     a number + Enter    exactly that far along the direction (units work: 2mm)
     [ ]                 halve / double the Step
     C                   guides: Off, G0, G1, G2
@@ -44,13 +50,12 @@ any CV edit: Done on the cage after a real move adds a CV Tweak step
 
 import math
 
-import bmesh
 import bpy
 import numpy as np
 from bpy_extras import view3d_utils
 from mathutils import Vector
 
-from . import cvs, draw, hints, match, salign, store
+from . import cvhost, cvref, cvs, draw, hints, match, salign, snapframes, snapping, store
 
 DIRS = ("N", "U", "V", "X", "Y", "Z", "FREE")
 LEVELS = ("OFF", "G0", "G1", "G2")
@@ -60,11 +65,12 @@ COL_OK = (0.3, 1.0, 0.45, 1.0)
 COL_BAD = (1.0, 0.32, 0.25, 1.0)
 COL_GUIDE = (0.35, 0.85, 1.0, 0.9)
 COL_AXIS = (1.0, 0.85, 0.3, 0.9)
+COL_REF = (1.0, 0.45, 0.9, 0.9)
 COL_PLANE = (0.35, 0.85, 1.0, 0.15)
 PLANE_PX = 22.0   # half the G2 plane square's width, in pixels
 WORLD = {"X": (1.0, 0.0, 0.0), "Y": (0.0, 1.0, 0.0), "Z": (0.0, 0.0, 1.0)}
 
-overlay = {"on": False, "guides": [], "sel": set(), "axis": None, "labels": []}
+overlay = {"on": False, "guides": [], "sel": set(), "axis": None, "labels": [], "ref": [], "ref_hover": [], "ref_legs": []}
 _handles = []
 
 
@@ -478,9 +484,10 @@ def _view_settings(context):
 
 
 class NPROTO_OT_cv_nudge(bpy.types.Operator):
-    """Move CVs in fine steps along their normal, hull or the world axes
-    (Alias Transform CV), with G0 / G1 / G2 guides where the surface meets
-    another one. Runs on the CV cage (Tab on a surface)"""
+    """Move CVs in fine steps along their normal, hull, the world axes or a picked
+    hull line, edge, curve or plane (Alias Transform CV), with G0 / G1 / G2 guides
+    where a surface meets another one. Runs in Edit Mode on a curve or on a
+    surface's CVs (Tab on it)"""
     bl_idname = "nproto.cv_nudge"
     bl_label = "Nudge CVs"
     bl_options = {'UNDO'}
@@ -488,29 +495,34 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         obj = context.active_object
-        return obj is not None and cvs.is_cage(obj) and obj.mode == 'EDIT' and context.area is not None \
-            and context.area.type == 'VIEW_3D'
+        return obj is not None and (cvs.is_cage(obj) or obj.type == 'CURVE') and obj.mode == 'EDIT' \
+            and context.area is not None and context.area.type == 'VIEW_3D'
 
     # -- set-up -----------------------------------------------------------------
     def invoke(self, context, event):
-        self._cage = context.active_object
-        self._surf = bpy.data.objects.get(self._cage[cvs.CAGE_OF])
-        if self._surf is None:
+        self._host = cvhost.host_of(context)
+        if self._host is None:
+            self.report({'WARNING'}, "Nudge CVs: no CVs here")
+            return {'CANCELLED'}
+        self._cage = self._host.obj
+        cage = self._host.kind == "SURFACE"
+        self._surf = bpy.data.objects.get(self._cage[cvs.CAGE_OF]) if cage else None
+        if cage and self._surf is None:
             self.report({'WARNING'}, "Nudge CVs: the cage's surface is gone")
             return {'CANCELLED'}
-        bm = self._bm()
-        self._start = np.array([tuple(v.co) for v in bm.verts], float)       # cage local
-        self._sel = {v.index for v in bm.verts if v.select}
+        self._start = self._host.read()                                      # object space
+        self._sel = self._host.selected()
+        self._pick = None           # picking a reference: {"targets", "ref"}
+        s = _view_settings(context)
+        if s.cv_axis == "REF" and not cvref.CURRENT:
+            s.cv_axis = "N"
         self._undo = []             # positions before each nudge (Backspace)
         self._typed = ""
         self._press = None          # {"mouse", "X", "k", "t0" | "p0", "drag"}
         self._free_h = True         # FREE: the last arrow key was Left / Right
-        import json
-        meta = json.loads(self._cage[cvs.CAGE_META])
-        self._shape = (meta["nu"], meta["nv"], 3)
         self._partners = {}
         self._gd = None
-        net0 = net_of_cage(self._cage)
+        net0 = net_of_cage(self._cage) if cage else None
         if net0 is not None:
             try:
                 self._partners = find_partners(context, self._surf, net0, (self._cage,))
@@ -525,11 +537,6 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
         self._refresh(context)
         context.window_manager.modal_handler_add(self)
         return {'RUNNING_MODAL'}
-
-    def _bm(self):
-        bm = bmesh.from_edit_mesh(self._cage.data)
-        bm.verts.ensure_lookup_table()
-        return bm
 
     def _win(self, context):
         area = context.area
@@ -552,16 +559,12 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
 
     def _world(self, L=None):
         M = self._M()
-        L = np.array([tuple(v.co) for v in self._bm().verts], float) if L is None else L
+        L = self._host.read() if L is None else L
         return L @ M[:3, :3].T + M[:3, 3]
 
     def _write(self, W):
         M = self._M()
-        L = (np.asarray(W, float) - M[:3, 3]) @ np.linalg.inv(M[:3, :3]).T
-        bm = self._bm()
-        for v, p in zip(bm.verts, L):
-            v.co = Vector(tuple(p))
-        bmesh.update_edit_mesh(self._cage.data, loop_triangles=False, destructive=False)
+        self._host.write((np.asarray(W, float) - M[:3, 3]) @ np.linalg.inv(M[:3, :3]).T)
 
     def _level(self, context):
         return LEVELS.index(_view_settings(context).cv_guides) - 1
@@ -572,12 +575,89 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
         return self._gd.guides(W, self._level(context))
 
     def _dirs(self, W):
-        return frames(np.asarray(W, float).reshape(self._shape))
+        return self._host.dirs(W)
 
     def _view_dirs(self, context):
         _, rv3d = self._win(context)
         R = rv3d.view_rotation
         return np.array(R @ Vector((1, 0, 0)), float), np.array(R @ Vector((0, 1, 0)), float)
+
+    # -- the reference ----------------------------------------------------------
+    def _ref(self, context):
+        """The reference when it is the active direction, else None."""
+        return cvref.CURRENT or None if _view_settings(context).cv_axis == "REF" else None
+
+    def _project(self, context):
+        return _view_settings(context).cv_ref_mode == "PROJ"
+
+    def _along(self, context, W0, dirs, amount):
+        """delta_of for `amount` along the active direction (not the view plane)."""
+        ref = self._ref(context)
+        if ref is not None:
+            on = self._project(context)
+            return lambda k: cvref.slide(ref, W0[k], amount, on) - W0[k]
+        axis = _view_settings(context).cv_axis
+        return lambda k: amount * direction(dirs, k, axis)
+
+    def _axis_at(self, context, W0, dirs, k):
+        """(point, unit direction) CV k is dragged along."""
+        ref = self._ref(context)
+        if ref is None:
+            return W0[k], direction(dirs, k, _view_settings(context).cv_axis)
+        p, d = cvref.foot(ref, W0[k])
+        return (p if self._project(context) else W0[k]), d
+
+    def _view(self, context):
+        region, rv3d = self._win(context)
+        return snapping.View(np.array(rv3d.perspective_matrix), np.array(rv3d.view_matrix), region.width, region.height)
+
+    def _start_pick(self, context):
+        skip = {self._cage.name}
+        self._pick = {"targets": snapping.collect([o for o in context.visible_objects if o.name not in skip
+                                                   and not cvs.is_cage(o)]), "ref": None}
+
+    def _hover_ref(self, context, event):
+        """The reference under the mouse: a hull line of these CVs first, then
+        edges, curves and faces."""
+        view, m = self._view(context), self._mouse(context, event)
+        W = self._world()
+        leg = cvref.hull_leg(view, m, W, self._host.legs)
+        if leg is not None:
+            return cvref.line(W[leg[0]], W[leg[1]] - W[leg[0]], "Hull line")
+        try:
+            return cvref.from_element(snapframes.element(self._pick["targets"], view, m))
+        except Exception as exc:
+            print("NURBS Nudge CVs reference:", exc)
+            return None
+
+    def _pick_event(self, context, event):
+        """One event while a reference is picked."""
+        et, ev = event.type, event.value
+        s = _view_settings(context)
+        if et == 'MOUSEMOVE' or (et == 'LEFTMOUSE' and ev == 'PRESS'):
+            self._pick["ref"] = self._hover_ref(context, event)
+        if et == 'LEFTMOUSE' and ev == 'PRESS':
+            ref = self._pick["ref"]
+            if ref is None:
+                self.report({'INFO'}, "Nudge CVs: click a hull line, an edge, a curve or a flat face")
+            else:
+                cvref.CURRENT.clear()
+                cvref.CURRENT.update(ref)
+                s.cv_axis = "REF"
+                self._pick = None
+        elif ev == 'PRESS' and et in {'ESC', 'RIGHTMOUSE', 'R', 'BACK_SPACE'}:
+            self._pick = None
+        elif ev == 'PRESS' and et == 'M':
+            s.cv_ref_mode = "PARA" if s.cv_ref_mode == "PROJ" else "PROJ"
+
+    def _onto_ref(self, context):
+        if not cvref.CURRENT:
+            self.report({'INFO'}, "Nudge CVs: pick a reference first (R)")
+            return
+        W0 = self._world()
+        self._undo.append(W0)
+        if not self._apply(context, W0, lambda k: cvref.foot(cvref.CURRENT, W0[k])[0] - W0[k]):
+            self._undo.pop()
 
     # -- the move ---------------------------------------------------------------
     def _apply(self, context, W0, delta_of):
@@ -590,6 +670,7 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
             tol = tolerances(context)
             held = {k for k, g in first_guides(self._guides(context, W0)).items() if holds(g, tol)}
         W = nudge(W0, self._sel, delta_of, self._gd, self._level(context), s.cv_lock, held)
+        W = self._host.settle(W0, W, self._sel)
         if np.abs(W - W0).max() <= 0.0:
             return False
         self._write(W)
@@ -602,10 +683,15 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
         axis = s.cv_axis
         dirs = self._dirs(W0)
         vd = self._view_dirs(context)
+        ref = self._ref(context)
         if axis == "FREE":
             delta = lambda k: amount * vd[0 if self._free_h else 1]
+        elif ref is not None and ref["kind"] == "PLANE":
+            move = amount * cvref.plane_axes(ref, *vd)[0 if self._free_h else 1]
+            on = self._project(context)
+            delta = lambda k: cvref.in_plane(ref, W0[k], move, on) - W0[k]
         else:
-            delta = lambda k: amount * direction(dirs, k, axis)
+            delta = self._along(context, W0, dirs, amount)
         self._undo.append(W0)
         if not self._apply(context, W0, delta):
             self._undo.pop()
@@ -619,12 +705,16 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
             return
         s = _view_settings(context)
         if s.cv_axis == "FREE":
-            self.report({'INFO'}, "Nudge CVs: pick a direction (N U V / X Y Z) to type a distance")
+            self.report({'INFO'}, "Nudge CVs: pick a direction (N U V / X Y Z / R) to type a distance")
+            return
+        ref = self._ref(context)
+        if ref is not None and ref["kind"] == "PLANE":
+            self.report({'INFO'}, "Nudge CVs: the reference is a plane: drag or use the arrow keys (O: onto it)")
             return
         W0 = self._world()
         dirs = self._dirs(W0)
         self._undo.append(W0)
-        if not self._apply(context, W0, lambda k: amount * direction(dirs, k, s.cv_axis)):
+        if not self._apply(context, W0, self._along(context, W0, dirs, amount)):
             self._undo.pop()
 
     def _drag_to(self, context, event):
@@ -635,20 +725,27 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
         m = self._mouse(context, event)
         o, d = self._ray(context, m)
         sens = max(s.cv_sensitivity, 1e-6) * (10.0 if event.shift else 1.0)
-        ref = W0[pr["k"]]
-        if s.cv_axis == "FREE":
+        ref, a = pr["at"], pr["axis"]
+        if pr["plane"]:
             n = pr["view_n"]
             den = float(d @ n)
-            if abs(den) < 1e-9:
+            if abs(den) < 1e-9 or pr["p0"] is None:
                 return
             p = o + d * float((ref - o) @ n) / den
             move = (p - pr["p0"]) / sens
-            if event.ctrl and s.cv_step > 0:
-                move = np.round(move / s.cv_step) * s.cv_step
-            delta = lambda k: move
+            pl = self._ref(context)
+            if pl is None:
+                if event.ctrl and s.cv_step > 0:
+                    move = np.round(move / s.cv_step) * s.cv_step
+                delta = lambda k: move
+            else:
+                if event.ctrl and s.cv_step > 0:        # whole Steps in the plane's own two directions
+                    move = sum(round(float(move @ q) / s.cv_step) * s.cv_step * q
+                               for q in cvref.plane_axes(pl, *self._view_dirs(context)))
+                on = self._project(context)
+                delta = lambda k: cvref.in_plane(pl, W0[k], move, on) - W0[k]
         else:
             from .valuedrag import axis_param
-            a = direction(dirs, pr["k"], s.cv_axis)
             t = axis_param(o, d, ref, a)
             if t is None or pr["t0"] is None:
                 return
@@ -656,7 +753,7 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
             if event.ctrl and s.cv_step > 0:
                 amount = round(amount / s.cv_step) * s.cv_step
             pr["amount"] = amount
-            delta = lambda k: amount * direction(dirs, k, s.cv_axis)
+            delta = self._along(context, W0, dirs, amount)
         self._apply(context, W0, delta)
 
     def _snap_onto(self, context):
@@ -684,20 +781,8 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
         return best
 
     def _select(self, k, add):
-        bm = self._bm()
-        if not add:
-            for v in bm.verts:
-                v.select = False
-            for e in bm.edges:
-                e.select = False
-        v = bm.verts[k]
-        v.select = not v.select if add else True
-        bm.select_history.clear()
-        if v.select:
-            bm.select_history.add(v)
-        bm.select_flush(False)
-        bmesh.update_edit_mesh(self._cage.data, loop_triangles=False, destructive=False)
-        self._sel = {u.index for u in bm.verts if u.select}
+        self._host.select(k, add)
+        self._sel = self._host.selected()
 
     def _start_press(self, context, event, k):
         W0 = self._world()
@@ -705,19 +790,25 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
         o, d = self._ray(context, m)
         s = _view_settings(context)
         if k is None:
-            act = self._bm().select_history.active
-            k = act.index if isinstance(act, bmesh.types.BMVert) and act.select else min(self._sel)
+            act = self._host.active()
+            k = act if act is not None else min(self._sel)
         pr = {"mouse": m, "X": W0, "k": k, "drag": False, "dirs": self._dirs(W0), "amount": 0.0}
-        ref = W0[k]
-        if s.cv_axis == "FREE":
+        pl = self._ref(context)
+        pr["plane"] = s.cv_axis == "FREE" or (pl is not None and pl["kind"] == "PLANE")
+        pr["at"], pr["axis"] = (W0[k], None) if s.cv_axis == "FREE" else self._axis_at(context, W0, pr["dirs"], k)
+        ref = pr["at"]
+        if pr["plane"]:
             _, rv3d = self._win(context)
-            n = np.array(rv3d.view_rotation @ Vector((0, 0, 1)), float)
+            n = pl["d"] if pl is not None else np.array(rv3d.view_rotation @ Vector((0, 0, 1)), float)
             den = float(d @ n)
             pr["view_n"] = n
-            pr["p0"] = o + d * float((ref - o) @ n) / den if abs(den) > 1e-9 else ref
+            pr["p0"] = o + d * float((ref - o) @ n) / den if abs(den) > (0.05 if pl is not None else 1e-9) else \
+                None if pl is not None else ref
+            if pr["p0"] is None:
+                self.report({'INFO'}, "Nudge CVs: the plane is seen edge-on -- turn the view, or use the arrow keys")
         else:
             from .valuedrag import axis_param
-            pr["t0"] = axis_param(o, d, ref, direction(pr["dirs"], k, s.cv_axis))
+            pr["t0"] = axis_param(o, d, ref, pr["axis"])
             if pr["t0"] is None:
                 self.report({'INFO'}, "Nudge CVs: the direction points at you -- turn the view, or use the arrow keys")
         self._press = pr
@@ -726,6 +817,8 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
     def _measure(self, context):
         """Continuity Check's measurement of every partnered edge against its
         target surface (cached until the surface rebuilds)."""
+        if self._surf is None:          # (a curve: no edges)
+            return
         rev = (self._surf.get(store.PROP_REV, 0), len(self._surf.get(store.PROP_BREP, "")))
         if rev == self._meas_rev:
             return
@@ -752,7 +845,15 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
         if self._sel and s.cv_axis != "FREE":
             dirs = self._dirs(W)
             span = float(np.ptp(W, axis=0).max()) or 1.0
-            overlay["axis"] = [(W[k], direction(dirs, k, s.cv_axis), 0.08 * span) for k in self._sel]
+            ref = self._ref(context)
+            if ref is None or ref["kind"] != "PLANE":
+                overlay["axis"] = [(*self._axis_at(context, W, dirs, k), 0.08 * span) for k in self._sel]
+        show = cvref.CURRENT if s.cv_axis == "REF" else None
+        overlay["ref"] = cvref.drawing(show, W) if show else []
+        overlay["ref_legs"] = [(W[k], cvref.foot(show, W[k])[0]) for k in self._sel] \
+            if show and self._project(context) else []
+        hover = self._pick["ref"] if self._pick else None
+        overlay["ref_hover"] = cvref.drawing(hover, W) if hover else []
         self._status(context, gs, tol, W)
         for a in context.screen.areas:
             if a.type == 'VIEW_3D':
@@ -762,12 +863,19 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
         from .valuedrag import fmt_length
         s = _view_settings(context)
         moved = float(np.linalg.norm(W - self._world(self._start), axis=1).max()) if len(W) else 0.0
-        names = {"N": "normal", "U": "U hull", "V": "V hull", "X": "X", "Y": "Y", "Z": "Z", "FREE": "view plane"}
+        ref = cvref.CURRENT
+        names = {**self._host.names, "X": "X", "Y": "Y", "Z": "Z", "FREE": "view plane",
+                 "REF": ("in " if ref and ref["kind"] == "PLANE" else "along ") + (ref["label"] if ref else "reference")
+                 + (" (project)" if self._project(context) else " (parallel)")}
         state = [f"{len(self._sel)} CV" + ("s" if len(self._sel) != 1 else "") if self._sel else "click a CV",
-                 "along " + names[s.cv_axis], "Step " + fmt_length(context, s.cv_step)
+                 names[s.cv_axis] if s.cv_axis == "REF" else "along " + names[s.cv_axis],
+                 "Step " + fmt_length(context, s.cv_step)
                  + (f" · 1/{s.cv_sensitivity:g}" if s.cv_sensitivity != 1 else ""),
                  f"typed {self._typed}" if self._typed else "",
                  f"moved {fmt_length(context, moved)}" if moved > 0 else ""]
+        if self._pick:
+            h = self._pick["ref"]
+            state.insert(0, "reference: " + (h["label"] if h else "click a hull line, an edge, a curve or a flat face"))
         best = first_guides(gs)
         on = [best[k] for k in self._sel if k in best]
         if on:
@@ -794,11 +902,17 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
                                            "the CV's own"),
                                hints.cycle("X Y Z", ["X", "Y", "Z"], s.cv_axis if s.cv_axis in "XYZ" else None, "world"),
                                hints.key("F", "view plane", on=True if s.cv_axis == "FREE" else None)]),
+                ("Reference", [hints.key("R", "pick a line, curve or plane", on=True if s.cv_axis == "REF" else None),
+                               hints.cycle("M", ["Parallel", "Project"],
+                                           "Project" if s.cv_ref_mode == "PROJ" else "Parallel"),
+                               hints.key("O", "put onto it", on=None if ref else False)]),
                 ("Guides", [hints.cycle("C", ["Off", "G0", "G1", "G2"], {"OFF": "Off"}.get(lv, lv)),
                             hints.toggle("L", "lock", s.cv_lock), hints.key("P", "put on guide")]
                  + ([hints.note("no edge of this surface meets another surface")] if not self._partners else [])),
                 ("Nudge", [hints.key("Backspace", "take back", on=None if self._undo else False),
                            hints.key("Enter", "done")])]
+        if self._host.kind == "CURVE":          # (guides belong to a surface's edges)
+            rows = [x for x in rows if x[0] != "Guides"]
         hints.show(context, "Nudge CVs", state, rows,
                    [("MOUSE_LMB", "Pick / drag"), ("MOUSE_RMB", "Done"), ("EVENT_ESC", "Cancel")])
 
@@ -806,7 +920,7 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
     def modal(self, context, event):
         from .drawtools import PASS_KEYS
         from .ops import PickMixin
-        if self._cage.name not in bpy.data.objects or self._cage.mode != 'EDIT':
+        if not self._alive():
             return self._end(context, cancel=False)
         et, ev = event.type, event.value
         dragging = self._press is not None
@@ -823,6 +937,10 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
             context.area.tag_redraw()
             return {'RUNNING_MODAL'}
         s = _view_settings(context)
+        if self._pick is not None:
+            self._pick_event(context, event)
+            self._refresh(context)
+            return {'RUNNING_MODAL'}
         if et == 'MOUSEMOVE':
             if dragging:
                 pr = self._press
@@ -861,6 +979,9 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
                 return self._end(context, cancel=True)
         elif et == 'BACK_SPACE' and self._typed:
             self._typed = self._typed[:-1]
+        elif self._typed and (getattr(event, "unicode", "") or "").isalpha() and not (event.ctrl or event.alt
+                                                                                     or event.oskey):
+            self._typed += event.unicode            # a unit (2mm, 1cm, 3in), not the key's tool
         elif et == 'BACK_SPACE' or (et == 'Z' and (event.ctrl or event.oskey)):
             if self._undo:
                 self._write(self._undo.pop())
@@ -872,6 +993,15 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
             s.cv_axis = et
         elif et == 'F' and not event.ctrl:
             s.cv_axis = "FREE"
+        elif et == 'R' and not (event.ctrl or event.alt or event.oskey):
+            if cvref.CURRENT and s.cv_axis != "REF":    # back to the one picked before; R again: another
+                s.cv_axis = "REF"
+            else:
+                self._start_pick(context)
+        elif et == 'M' and not (event.ctrl or event.alt or event.oskey):
+            s.cv_ref_mode = "PARA" if s.cv_ref_mode == "PROJ" else "PROJ"
+        elif et == 'O' and not (event.ctrl or event.alt or event.oskey):
+            self._onto_ref(context)
         elif et == 'C' and not event.ctrl:
             s.cv_guides = LEVELS[(LEVELS.index(s.cv_guides) + (-1 if event.shift else 1)) % len(LEVELS)]
         elif et == 'L':
@@ -890,21 +1020,28 @@ class NPROTO_OT_cv_nudge(bpy.types.Operator):
         self._refresh(context)
         return {'RUNNING_MODAL'}
 
+    def _alive(self):
+        """The CVs are still there (the object may have gone with an undo)."""
+        try:
+            return self._cage.name in bpy.data.objects and self._host.alive()
+        except ReferenceError:
+            return False
+
     def _end(self, context, cancel):
         if self._timer is not None:
             context.window_manager.event_timer_remove(self._timer)
             self._timer = None
-        overlay.update(on=False, guides=[], sel=set(), axis=None)
+        overlay.update(on=False, guides=[], sel=set(), axis=None, ref=[], ref_hover=[], ref_legs=[])
         hints.clear(context)
         for a in context.screen.areas:
             if a.type == 'VIEW_3D':
                 a.tag_redraw()
-        if self._cage.name not in bpy.data.objects:
+        if not self._alive():
             return {'CANCELLED'}
-        moved = bool(np.abs(self._world() - self._world(self._start)).max() > 0.0) if self._cage.mode == 'EDIT' else False
+        moved = bool(np.abs(self._host.read() - self._start).max() > 0.0)
         if cancel:
             if moved:
-                self._write(self._world(self._start))
+                self._host.restore(self._start)
             return {'CANCELLED'}
         return {'FINISHED'} if moved else {'CANCELLED'}
 
@@ -970,6 +1107,12 @@ def _draw_view():
                 draw._draw_lines([x, Vector(tuple(foot))], col, 1.5)
         draw._draw_points(rings_bad, COL_BAD, 12.0)
         draw._draw_points(rings_ok, COL_OK, 12.0)
+        for lines, col, w in ((overlay["ref"], COL_REF, 2.0), (overlay["ref_hover"], COL_GUIDE, 2.5)):
+            seg = [Vector(tuple(map(float, p))) for L in lines for q in zip(L[:-1], L[1:]) for p in q]
+            if seg:
+                draw._draw_lines(seg, col, w)
+        if overlay["ref_legs"]:
+            draw._draw_lines([Vector(tuple(map(float, p))) for q in overlay["ref_legs"] for p in q], COL_REF, 1.0)
         if overlay["axis"]:
             seg = []
             for p, d, L in overlay["axis"]:
@@ -1011,7 +1154,7 @@ def _draw_px():
         print("NURBS Nudge CVs labels:", exc)
 
 
-def draw_panel(lay, context):
+def draw_panel(lay, context, curve=False):
     """The Nudge settings, under the cage's line in the Active Object panel."""
     v = _view_settings(context)
     col = lay.column(align=True)
@@ -1020,8 +1163,11 @@ def draw_panel(lay, context):
     row.prop(v, "cv_step")
     row.prop(v, "cv_sensitivity", text="1 /")
     row = col.row(align=True)
-    row.prop(v, "cv_guides", expand=True)
-    col.prop(v, "cv_lock")
+    row.prop(v, "cv_ref_mode", expand=True)
+    if not curve:
+        row = col.row(align=True)
+        row.prop(v, "cv_guides", expand=True)
+        col.prop(v, "cv_lock")
 
 
 classes = (NPROTO_OT_cv_nudge,)
@@ -1040,7 +1186,7 @@ def unregister():
         except Exception:
             pass
     _handles.clear()
-    overlay.update(on=False, guides=[], sel=set(), axis=None)
+    overlay.update(on=False, guides=[], sel=set(), axis=None, ref=[], ref_hover=[], ref_legs=[])
 
 
 # the CV Tweak history step (CV edits kept in the history) lives next to the
