@@ -3461,6 +3461,7 @@ def _remap_dependents(obj, old_marks, turned=True):
 
 
 PROP_KEY = "nproto_build_key"
+REBUILT = set()      # names of the objects built from their history since history.py last looked
 
 
 def build_key(obj, _seen=None, matrix=None, place=False):
@@ -3505,6 +3506,10 @@ def mark_built(*objs):
     operator just computed it), so the history handler does not redo the work."""
     for o in objs:
         if o is not None and has_history(o):
+            if store.waits(o, store.W_STALE):    # (worked on a body whose rebuild was put off: still to be built)
+                if PROP_KEY in o:
+                    del o[PROP_KEY]
+                continue
             try:
                 o[PROP_KEY] = build_key(o)
             except Exception:
@@ -3553,8 +3558,13 @@ def rebuild(obj, context=None, force=False):
     if not force and obj.get(PROP_KEY) == key:
         if PROP_PENDING in obj:
             del obj[PROP_PENDING]
+        if store.waits(obj, store.W_PREVIEW):     # back to what it was built from: its own mesh again
+            store.write_mesh(obj, store.get_brep(obj), context)
+        store.set_waits(obj, store.W_STALE, False)
         return False
     result = _rebuild(obj, context, h, entries, steps)
+    store.set_waits(obj, store.W_STALE, False)
+    REBUILT.add(obj.name)
     obj[PROP_KEY] = build_key(obj)
     if PROP_PENDING in obj:
         del obj[PROP_PENDING]

@@ -28,6 +28,33 @@ _cache = {}  # obj.session_uid -> (rev, Brep)
 _disp_cache = {}  # obj.session_uid -> (rev, dict)
 
 
+# What a live rebuild left unfinished on an object (history.py finishes it once things settle). Kept on the
+# object, so an undo step or an autosave that holds such a state is finished after it is loaded.
+PROP_WAITS = "nproto_waits"
+W_STALE = 1         # its rebuild was put off: the B-rep is the last finished one
+W_PREVIEW = 2       # its mesh is a preview (a SubD body without its steps), not its B-rep's
+W_DRAFT = 4         # its mesh is the coarser draft
+W_G1 = 8            # a G2 SubD body built G1 while its cage is edited
+PREVIEWS = {}       # object session_uid -> {"edges", "nets", "shared"} of the preview shown (as display() gives)
+
+
+def waits(obj, bit=0xff):
+    return int(obj.get(PROP_WAITS, 0)) & bit
+
+
+def set_waits(obj, bit, on=True):
+    """Set / clear a W_ flag (the property is gone when none is left)."""
+    old = int(obj.get(PROP_WAITS, 0))
+    new = old | bit if on else old & ~bit
+    if bit & W_PREVIEW and not on:
+        PREVIEWS.pop(obj.session_uid, None)
+    if new != old:
+        if new:
+            obj[PROP_WAITS] = new
+        else:
+            del obj[PROP_WAITS]
+
+
 def _k():
     sm = _load_kernel()
     if sm is None:
@@ -1147,7 +1174,17 @@ def _write_quick_mesh(obj, pts, nrm, tris):
     remember(obj)
 
 
+def write_preview(obj, mesh, disp):
+    """Show mesh (points, normals, triangles) and disp (display()'s edges and nets) in place of obj's own, for
+    the moment: the B-rep, which everything else reads, stays the last finished one. write_mesh ends it."""
+    QUICK.pop(obj.session_uid, None)
+    _write_quick_mesh(obj, *mesh)
+    PREVIEWS[obj.session_uid] = disp
+    set_waits(obj, W_STALE | W_PREVIEW)
+
+
 def write_mesh(obj, brep, context=None):
+    set_waits(obj, W_PREVIEW | W_DRAFT, False)
     chord, angle = tess_settings(context)
     edge_angle, max_edge = edge_angle_setting(context), max_edge_setting(context)
     if "nproto_tex" not in obj.keys():          # (a textured body needs the kernel's triangles, one run per face)
@@ -1561,6 +1598,11 @@ def display(obj):
         d = {}
     _disp_cache[obj.session_uid] = (rev, d)
     return d
+
+
+def shown(obj):
+    """display(), or the preview's while obj shows one: for drawing only (features read display())."""
+    return (PREVIEWS.get(obj.session_uid) if waits(obj, W_PREVIEW) else None) or display(obj)
 
 
 def shared_edges(obj):

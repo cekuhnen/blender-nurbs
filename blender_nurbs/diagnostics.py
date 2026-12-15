@@ -747,7 +747,8 @@ def draw_zebra(ctx):
     except Exception as exc:
         print("NURBS diagnostics shader:", exc)
         return
-    objs = [o for o in analysis_objects(ctx, v) if store.is_nurbs(o) and o.type == 'MESH']
+    objs = [o for o in analysis_objects(ctx, v) if store.is_nurbs(o) and o.type == 'MESH'
+            and not store.waits(o, store.W_PREVIEW)]       # (a preview: its B-rep is older than what is shown)
     if not objs:
         return
     vinv = rv3d.view_matrix.inverted()

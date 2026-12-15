@@ -1495,6 +1495,7 @@ check("blend curve G3: degree 7; curvature, its rate and the torsion match at bo
 def settle():
     for _ in range(4):
         ctx.view_layer.update(); history._process()
+    history.settle_now()                # (what is built on rebuilt results waits for the settle timer)
 def A7(o): return store.get_brep(o).area(1e-7)
 def hole_center(o):
     b = store.get_brep(o)
@@ -10131,6 +10132,12 @@ _lvq2 = history._process()
 _sdr[f"SubD Wait: a cage change rebuilds the live body only after a pause (waited {_lvq or 0:.2f} s, then built)"] = \
     _lvq_waited and _lvpb[store.PROP_BREP] != _lvpt and _lvpb.name not in history._dirty \
     and abs(ctx.scene.nproto_settings.subd_delay - 0.3) < 1e-6
+def _lv_settle():
+    """The settle timer until it is done (one object per call: 0.0 = again at once)."""
+    for _ in range(50):
+        r_ = history._settle()
+        if r_ != 0.0:
+            return r_
 # live rebuilds: the history steps' kernel jobs in the kept worker, the quick (draft) mesh until things settle
 _lvk_asked = []
 _lvk_ask0 = jobs._ask_server
@@ -10149,7 +10156,7 @@ _sdr[f"live rebuild: the Trim step's kernel job ran in the kept worker (jobs the
     "trim" in _lvk_asked and jobs.KEEP[0] is False
 _lvk_d = _lvb.name in history._drafted and store.DRAFT[0] is False
 history._last_build[0] -= 10.0
-_lvk_s = history._settle()
+_lvk_s = _lv_settle()
 _lvk_set = len(_lvb.data.polygons)
 store.write_mesh(_lvb, store.get_brep(_lvb))                     # the exact mesh of the same shape
 _lvk_full = len(_lvb.data.polygons)
@@ -10245,11 +10252,11 @@ _lvn_edit(-0.2)
 _lvn_d1, _lvn_e1 = _lvn_deg(_lvpb), _lvpb.name in history._g1
 _lvn_g1, _ = _sd_seams(store.get_brep(_lvpb))
 history._last_build[0] -= 10.0
-_lvn_e2 = history._settle()
+_lvn_e2 = _lv_settle()
 _lvn_held = _lvpb.name in history._g1 and _lvn_deg(_lvpb) == _lvn_d1 and isinstance(_lvn_e2, float)
 _lvn_mode('OBJECT')
 history._last_build[0] -= 10.0
-_lvn_e3 = history._settle()
+_lvn_e3 = _lv_settle()
 _lvn_g2, _ = _sd_seams(store.get_brep(_lvpb))
 _sdr[f"Edit in G1: in Edit Mode the body is built G1 (degrees {_lvn_d0} -> {_lvn_d1}, G1 {_lvn_g1:.4f} deg), still G1 "
      f"after it settles; G2 once the cage leaves Edit Mode (G1 {_lvn_g2:.4f} deg)"] = \

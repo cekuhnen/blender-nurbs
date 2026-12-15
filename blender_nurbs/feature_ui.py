@@ -851,6 +851,8 @@ def draw_feature(layout, context):
                 from . import history, subd_brep as _sdb
                 if _sdb.running(obj.name):
                     box.label(text="Solving in the background...", icon='SORTTIME')
+                if store.waits(obj, store.W_PREVIEW):
+                    box.label(text="Shown without its steps while you edit", icon='TIME')
                 if obj.name in history._g1:
                     box.label(text="G1 while you edit: G2 when the cage leaves Edit Mode", icon='TIME')
             if obj.get("nproto_feature_synced") != obj.get(features.PROP_HIST):
