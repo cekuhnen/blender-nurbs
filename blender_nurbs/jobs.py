@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 from . import geom, store
 
@@ -68,7 +69,6 @@ class _Server:
     def ask(self, jpath, timeout, meanwhile=None):
         """The worker's result line for one job (None: it died during the job). meanwhile(): called once
         the job is under way."""
-        import time
         self.send(jpath)
         end = time.monotonic() + timeout
         if meanwhile is not None:
@@ -83,7 +83,6 @@ class _Server:
     def answer(self, left, timeout=None):
         """The result line of the job sent (None: the worker died during it), waiting up to `left` seconds."""
         import queue
-        import time
         timeout = left if timeout is None else timeout
         end = time.monotonic() + left
         while True:
@@ -341,10 +340,11 @@ def _run(op, objects, out_keys, timeout, persistent, params):
     if got is not None:
         return got
     tmp = tempfile.mkdtemp(prefix="nproto_job_")
+    t0 = time.perf_counter()
     try:
         jpath = _write_job(tmp, op, made[1], out_keys, params)
         res = (_ask_server if persistent else _ask_fresh)(op, jpath, timeout)
-        return _results(made[0], tmp, res)
+        return _results(made[0], tmp, res, t0)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -384,7 +384,7 @@ def _write_job(tmp, op, parts, out_keys, params):
     return jpath
 
 
-def _results(key, tmp, res):
+def _results(key, tmp, res, t0):
     """(result dict, {name: brep text}) of a finished job, remembered for the next time it is asked for."""
     if not res.get("ok"):
         raise JobError(res.get("error", "kernel error"))
@@ -393,7 +393,7 @@ def _results(key, tmp, res):
         if name.startswith("out_") and name.endswith(".sm"):
             with open(os.path.join(tmp, name)) as f:
                 breps[name[4:-3]] = f.read()
-    _remember(key, res["result"], breps)
+    _remember(key, res["result"], breps, time.perf_counter() - t0)
     return res["result"], breps
 
 
@@ -402,7 +402,9 @@ def _results(key, tmp, res):
 # that step: the ones before it get the same inputs as last time. Failed jobs are not remembered.
 
 MEMORY = 64 * 1024 * 1024                 # characters of results kept; the longest unused go first
-_memory = collections.OrderedDict()       # key -> (result as json, {name: brep text}, size)
+_memory = collections.OrderedDict()       # key -> (result as json, {name: brep text}, size, s the job took)
+SAVED = [0.0]                             # s the jobs taken from memory took when they ran, added up: what a
+                                          # rebuild costs when its inputs do change (history's LIVE_BUDGET)
 
 
 def _recall(key):
@@ -410,13 +412,14 @@ def _recall(key):
     if got is None:
         return None
     _memory.move_to_end(key)
+    SAVED[0] += got[3]
     return json.loads(got[0]), dict(got[1])
 
 
-def _remember(key, result, breps):
+def _remember(key, result, breps, took):
     said = json.dumps(result)             # (callers change the dict they get)
     _memory.pop(key, None)
-    _memory[key] = (said, dict(breps), len(said) + sum(len(t) for t in breps.values()))
+    _memory[key] = (said, dict(breps), len(said) + sum(len(t) for t in breps.values()), took)
     size = sum(m[2] for m in _memory.values())
     while size > MEMORY:
         size -= _memory.popitem(last=False)[1][2]
@@ -430,7 +433,7 @@ def forget():
 
 # -- one job started ahead -------------------------------------------------
 
-_ahead = [None]                           # (key, _Server, tmp dir)
+_ahead = [None]                           # (key, _Server, tmp dir, when it started)
 
 
 def ahead(op, objects, out_keys, **params):
@@ -449,7 +452,7 @@ def ahead(op, objects, out_keys, **params):
         jpath = _write_job(tmp, op, parts, out_keys, params)
         s = _spare() or _Server()
         s.send(jpath)
-        _ahead[0] = (key, s, tmp)
+        _ahead[0] = (key, s, tmp, time.perf_counter())
     except Exception as exc:
         print("NURBS job ahead:", exc)
         if s is not None:
@@ -461,7 +464,7 @@ def ahead(op, objects, out_keys, **params):
 
 def drop_ahead():
     if _ahead[0] is not None:
-        _, s, tmp = _ahead[0]
+        _, s, tmp, _ = _ahead[0]
         _ahead[0] = None
         s.stop()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -472,10 +475,10 @@ def _take_ahead(key, timeout):
     failed gives None too: the job is then run as usual, and says why."""
     if _ahead[0] is None or _ahead[0][0] != key:
         return None
-    _, s, tmp = _ahead[0]
+    _, s, tmp, t0 = _ahead[0]
     try:
         line = s.answer(timeout)
-        return None if line is None else _results(key, tmp, json.loads(line))
+        return None if line is None else _results(key, tmp, json.loads(line), t0)
     except (JobError, OSError, ValueError, subprocess.TimeoutExpired):
         return None
     finally:

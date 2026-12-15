@@ -67,6 +67,18 @@ del box[steps.PROP_RIMS]
 none = count(rebuild)
 check("a remembered fillet still notes its faces on the object", none == [] and box.get(steps.PROP_RIMS) == rims, none)
 
+from blender_nurbs import history
+def cost():
+    history._build(box, live=False, force=True)
+    return history._cost[box.name]
+jobs.forget()
+fresh = cost()
+said = []
+n = count(lambda: said.append(cost()))
+took = sum(m[3] for m in jobs._memory.values())
+check("a rebuild from memory is not taken for a quick one (which results stay live goes by its cost)",
+      n == [] and took > 0 and said[0] >= took, (n, round(fresh, 3), round(said[0], 3), round(took, 3)))
+
 # -- what the key covers ----------------------------------------------------------------------
 bpy.ops.nproto.add_primitive(kind="PLANE")
 sheet = ctx.active_object

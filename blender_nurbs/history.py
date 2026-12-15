@@ -232,7 +232,7 @@ def _build(obj, live, force):
         _mark_g1(obj, subd_brep.PREVIEWED[0])
         _deferred.add(obj.name)
         return False
-    t0 = time.perf_counter()
+    t0, saved = time.perf_counter(), jobs.SAVED[0]
     try:
         if not features.rebuild(obj, force=force):
             return False
@@ -245,7 +245,8 @@ def _build(obj, live, force):
             store.set_waits(obj, store.W_STALE, False)
         _deferred.discard(obj.name)
     subd_brep.LATEST.pop(obj.name, None)
-    _cost[obj.name] = time.perf_counter() - t0
+    # (with what its remembered kernel jobs took: the next change has to run them)
+    _cost[obj.name] = time.perf_counter() - t0 + jobs.SAVED[0] - saved
     _lived.add(obj.name)
     if subd_brep.LAST_KEY[0] is not None:
         _built[obj.name] = subd_brep.LAST_KEY[0]
