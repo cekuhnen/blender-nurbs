@@ -112,6 +112,8 @@ Every object can have a **base feature** (Loft, Extrude, Revolve, Offset, Planar
 
 Every object with construction history shows a **Feature** box in the **Active Object** panel at the top of the sidebar: Loft, Blend Curve, Extrude, Revolve, Offset, Planar and all primitives. It holds that feature's settings (G0/G1/G2, G3 for a Loft's sides and a Blend Curve's ends, weights, curvature, radius, degree, spans…) as live controls. Changing one rebuilds the object at once, and everything built from it updates through history. A blend curve or loft therefore stays editable for as long as it keeps its history, instead of being a one-shot result.
 
+**While you drag an input** (a loft's curve, a surface another feature is built on), the results built directly from it follow the mouse; while you change a feature's settings, that feature does. What is built on *those* results (a Patch on the loft, a Join, a Boundary) follows at once only when it is quick, together within 40 ms by their last build times; the rest keeps its old shape and is built, one object after the other, when you let go or the input has been still for 0.4 s. Saving, STEP / IGES export, Bake and Delete History build everything that still waits first, and an undo step or an autosaved file from the middle of a drag is finished after it is loaded.
+
 **Pause Rebuild** (top of the Feature box, and in the History panel) holds every rebuild back: settings, continuity labels in the viewport, Patch corners and guides change at once without a solve, and input edits wait too. The labels of a waiting object get a grey-blue ring (not checked yet), its info line says *waiting for Rebuild*, and the viewport says *Rebuild paused · N waiting*. **Rebuild** (red while anything waits) builds them, upstream first, and what is built from them; switching the pause off does the same.
 
 ## Create Curves
@@ -939,7 +941,12 @@ before its Subdivision Surface modifier), with **one face per cage face**.
   built by one kernel worker kept running (no start-up per rebuild). A rebuild of the jack or the boot takes about
   0.5 s on Apple Silicon, Peter (50 faces) about 0.9 s. **SubD Wait** (History panel, 0.3 s by default): the
   body is built again once the cage has been still that long, not on every step of a drag, so dragging stays smooth
-  and the body catches up when you stop (0 rebuilds right away, as other features do). Live rebuilds (of any
+  and the body catches up when you stop. With 0 the body follows the cage during the drag: each finished solve is
+  shown as it comes in. While the cage is being edited a body with steps on it (Trim, fillets) is shown **without
+  them**, drawn straight from its faces' CVs; the steps are applied again once you let go or the cage has been
+  still for 0.4 s. Only the picture changes meanwhile: the B-rep, which other features, exports and saving use,
+  stays the finished one until the new one is ready. On `subd Live.blend` that takes about 15 ms of Blender's time
+  per update instead of 190 ms. Live rebuilds (of any
   feature, not only SubD bodies) run the steps on the body (Trim and the like) in that kept worker too, and draw a
   quicker mesh with about half the triangles; the exact mesh follows once nothing has changed for 0.4 s, and before
   the file is saved. The B-rep itself is always exact. On `subd Live.blend` (17 faces and a Trim) a rebuild went

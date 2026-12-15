@@ -151,6 +151,7 @@ import threading  # noqa: E402
 _SOLVE_LOCK = threading.Lock()
 _READY = {}            # request key -> brep text, solved in the background, not built yet
 _READY_KEEP = 8
+LATEST = {}            # body name -> the last text solved in the background: shown while the next solve runs
 _RUNNING = {}          # body name -> request key being solved
 _HANDLES = {}          # background job handle -> (body name, key, generation)
 _FAILED = set()        # request keys whose background solve failed: built in the foreground (shows the error)
@@ -195,6 +196,13 @@ def start(body, key, args):
     return True
 
 
+def _keep_ready(key, text):
+    _READY.pop(key, None)
+    _READY[key] = text
+    while len(_READY) > _READY_KEEP:
+        _READY.pop(next(iter(_READY)))
+
+
 def take_done():
     """The finished background solves [(body, key, ok)]: a good text is kept for its key until it is built,
     its nets for the display mesh."""
@@ -212,10 +220,8 @@ def take_done():
             z = arrays.get("nets", {})
             n = len([k for k in z if k.startswith("n")])
             remember_nets(text, [z[f"n{i}"] for i in range(n)], [(z[f"u{i}"], z[f"v{i}"]) for i in range(n)])
-            _READY.pop(key, None)
-            _READY[key] = text
-            while len(_READY) > _READY_KEEP:
-                _READY.pop(next(iter(_READY)))
+            _keep_ready(key, text)
+            LATEST[body] = text
         else:
             _FAILED.add(key)
             print(f"NURBS SubD to BREP (background): {err}")
@@ -227,6 +233,7 @@ def flush_background():
     """A file was loaded: drop what the old file's bodies left (a thread still running ends unseen)."""
     _GEN[0] += 1
     _READY.clear()
+    LATEST.clear()
     _RUNNING.clear()
     _FAILED.clear()
     _HANDLES.clear()
@@ -299,7 +306,48 @@ def _grid_count(net, ku, kv, chord_abs, angle_rad, max_len):
 def display_mesh(obj, brep, chord, angle, max_edge):
     """(points, normals, triangles) of a SubD body from its faces' nets, or None (not one built here as it is,
     or its faces can't be told apart): store.write_mesh then tessellates it with the kernel."""
-    text = obj.get(store.PROP_BREP)
+    return _nets_mesh(obj.get(store.PROP_BREP), brep, chord, angle, max_edge)
+
+
+def preview(obj, text=None, context=None):
+    """Show the live body obj as its cage is now, without its steps (Trim, fillets), drawn from its nets; its
+    B-rep stays the last finished one. The solved body is kept for the build with the steps. text: show this
+    solved body (of the cage a moment ago). -> False when it can't be shown that way (the caller builds it in
+    full)."""
+    if text is None:
+        h = features.history(obj)
+        text = features.run(h["op"], h["inputs"], h["params"])[1]
+        if text not in _NETS:             # (solved a while ago, its nets dropped since: solve it again)
+            text = features.run(h["op"], h["inputs"], h["params"])[1]
+        _keep_ready(LAST_KEY[0], text)
+    hit = _NETS.get(text)
+    if hit is None:
+        return False
+    nets, knots = hit
+    own = features.placed(obj, ("brep_text", text))[1]
+    if own is not text:                   # Set Origin / Apply Transform: the feature sits elsewhere in obj
+        A = features.placement(obj)
+        nets = [n @ A[:3, :3].T + A[:3, 3] for n in nets]
+    if sum(e["op"] == "flip_normal" and not e["params"].get("_off") for e in features.stack(obj)) % 2:
+        from .steps import flip_text
+        own = flip_text(own)
+    if own is not text:
+        remember_nets(own, nets, knots)
+    mesh = _nets_mesh(own, store.brep_from_text(own), *store.tess_settings(context), store.max_edge_setting(context))
+    if mesh is None:
+        return False
+    t = np.linspace(0.0, 1.0, 33)
+    edges, cvs = [], []
+    for k, (n, (ku, kv)) in enumerate(zip(nets, knots)):
+        pu, pv = int(np.count_nonzero(ku == ku[0])) - 1, int(np.count_nonzero(kv == kv[0])) - 1
+        Bu, Bv = _basis_cached(ku, t, 0, pu), _basis_cached(kv, t, 0, pv)
+        edges += [(Bv @ n[0]).tolist(), (Bv @ n[-1]).tolist(), (Bu @ n[:, 0]).tolist(), (Bu @ n[:, -1]).tolist()]
+        cvs.append({"nu": n.shape[0], "nv": n.shape[1], "f": k, "p": n.reshape(-1, 3).tolist()})
+    store.write_preview(obj, mesh, {"edges": edges, "nets": cvs, "shared": []})
+    return True
+
+
+def _nets_mesh(text, brep, chord, angle, max_edge):
     hit = _NETS.get(text) if isinstance(text, str) else None
     if hit is None:
         return None

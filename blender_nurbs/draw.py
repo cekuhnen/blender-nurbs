@@ -568,7 +568,7 @@ def _draw_overlays():
             continue
         if not store.is_nurbs(obj):
             continue
-        d = store.display(obj)
+        d = store.shown(obj)
         M = obj.matrix_world
         sel = obj.select_get()
         if show_edges:
@@ -578,7 +578,7 @@ def _draw_overlays():
             _draw_lines(_sx.keep_segments(_lines_from_polylines(d.get("edges", []), M, _edge_bias(ctx, obj, chord)),
                                           _sx.clip_planes(obj)),
                         COL_EDGE_SEL if hot else COL_EDGE, 2.0 if sel else 1.5)
-        if show_spans:
+        if show_spans and not store.waits(obj, store.W_PREVIEW):
             S = span_lines(obj)
             if len(S):
                 _draw_lines(_world_biased(S, M, _edge_bias(ctx, obj, chord)),

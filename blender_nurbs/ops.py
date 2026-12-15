@@ -2608,6 +2608,8 @@ class NPROTO_OT_delete_history(bpy.types.Operator):
     def execute(self, context):
         objs = list(context.selected_objects if self.scope == "SELECTED" else context.scene.objects)
         n, freed = 0, []
+        from . import history
+        history.finish_now()                    # (rebuilds put off during a live edit)
         for o in objs:
             if features.has_history(o):
                 freed += features.history_inputs(o)
