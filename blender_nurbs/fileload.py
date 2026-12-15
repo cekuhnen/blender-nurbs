@@ -17,7 +17,7 @@ from bpy.app.handlers import persistent
 
 from . import (anamesh, blendedit, brep_mesh, contlabels, cvnudge, cvs, curvejoin, curveoffset, curvetools, diagnostics, draw,
                drawtools, extend, facetex, feature_ui, flow, pattern, features, hints, history, isocombs, isodetach, loft_rails, loftslide, merge, ops, patch, refit, repick,
-               scanfit, scanpatch, sections, snapframes, snapping, square, steps, store, subd_brep, subsel, surfoffset, flange, network, railrevolve, measure, measureinfo, measurepair, measurepin, sweeps,
+               scanfit, scanpatch, sections, smoothcv, snapframes, snapping, square, steps, store, subd_brep, subsel, surfoffset, flange, network, railrevolve, measure, measureinfo, measurepair, measurepin, sweeps,
                symmetry, unroll, workplanes)
 
 # overlays and tool flags with a fixed shape: put back to how they start
@@ -33,11 +33,11 @@ def _emptied():
     return (
         # last-operation reports (Adjust Last Operation panels, notes)
         curvejoin.LAST_INFO, curveoffset.LAST_INFO, surfoffset.LAST_INFO, flange.LAST_INFO, network.LAST_INFO, railrevolve.LAST_INFO, loft_rails.LAST_INFO, merge.LAST_INFO, refit.LAST_INFO,
-        square.LAST_INFO, square.LAST_NOTES, brep_mesh.LAST, features.LOFT_NOTES, features.LAST_EASES,
-        sweeps.boundary_info, patch.info, diagnostics.LAST_RANGE, merge.DEVMAP, scanfit.LAST_INFO, scanpatch.LAST_INFO, unroll.LAST_INFO, flow.LAST_INFO,
+        square.LAST_INFO, square.LAST_NOTES, brep_mesh.LAST, features.LOFT_NOTES, features.LAST_EASES, features.LOFT_REBUILD,
+        sweeps.boundary_info, sweeps.REBUILD_INFO, patch.info, diagnostics.LAST_RANGE, merge.DEVMAP, scanfit.LAST_INFO, scanpatch.LAST_INFO, unroll.LAST_INFO, flow.LAST_INFO,
         # pending work on object names of the old file
         history._dirty, history._just_built, history._held, history._drafted, history._g1, history._built, cvs._dirty, cvs._modes, cvs._finish,
-        feature_ui._resyncing, workplanes._anims, subd_brep._LAST,
+        cvnudge.cvref.CURRENT, feature_ui._resyncing, workplanes._anims, subd_brep._LAST,
         # caches of the old file's objects
         store._cache, store._disp_cache, store.QUICK, draw._label_cache, draw._topo_cache, draw._span_cache,
         contlabels._cache, contlabels._marks, contlabels._base_cache, loftslide._cache, isocombs._cache,
@@ -46,7 +46,7 @@ def _emptied():
         diagnostics._sag_cache, diagnostics._curv_batches, diagnostics._value_batches,
         snapping._CENTERS, snapping._FACES, snapping._SURF_FLAT, snapping.MESH_CACHE, snapframes._FACE_KIND,
         scanfit._SCANS, scanfit._SAMPLERS, scanfit.DEV_CACHE, scanfit.DEV_BATCHES, scanfit.STATS,
-        extend._EDGE_CACHE, curvetools.DEVIATION, blendedit._frames, isodetach._trim_cache, pattern._BUILD_CACHE, symmetry._last,
+        extend._EDGE_CACHE, curvetools.DEVIATION, smoothcv.INFO, blendedit._frames, isodetach._trim_cache, pattern._BUILD_CACHE, symmetry._last,
         facetex._cache, facetex.LAST, measureinfo._cache, measureinfo._errors, measureinfo._cost, measureinfo._seen,
         measurepair._world, measureinfo._pairs, measurepin._cache, measurepin._last,
         subsel._valid, subsel._ftris, subsel._epts, subsel._stepf, subsel._stepe, subsel._mtris, subsel._cpoly,

@@ -2060,8 +2060,20 @@ class NPROTO_OT_merge_patches(bpy.types.Operator):
                     src.hide_set(False)
 
 
+REBUILD_CONT = [("FREE", "Free", "The edges may move with the fit"),
+                ("G0", "G0", "Keep the edges where they are"),
+                ("G1", "G1", "Keep the edges and the tangent planes across them"),
+                ("G2", "G2", "Keep the edges, the tangent planes and the curvature across them")]
+
+
+def _rebuild_set_all(self, context):
+    for s_, _ in MERGE_SIDE_NAMES:
+        setattr(self, f"rebuild_cont_{s_}", self.rebuild_edges)
+
+
 class NPROTO_OT_rebuild_surface(bpy.types.Operator):
-    """Refit untrimmed surfaces with a chosen degree and number of spans (uniform knots)"""
+    """Refit untrimmed surfaces with a chosen degree and number of spans (uniform
+    knots). Edges: keep them, and how they run into their neighbours (G0 / G1 / G2)"""
     bl_idname = "nproto.rebuild_surface"
     bl_label = "Rebuild Surface"
     bl_options = {'REGISTER', 'UNDO'}
@@ -2070,6 +2082,18 @@ class NPROTO_OT_rebuild_surface(bpy.types.Operator):
     degree_v: IntProperty(name="Degree V", default=3, min=1, max=7)
     spans_u: IntProperty(name="Spans U", default=4, min=1, max=64)
     spans_v: IntProperty(name="Spans V", default=4, min=1, max=64)
+    smoothing: FloatProperty(name="Smoothing", default=0.3, min=0.0, max=1.0, subtype='FACTOR',
+                             description="Fairing of the CV net. With too few spans for the shape, a plain fit "
+                                         "throws CVs far off the surface; smoothing keeps them calm at the cost "
+                                         "of a larger deviation (shown below). 0: plain least squares")
+    rebuild_edges: EnumProperty(name="Edges", items=REBUILD_CONT, default="FREE", update=_rebuild_set_all,
+                                description="What the four edges keep from the original surface: keeping its "
+                                            "tangents and curvature keeps the continuity it had with neighbours")
+    rebuild_cont_u0: EnumProperty(name="U start", items=REBUILD_CONT, default="FREE")
+    rebuild_cont_u1: EnumProperty(name="U end", items=REBUILD_CONT, default="FREE")
+    rebuild_cont_v0: EnumProperty(name="V start", items=REBUILD_CONT, default="FREE")
+    rebuild_cont_v1: EnumProperty(name="V end", items=REBUILD_CONT, default="FREE")
+    rebuild_per_side: BoolProperty(name="Each Side", default=False, description="Set what each edge keeps")
 
     def draw(self, context):
         lay = self.layout
@@ -2079,8 +2103,19 @@ class NPROTO_OT_rebuild_surface(bpy.types.Operator):
         col = lay.column(align=True)
         col.prop(self, "spans_u")
         col.prop(self, "spans_v")
+        lay.prop(self, "smoothing", slider=True)
+        row = lay.row(align=True)
+        row.prop(self, "rebuild_edges", expand=True)
+        row.prop(self, "rebuild_per_side", text="", icon='MOD_EDGESPLIT')
+        if self.rebuild_per_side:
+            sub = lay.column(align=True)
+            for s_, name in MERGE_SIDE_NAMES:
+                r_ = sub.row(align=True)
+                r_.label(text=name)
+                r_.prop(self, f"rebuild_cont_{s_}", expand=True)
         lay.label(text=f"Result: {self.degree_u + self.spans_u} x {self.degree_v + self.spans_v} CVs "
                        f"({self.spans_u} x {self.spans_v} spans)", icon='MESH_GRID')
+        sweeps.draw_rebuild_deviation(lay, context, [o for o in context.selected_objects if store.is_nurbs(o)])
         lay.label(text="Viewport: amber = span isoparms, purple = CV hull", icon='HIDE_OFF')
 
     def execute(self, context):
@@ -2091,16 +2126,25 @@ class NPROTO_OT_rebuild_surface(bpy.types.Operator):
             if not store.is_natural(o) or store.get_brep(o).face_count() != 1:
                 self.report({'WARNING'}, f"{o.name}: only untrimmed single surfaces can be rebuilt")
                 continue
-            p = {"degree_u": self.degree_u, "degree_v": self.degree_v, "spans_u": self.spans_u, "spans_v": self.spans_v}
+            p = {"degree_u": self.degree_u, "degree_v": self.degree_v, "spans_u": self.spans_u, "spans_v": self.spans_v,
+                 "smoothing": self.smoothing}
+            cont = {s_: getattr(self, f"rebuild_cont_{s_}") if self.rebuild_per_side else self.rebuild_edges
+                    for s_, _ in MERGE_SIDE_NAMES}
+            if set(cont.values()) != {"FREE"}:
+                p.update({f"rebuild_cont_{s_}": v for s_, v in cont.items()})
+            sweeps.REBUILD_INFO.pop(o.name, None)
             try:
                 if features.history_enabled(context):
                     features.push_step(o, "rebuild_surface", [], p)
                     features.rebuild(o, context, force=True)
                     o[store.PROP_NATURAL] = 1
                 else:
+                    info = {}
                     store.set_geometry_text(o, sweeps.rebuild_surface_text(o[store.PROP_BREP], self.degree_u,
-                                                                           self.degree_v, self.spans_u, self.spans_v),
+                                                                           self.degree_v, self.spans_u, self.spans_v,
+                                                                           self.smoothing, info, cont),
                                             context, keep_untrimmed=False)
+                    sweeps.REBUILD_INFO[o.name] = info
                     o[store.PROP_NATURAL] = 1
                 done += 1
             except Exception as exc:

@@ -146,9 +146,9 @@ cx, cz = (S[0][0], S[-1][2]) if abs(S[0][2]) < 1e-12 else (S[-1][0], S[0][2])
 e = max(abs(math.hypot(p[0] - cx, p[2] - cz) - RA) for p in S)
 check("preview: equal radii stay the ball's arc", e < 1e-12, e)
 
-# --- a chamfer's live preview: two arrows labelled Radius A / Radius B ----------
-# (its A / B are the ball's radii, as for a circle: floor A 0.1, wall B 0.05 puts
-# the floor's rail at x = 0.05 and the wall's at z = 0.1, the kernel's chamfer too)
+# --- a chamfer's live preview: two arrows labelled Distance A / Distance B ------
+# (a chamfer's A / B are setback distances along each face: floor A 0.1, wall B 0.05 puts
+# the floor's rail at x = 0.1 and the wall's at z = 0.05, the kernel's chamfer too)
 from blender_nurbs import valuedrag as vd
 from blender_nurbs.ops_trim import NPROTO_OT_fillet
 clear()
@@ -164,25 +164,25 @@ hs = op.drag_handles()
 pos = {h["field"]: vd.ValueDrag._pos(h) for h in hs}
 back = max(abs(h["to_value"](h["param"]) - getattr(op, h["field"])) for h in hs)
 X = op.drag_preview()["lines"]
-# each arrow on the rail its value moves: Radius A (the centre's height over the floor)
-# the wall's rail z = A, Radius B the floor's rail x = B; dragging one 0.02 further
+# each arrow on the rail its value moves: Distance A the floor's rail x = A,
+# Distance B the wall's rail z = B; dragging one 0.02 further
 # out makes its value 0.02 bigger (at 90 deg), the other stays
-on = (abs(pos["radius"][0]) + abs(pos["radius"][2] - RA) + abs(pos["radius_b"][0] - RB) + abs(pos["radius_b"][2])
+on = (abs(pos["radius"][0] - RA) + abs(pos["radius"][2]) + abs(pos["radius_b"][0]) + abs(pos["radius_b"][2] - RB)
       if set(pos) == {"radius", "radius_b"} else 1)
 drag = max(abs(h["to_value"](h["param"] + 0.02) - (getattr(op, h["field"]) + 0.02)) for h in hs)
-check("chamfer preview: two arrows labelled Radius A / Radius B, each on the rail its value moves",
-      [op._label(f) for f in op.drag_fields] == ["Radius A", "Radius B"] and on < 1e-7 and back < 1e-9
+check("chamfer preview: two arrows labelled Distance A / Distance B, each on the rail its value moves",
+      [op._label(f) for f in op.drag_fields] == ["Distance A", "Distance B"] and on < 1e-7 and back < 1e-9
       and drag < 1e-9 and len(X), ([op._label(f) for f in op.drag_fields], pos, back, drag))
 X = surface_fillet_sections(*op._sf[0], *op._radii(*op._sf[0], 0), *op._sides(), "CHAMFER")
-ends = max(max(abs(q[0] - RB) + abs(q[2]) for q in X[:, 0]), max(abs(q[0]) + abs(q[2] - RA) for q in X[:, -1]))
-check("chamfer preview: the straight sections run from the floor's rail x = B to the wall's z = A "
+ends = max(max(abs(q[0] - RA) + abs(q[2]) for q in X[:, 0]), max(abs(q[0]) + abs(q[2] - RB) for q in X[:, -1]))
+check("chamfer preview: the straight sections run from the floor's rail x = A to the wall's z = B "
       "(where the kernel's chamfer puts them)", ends < 1e-7, ends)
 op.same_radius = True
-check("chamfer preview: Same Radius, one arrow labelled Radius",
-      [op._label(f) for f in op.drag_fields] == ["Radius"] and len(op.drag_handles()) == 1)
+check("chamfer preview: Same Distance, one arrow labelled Distance",
+      [op._label(f) for f in op.drag_fields] == ["Distance"] and len(op.drag_handles()) == 1)
 op.variable = True
-check("chamfer preview: Variable, Start / End Radius",
-      [op._label(f) for f in op.drag_fields] == ["Start Radius", "End Radius"])
+check("chamfer preview: Variable, Start / End Distance",
+      [op._label(f) for f in op.drag_fields] == ["Start Distance", "End Distance"])
 
 
 def arrow_labels(op):
@@ -215,14 +215,14 @@ op.radius, op.radius_b = RA, RB
 lab = arrow_labels(op)
 want = [(tuple(np.round(vd.ValueDrag._pos(h), 6)), f"{op._label(h['field'])} {op._fmt(ctx, h['field'])}")
         for h in op.drag_handles()]
-check("chamfer preview: Radius A / B shows both values, each on its own arrow (A's on the wall's rail z = A, "
-      "B's on the floor's x = B)",
-      lab == want and [s.split(" ")[:2] for _, s in lab] == [["Radius", "A"], ["Radius", "B"]]
-      and abs(lab[0][0][2] - RA) < 1e-6 and abs(lab[1][0][0] - RB) < 1e-6, lab)
+check("chamfer preview: Distance A / B shows both values, each on its own arrow (A's on the floor's rail x = A, "
+      "B's on the wall's z = B)",
+      lab == want and [s.split(" ")[:2] for _, s in lab] == [["Distance", "A"], ["Distance", "B"]]
+      and abs(lab[0][0][0] - RA) < 1e-6 and abs(lab[1][0][2] - RB) < 1e-6, lab)
 op.same_radius = True
 lab = arrow_labels(op)
-check("chamfer preview: one radius, its one arrow labelled", lab is not None and len(lab) == 1
-      and lab[0][1].startswith("Radius "), lab)
+check("chamfer preview: one distance, its one arrow labelled", lab is not None and len(lab) == 1
+      and lab[0][1].startswith("Distance "), lab)
 
 # --- Chord: the label adds the ball radius it gives, smallest to largest ---------
 # at 90 deg the rails a chord c apart need a ball c / sqrt(2); with the wall leaning

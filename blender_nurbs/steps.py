@@ -175,9 +175,8 @@ def region_mesh(text, M):
     b = store.brep_from_text(text)
     lo, hi = (np.array(v) for v in b.bounding_box())
     diag = float(np.linalg.norm(hi - lo)) or 1.0
-    pb, _ = b.tessellate(chord_height_tolerance=0.002 * diag, curve_angle_tolerance_deg=10.0,
-                         surface_angle_tolerance_deg=15.0, allow_partial=True, return_failures=True)
-    a = pb.to_numpy_arrays()
+    a, _ = store.mesh_arrays(store._k()[0], b, chord_height_tolerance=0.002 * diag, curve_angle_tolerance_deg=10.0,
+                             surface_angle_tolerance_deg=15.0, allow_partial=True, return_failures=True)
     P = np.asarray(a["points"], float)
     f = np.asarray(a["faces"])
     tris, i = [], 0

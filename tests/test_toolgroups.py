@@ -68,15 +68,15 @@ check("Create Surfaces rows", rows == [
 
 rows = [[t[0].split(".")[1] for t in row] for sec in tg.GROUP["CURVE_EDIT"][2] for row in sec[1]]
 check("Curve Edit rows, in Surface Edit's order (shape, trim, join)", rows == [
-    ["rebuild_curve", "extend_curve"], ["align_curve"], ["trim_curves", "split_curves"],
+    ["rebuild_curve", "smooth_curve"], ["extend_curve"], ["align_curve"], ["trim_curves", "split_curves"],
     ["join_curves", "unjoin_curves"]] and [sec[0] for sec in tg.GROUP["CURVE_EDIT"][2]] ==
     [sec[0] for sec in tg.GROUP["SURFACE_EDIT"][2] if sec[0] in ("Shape", "Trim and Split", "Join")], rows)
 
 rows = [[t[0].split(".")[1] for t in row] for sec in tg.GROUP["SURFACE_EDIT"][2] for row in sec[1]
         if not isinstance(row, tg.MenuOnly)]
 check("Surface Edit rows (Edit CVs only in the menus: Tab does it)", rows == [
-    ["rebuild_surface", "extend"], ["surface_align", "match_surface"], ["refit_trim", "merge_patches"],
-    ["deform", "deform", "deform"], ["flip_normal"], ["trim", "split"], ["untrim", "untrim_region"], ["detach_iso"], ["join", "unjoin"],
+    ["rebuild_surface", "smooth_surface"], ["extend"], ["surface_align", "match_surface"], ["refit_trim", "merge_patches"],
+    ["deform", "deform", "deform"], ["flip_normal"], ["trim", "split"], ["untrim", "untrim_region"], ["detach_iso", "split_bezier"], ["join", "unjoin"],
     ["remove_edges", "remove_edges"], ["fillet", "edge_fillet"], ["remove_fillets", "remove_fillets"], ["boolean", "boolean", "boolean"],
     ["push_pull", "rotate_face"],
     ["move_face", "replace_face"], ["boundary_fill", "emboss"], ["shell", "remove_faces"]], rows)

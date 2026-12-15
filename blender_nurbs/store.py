@@ -18,6 +18,7 @@ import bpy
 import numpy as np
 
 from .kernel import load as _load_kernel
+from .kernel.polymesh import mesh_arrays
 
 PROP_BREP = "nproto_brep"
 PROP_REV = "nproto_rev"
@@ -380,15 +381,13 @@ def _tessellate(brep, chord, angle, edge_angle=None, max_edge_rel=1.0 / 30.0, na
     flat = brep.face_count() == 1 and _flat(brep.faces()[0].surface(), diag)
     if flat:
         max_edge_rel = 0.0
-    pb = brep.tessellate(chord_height_tolerance=chord * diag,
-                         curve_angle_tolerance_deg=min(angle, edge_angle) if edge_angle else angle,
-                         surface_angle_tolerance_deg=angle,
-                         max_edge_length=(max_edge_rel * diag) if max_edge_rel else 0.0,
-                         allow_partial=True, return_failures=True)
-    pb, failures = pb
+    a, failures = mesh_arrays(_k()[0], brep, chord_height_tolerance=chord * diag,
+                              curve_angle_tolerance_deg=min(angle, edge_angle) if edge_angle else angle,
+                              surface_angle_tolerance_deg=angle,
+                              max_edge_length=(max_edge_rel * diag) if max_edge_rel else 0.0,
+                              allow_partial=True, return_failures=True)
     if failures:
         print(f"NURBS: {len(failures)} face(s) failed to tessellate")
-    a = pb.to_numpy_arrays()
     pts = a["points"].astype(np.float32)
     nrm = a["normals"].astype(np.float32)
     f = np.asarray(a["faces"])

@@ -421,6 +421,14 @@ void bind_usd(py::module_& m)
         py::return_value_policy::reference, py::arg("surface"),
         "Wrap an untrimmed surface into a one-face Brep (the Brep takes ownership).");
 
+    ext.def("free_poly_brep",
+        [](SmPolyBrep* pb) { delete pb; },
+        py::arg("poly_brep"),
+        "Free a PolyBrep that tessellate() returned. The binding hands it to Python as a plain "
+        "reference (nodelete), so it is never freed otherwise: every tessellation leaked its whole "
+        "mesh. Copy what you need (to_numpy_arrays) first and drop the handle right after: it "
+        "points at freed memory.");
+
     ext.def("replace_face_surfaces_keep_uv",
         [](SmBrep* brep, std::vector<SmSurface*>& newSurfaces) {
             // Give every face of the Brep a new surface (one per face, in

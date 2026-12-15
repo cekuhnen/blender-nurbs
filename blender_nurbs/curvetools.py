@@ -557,7 +557,11 @@ def deviation_comb(spans, X, deg, closed, n=200):
     orig = dense_samples(spans, max(64, -(-4096 // len(spans))))
     B = Basis(len(X), deg, closed)
     tt = np.linspace(0, 1, n + 1)[:-1] if closed else np.linspace(0, 1, n + 1)
-    P = B.matrix(tt) @ X
+    return comb_between(orig, B.matrix(tt) @ X, closed)
+
+
+def comb_between(orig, P, closed=False):
+    """The comb of the curve points P against the polyline orig (deviation_comb)."""
     a, ab = orig[:-1], np.diff(orig, axis=0)
     L = np.maximum(np.einsum("ij,ij->i", ab, ab), 1e-30)
     D = np.empty_like(P)
@@ -582,13 +586,14 @@ def _deviation_panel(ctx):
     from . import draw as dm
     p = dm.curve_panel(ctx)
     ops = ctx.window_manager.operators
-    if p is None or ops[-1].bl_idname not in ("NPROTO_OT_rebuild_curve", "nproto.rebuild_curve"):
+    if p is None or ops[-1].bl_idname not in ("NPROTO_OT_rebuild_curve", "nproto.rebuild_curve",
+                                                    "NPROTO_OT_smooth_curve", "nproto.smooth_curve"):
         return False
     return bool(getattr(p, "show_deviation", False))
 
 
 def draw_deviation(ctx, draw_lines):
-    """3D: the deviation combs of the last Rebuild Curve (F9 panel up)."""
+    """3D: the deviation combs of the last Rebuild Curve / Smooth Curve (F9 panel up)."""
     if not DEVIATION or not _deviation_panel(ctx):
         return
     import gpu

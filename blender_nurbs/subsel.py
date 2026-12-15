@@ -563,9 +563,8 @@ def face_tris(obj, i):
         ext.delete_faces(b, others)
     chord, angle = store.tess_settings()
     size = _size(obj)
-    pb, _ = b.tessellate(chord_height_tolerance=chord * size, curve_angle_tolerance_deg=angle,
-                         surface_angle_tolerance_deg=angle, allow_partial=True, return_failures=True)
-    a = pb.to_numpy_arrays()
+    a, _ = store.mesh_arrays(sm, b, chord_height_tolerance=chord * size, curve_angle_tolerance_deg=angle,
+                             surface_angle_tolerance_deg=angle, allow_partial=True, return_failures=True)
     pts = np.asarray(a["points"], float)
     f = np.asarray(a["faces"])
     tris = []
