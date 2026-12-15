@@ -242,6 +242,9 @@ jobs:
           "$BLENDER" -b --factory-startup --python tests/test_shell.py 2>&1 | tee shell.log
           grep -E "^FAIL" shell.log || true
           grep -q "^ALL OK" shell.log
+          "$BLENDER" -b --factory-startup --python tests/test_loft_rebuild.py 2>&1 | tee loftrebuild.log
+          grep -E "^FAIL" loftrebuild.log || true
+          grep -q "^ALL OK" loftrebuild.log
           "$BLENDER" -b --factory-startup --python tests/test_remove_fillets.py 2>&1 | tee rmfillet.log
           grep -E "^FAIL" rmfillet.log || true
           grep -q "^ALL OK" rmfillet.log
@@ -254,6 +257,9 @@ jobs:
           "$BLENDER" -b --factory-startup --python tests/test_toolgroups.py 2>&1 | tee toolgroups.log
           grep -E "^FAIL" toolgroups.log || true
           grep -q "^ALL OK" toolgroups.log
+          "$BLENDER" -b --factory-startup --python tests/test_split_bezier.py 2>&1 | tee splitbezier.log
+          grep -E "^FAIL" splitbezier.log || true
+          grep -q "^ALL OK" splitbezier.log
           "$BLENDER" -b --factory-startup --python tests/test_replace_face.py 2>&1 | tee replace.log
           grep -E "^FAIL" replace.log || true
           grep -q "^ALL OK" replace.log
@@ -263,6 +269,9 @@ jobs:
           "$BLENDER" -b --factory-startup --python tests/test_rotate_face.py 2>&1 | tee rotface.log
           grep -E "^FAIL" rotface.log || true
           grep -q "^ALL OK" rotface.log
+          "$BLENDER" -b --factory-startup --python tests/test_nudge_reference.py 2>&1 | tee nudgeref.log
+          grep -E "^FAIL" nudgeref.log || true
+          grep -q "^ALL OK" nudgeref.log
           "$BLENDER" -b --factory-startup --python tests/test_move_face.py 2>&1 | tee moveface.log
           grep -E "^FAIL" moveface.log || true
           grep -q "^ALL OK" moveface.log

@@ -140,8 +140,9 @@ SUGGEST = {
                             "nproto.brep_to_mesh")),
     ),
     "BODY": (                                        # an open surface (or several)
-        ("Surface", ("nproto.edit_cvs", "nproto.rebuild_surface", "nproto.smooth_surface", "nproto.extend", "nproto.offset",
-                     "nproto.thicken", "nproto.untrim", "nproto.detach_iso", "nproto.flip_normal")),
+        ("Surface", ("nproto.edit_cvs", "nproto.rebuild_surface", "nproto.smooth_surface", "nproto.extend",
+                     "nproto.offset", "nproto.thicken", "nproto.untrim", "nproto.detach_iso", "nproto.split_bezier",
+                     "nproto.flip_normal")),
         ("From the Surface", ("nproto.edge_fillet", "nproto.iso_curve", "nproto.dup_edge", "nproto.continuity",
                               "nproto.section_add", ("nproto.pattern", {"auto": True}), "nproto.mirror",
                               "nproto.unroll")),

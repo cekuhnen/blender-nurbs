@@ -25,6 +25,7 @@ DIR_ITEMS = [("NORMAL", "Curve Normal", "")] + AXIS_ITEMS + [("VECTOR", "Vector"
 FIELDS = {
     "loft": ["closed", "cont_a", "tan_a", "cur_a", "cont_b", "tan_b", "cur_b", "auto_align", "flip_b", "ruled", "samples",
              "a_from", "a_to", "b_from", "b_to", "edges_a", "edges_b", "fit", "span_degree", "span_faces", "cont_ra", "tan_ra", "cont_rb", "tan_rb", "corner_ease", "even_net",
+             "rebuild", "rb_degree_u", "rb_degree_v", "rb_spans_u", "rb_spans_v", "rb_tolerance",
              "flip_normal", "caps"],
     "blend_curve": ["cont_a", "bc_mode_a", "bc_on_a", "bc_at_a", "w_a", "c_a", "d_a", "flip_a",
                     "cont_b", "bc_mode_b", "bc_on_b", "bc_at_b", "w_b", "c_b", "d_b", "flip_b"],
@@ -78,7 +79,8 @@ FIELDS = {
 
 # what a feature made before a setting existed was built with (shown when its history lacks it)
 MISSING = {"fl_corner": "OPEN", "bc_mode_a": "EDGE", "bc_mode_b": "EDGE", "bc_on_a": False, "bc_on_b": False,
-           "bc_at_a": 0.5, "bc_at_b": 0.5, "a_from": 0.0, "a_to": 1.0, "b_from": 0.0, "b_to": 1.0}
+           "bc_at_a": 0.5, "bc_at_b": 0.5, "a_from": 0.0, "a_to": 1.0, "b_from": 0.0, "b_to": 1.0,
+           **features.REBUILD_KEYS}
 LABELS = {"tan_a": "Tangent A", "tan_b": "Tangent B", "cur_a": "Curvature A", "cur_b": "Curvature B",
           "w_a": "Weight A", "w_b": "Weight B", "c_a": "Curvature A", "c_b": "Curvature B",
           "d_a": "Rate A", "d_b": "Rate B",
@@ -432,6 +434,17 @@ class NprotoFeature(bpy.types.PropertyGroup):
     tan_rb: FloatProperty(name="Rail B Weight", min=0.05, soft_max=3.0, **_F())
     corner_ease: FloatProperty(name="Ease Corners", min=0.0, max=0.5, subtype='FACTOR', **_F())
     even_net: BoolProperty(name="Even Net", **_F())
+    rebuild: BoolProperty(name="Rebuild", description="Refit the loft to the degrees and spans below, its sides "
+                          "held G0 / G1 / G2 as set above", **_F())
+    rb_degree_u: IntProperty(name="Degree U", min=0, max=7, description="Across the loft (0: as it was built)", **_F())
+    rb_degree_v: IntProperty(name="Degree V", min=0, max=7, description="Along the sides (0: as it was built)", **_F())
+    rb_spans_u: IntProperty(name="Spans U", min=0, max=64, description="Across the loft (0: the fewest within "
+                            "Tolerance)", **_F())
+    rb_spans_v: IntProperty(name="Spans V", min=0, max=64, description="Along the sides (0: the fewest within "
+                            "Tolerance)", **_F())
+    rb_tolerance: FloatProperty(name="Tolerance", min=0.0, soft_max=0.1, precision=5, unit='LENGTH',
+                                description="Spans 0: how far the rebuilt loft may lie from the one built (0: 1e-4 "
+                                "of its size)", **_F())
     tan_a: FloatProperty(name="Tangent A", min=0.0, soft_max=3.0, **_F())
     tan_b: FloatProperty(name="Tangent B", min=0.0, soft_max=3.0, **_F())
     cur_a: FloatProperty(name="Curvature A", soft_min=-2.0, soft_max=2.0, **_F())
@@ -883,6 +896,16 @@ def draw_feature(layout, context):
                             r_.prop(pg, name[0] + "_to", text="To", slider=True)
                             continue
                         if name in ("a_to", "b_to"):
+                            continue
+                        if name == "rebuild":
+                            col.prop(pg, "rebuild")
+                            if pg.rebuild:
+                                from .ops import draw_loft_rebuild_fields
+                                draw_loft_rebuild_fields(col, pg)
+                                features.draw_loft_rebuild(col, context, features.LOFT_REBUILD.get(
+                                    features.rebuild_key(h["inputs"], h["params"])))
+                            continue
+                        if name.startswith("rb_"):
                             continue
                         if nr_ and name in ("edges_a", "edges_b", "fit", "span_degree", "cur_a",
                                             "cur_b", "auto_align", "flip_b", "ruled", "closed"):

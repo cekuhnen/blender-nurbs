@@ -22,7 +22,8 @@ STEP_FIELDS = {
     "edge_fillet": ["shape", "rail_type", "same_distance", "radius", "distance_b", "flip_distances", "variable",
                     "end_radius", "continuity", "thumbweight",
                     "smoothing", "fill_corners", "class_a", "ca_tolerance", "ca_angle", "ca_degree", "ca_continuity"],
-    "rebuild_surface": ["degree_u", "degree_v", "spans_u", "spans_v", "rebuild_smoothing"],
+    "rebuild_surface": ["degree_u", "degree_v", "spans_u", "spans_v", "rebuild_smoothing",
+                        "rebuild_cont_u0", "rebuild_cont_u1", "rebuild_cont_v0", "rebuild_cont_v1"],
     "extend_surface": ["distance"],
     "push_pull": ["distance"],
     "shell": ["thickness", "shell_side"],
@@ -110,6 +111,11 @@ def _S(**kw):
     return kw
 
 
+_REBUILD_CONT = [("FREE", "Free", "The edge may move with the fit"), ("G0", "G0", "Keep the edge"),
+                 ("G1", "G1", "Keep the edge and its tangent planes"),
+                 ("G2", "G2", "Keep the edge, its tangent planes and the curvature across it")]
+
+
 class NprotoStep(bpy.types.PropertyGroup):
     index: IntProperty(default=-1)          # the step open for editing (-1: none)
     focus: BoolProperty(default=False)      # opened from the Construction Tree: the panel shows only this step
@@ -158,6 +164,10 @@ class NprotoStep(bpy.types.PropertyGroup):
     spans_v: IntProperty(name="Spans V", min=1, max=64, **_S())
     rebuild_smoothing: FloatProperty(name="Smoothing", min=0.0, max=1.0, subtype='FACTOR',
                                      description="Fairing of the CV net: calmer CVs, larger deviation", **_S())
+    rebuild_cont_u0: EnumProperty(name="U start", items=_REBUILD_CONT, **_S())
+    rebuild_cont_u1: EnumProperty(name="U end", items=_REBUILD_CONT, **_S())
+    rebuild_cont_v0: EnumProperty(name="V start", items=_REBUILD_CONT, **_S())
+    rebuild_cont_v1: EnumProperty(name="V end", items=_REBUILD_CONT, **_S())
     distance: FloatProperty(name="Distance", soft_min=-10.0, soft_max=10.0, unit='LENGTH', **_S())
     angle: FloatProperty(name="Angle", min=-179.0, max=179.0, **_S())
     thickness: FloatProperty(name="Thickness", min=0.0, soft_max=10.0, unit='LENGTH', **_S())
@@ -251,6 +261,8 @@ def sync_step(obj, k):
                     pg.smoothing = float(p.get("smoothing", 0.6))
                 elif name == "rebuild_smoothing":           # older Rebuild steps: none
                     pg.rebuild_smoothing = float(p.get("smoothing", 0.0))
+                elif name.startswith("rebuild_cont_"):      # older Rebuild steps: free edges
+                    setattr(pg, name, p.get(name, "FREE"))
                 elif name == "fill_corners":
                     pg.fill_corners = bool(p.get("fill_corners", True))
                 elif name == "reach":
@@ -542,6 +554,11 @@ def draw_steps(box, obj, only=None, bare=False):
                         continue                  # (a flat face's two distances, or a curved one's axis moves)
                     if e["op"] == "deform" and not _deform_shows(pg, name, e["params"]):
                         continue
+                    if name.startswith("rebuild_cont_"):
+                        er = inner.row(align=True)
+                        er.label(text=pg.bl_rna.properties[name].name)
+                        er.prop(pg, name, expand=True)
+                        continue
                     if name in ("action", "continuity", "ca_continuity", "rail_type", "deform_kind"):
                         inner.row(align=True).prop(pg, name, expand=True)
                     else:
@@ -595,7 +612,8 @@ def _deform_shows(pg, name, p):
 
 STEP_ICON = {"deform": 'MOD_SIMPLEDEFORM', "replace_face": 'FACE_MAPS', "push_pull": 'FACESEL', "shell": 'MOD_SOLIDIFY', "remove_fillets": 'SELECT_SUBTRACT', "merge_faces": 'EDGESEL', "remove_faces": 'FACESEL', "rotate_face": 'DRIVER_ROTATIONAL_DIFFERENCE', "move_face": 'ORIENTATION_GLOBAL', "untrim_region": 'SELECT_SUBTRACT', "untrim": 'LOOP_BACK', "edge_fillet": 'MOD_BEVEL', "fillet_trim": 'MOD_BEVEL', "trim": 'MOD_BOOLEAN',
              "flip_normal": 'NORMALS_FACE', "surface_align": 'SNAP_EDGE', "match_surface": 'SNAP_FACE', "extend_surface": 'FULLSCREEN_ENTER',
-             "rebuild_surface": 'MOD_REMESH', "refit_trim": 'MOD_LATTICE', "merge_patches": 'MESH_GRID', "smooth_cvs": 'MOD_SMOOTH'}
+             "rebuild_surface": 'MOD_REMESH', "refit_trim": 'MOD_LATTICE', "merge_patches": 'MESH_GRID',
+             "split_bezier": 'UV_FACESEL', "smooth_cvs": 'MOD_SMOOTH'}
 
 
 def _summary(obj, steps=True):

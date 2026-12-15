@@ -138,7 +138,7 @@ GROUPS = (
         ("Trim and Split", (
             (_t("nproto.trim", icon='MOD_BOOLEAN', needs=EDGES), _t("nproto.split", icon='MOD_EDGESPLIT', needs=EDGES)),
             (_t("nproto.untrim", icon='LOOP_BACK'), _t("nproto.untrim_region", icon='SELECT_SUBTRACT')),
-            (_t("nproto.detach_iso", icon='UV_EDGESEL'),),
+            (_t("nproto.detach_iso", icon='UV_EDGESEL'), _t("nproto.split_bezier", "Bezier Patches", 'UV_FACESEL')),
         ), {NURBS}),
         ("Join", (
             (_t("nproto.join", icon='AUTOMERGE_ON'), _t("nproto.unjoin", icon='AUTOMERGE_OFF')),

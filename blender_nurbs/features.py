@@ -1181,15 +1181,93 @@ def build_loft(inputs, p):
     LAST_SPANS[0] = None
     if loft_rail_count(inputs, p):
         return _build_loft_with_rails(inputs, p)
-    g = _build_loft(inputs, p)
+    g = _rebuilt_loft(_build_loft(inputs, p), inputs, p)
     if _is_skin(inputs, p):
         # through curve sections: sections with corners give folds -> faces.
         # A G1 / G2 blend between two edges is never split (a fold there would
         # be a defect, not hidden as a polysurface)
         g = split_folds(g, _section_rows(g, inputs, p))
-    elif p.get("fit") == "SPANS" and p.get("span_faces") and LAST_SPANS[0]:
+    elif p.get("fit") == "SPANS" and p.get("span_faces") and (LAST_SPANS[0] or p.get("rebuild")):
         g = split_spans(g, inputs, p)
     return g
+
+
+REBUILD_KEYS = {"rebuild": False, "rb_degree_u": 0, "rb_degree_v": 0, "rb_spans_u": 0, "rb_spans_v": 0,
+                "rb_tolerance": 0.0}         # Loft's Rebuild settings and their defaults
+LOFT_REBUILD = {}        # rebuild_key(inputs, p) -> heldfit info of the last build with them (for the panels)
+
+
+def rebuild_key(inputs, p):
+    return json.dumps([[o.name, r] for o, r in inputs]) + json.dumps({k: v for k, v in p.items() if k != "flip_normal"},
+                                                                     sort_keys=True, default=str)
+
+
+def _side_holds(g, inputs, p):
+    """({u0, u1, v0, v1: G0 / G1 / G2}, {edge: side curve}) of a loft's
+    surface: the side (or rail) each edge lies on gives its continuity, a free
+    edge keeps its place."""
+    from . import merge
+    groups, nr = loft_sides(inputs, p), loft_rail_count(inputs, p)
+    nprof = len(groups) - nr
+    want = [(groups[0], p.get("cont_a", "G0")), (groups[nprof - 1], p.get("cont_b", "G0"))]
+    if nr == 2:
+        want += [(groups[nprof], p.get("cont_ra", "G0")), (groups[nprof + 1], p.get("cont_rb", "G0"))]
+    (u0, u1), (v0, v1) = g.u_domain(), g.v_domain()
+    t = np.linspace(0.05, 0.95, 7)
+    E = {"u0": [g.evaluate(u0, v0 + (v1 - v0) * x) for x in t], "u1": [g.evaluate(u1, v0 + (v1 - v0) * x) for x in t],
+         "v0": [g.evaluate(u0 + (u1 - u0) * x, v0) for x in t], "v1": [g.evaluate(u0 + (u1 - u0) * x, v1) for x in t]}
+    E = {s: np.array(q, float) for s, q in E.items()}
+    out, curves = {s: "G0" for s in merge.SIDES}, {}
+    for sd, cont in want:
+        try:
+            cv = side_curve(sd)
+        except Exception:                     # (pieces that make no one curve: its samples' order)
+            cv = None
+        C = np.array(geom.sample_curve(cv, 200) if cv is not None else side_samples(sd, 200).P, float)
+        off = {s: float(np.linalg.norm(C[:, None] - q[None], axis=2).min(axis=0).max()) for s, q in E.items()}
+        s = min(off, key=off.get)
+        if cv is not None and not p.get("closed"):
+            curves[s] = cv
+        if any(is_surface_edge(r) and o.type != 'CURVE' for o, r in sd):
+            out[s] = cont
+    return out, curves
+
+
+def _rebuilt_loft(g, inputs, p):
+    """The loft refitted to the degrees and spans of its Rebuild settings, its
+    sides held as they were built (G3 as G2); g itself with Rebuild off."""
+    sm, _ = _k()
+    if not p.get("rebuild") or not isinstance(g, sm.Surface):
+        return g
+    from . import heldfit
+    q = {k: p.get(k, d) for k, d in REBUILD_KEYS.items()}
+    holds, curves = _side_holds(g, inputs, p)
+    if "G3" in holds.values():
+        LOFT_NOTES.append("Rebuild holds G2 at most: the G3 side keeps its tangents and curvature")
+    s, info = heldfit.rebuild(g, q["rb_degree_u"], q["rb_degree_v"], q["rb_spans_u"], q["rb_spans_v"], holds,
+                              tol=q["rb_tolerance"], keep_kinks=True, sides=curves)
+    LOFT_NOTES.extend(info["notes"])
+    if len(LOFT_REBUILD) > 64:
+        LOFT_REBUILD.clear()
+    LOFT_REBUILD[rebuild_key(inputs, p)] = info
+    return s
+
+
+def draw_loft_rebuild(lay, context, info):
+    """What the Rebuild gave: CVs, degree, spans, deviation, edges that miss."""
+    if not info:
+        return
+    from . import heldfit
+    from .curvetools import _length_text
+    (nu, nv), (pu, pv), (su, sv) = info["cvs"], info["degree"], info["spans"]
+    lay.label(text=f"{nu} x {nv} CVs · degree {pu} x {pv} · spans {su} x {sv}", icon='MESH_GRID')
+    lay.label(text="Exact" if info["exact"] else f"Max deviation {_length_text(context, info['deviation'])}",
+              icon='CHECKMARK')
+    off = heldfit.edge_text(info)
+    for txt, bad in [(n, False) for n in info["notes"]] + ([(off, True)] if off else []):
+        row = lay.row()
+        row.alert = bad
+        row.label(text=txt, icon='ERROR' if bad else 'INFO')
 
 
 LAST_SPANS = [None]      # how many Bezier spans the last loft build made (None: not a span fit)
@@ -1264,6 +1342,7 @@ def _build_loft_with_rails(inputs, p):
     LOFT_NOTES.extend(notes)
     LAST_EASES.clear()
     LAST_EASES.update(eases)
+    g = _rebuilt_loft(g, inputs, p)
     if p.get("span_faces"):
         g = split_spans(g, inputs, p, both=True)
     if worst > 1.0:

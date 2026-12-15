@@ -93,7 +93,7 @@ everything built from it rebuilds.
   knots placed where the shape needs them. The outer edges hold Free, G0, G1 or G2 (all sides or each side), so
   continuity to the neighbours carries over; seams where the patches meet with a kink stay sharp (or Smooth).
   Gap, angle and curvature checks show in the panel; trimmed patches fall back to a projected grid (G0 edges)
-- **Trim and split:** Trim, Split, Untrim, Untrim Region, Detach at Isoparm
+- **Trim and split:** Trim, Split, Untrim, Untrim Region, Detach at Isoparm, Split into Bezier Patches
 - **Join:** Join, Unjoin
 - **Fillets:** Surface Fillet, Edge Fillet (circular, chamfer, blends G1 to G3, or soft: curvature-ramped G2 / G3 with an exact minimum radius, box corners filled G2)
 - **Solids:** Union, Difference, Intersection, Push / Pull, Rotate Face, Move Face, Replace Face, Boundary Fill
