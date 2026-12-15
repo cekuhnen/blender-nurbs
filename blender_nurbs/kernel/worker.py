@@ -1851,7 +1851,7 @@ def _cell_brep(b, caps, cell, tol):
         pass
     try:
         h = sm.heal_brep(out)
-        if h is not None and h.is_manifold_solid() and abs(h.volume(1e-6)) > 0:
+        if h is not None and h.is_manifold_solid() and abs(h.volume(SIGN_ACC)) > 0:
             out = h
     except Exception:
         pass
@@ -1905,7 +1905,7 @@ def _job_split_solid(job, cutters, solid):
         ok = bool(part.is_manifold_solid())
         closed.append(ok)
         try:
-            volumes.append(abs(float(part.volume(1e-6))) if ok else 0.0)
+            volumes.append(abs(float(part.volume(REPORT_ACC))) if ok else 0.0)
         except Exception:
             volumes.append(0.0)
         areas.append(part.area())
@@ -2004,7 +2004,7 @@ def job_join(job):
         # region yet; healing turns it into a real solid with a volume
         try:
             h = sm.heal_brep(b)
-            v = h.volume(1e-6) if h is not None else 0.0
+            v = h.volume(REPORT_ACC) if h is not None else 0.0
             if h is not None and abs(v) > 0:
                 b, volume = h, abs(v)
         except Exception:
@@ -2191,6 +2191,12 @@ def _capped(walls, tol):
     return b, len(planes)
 
 
+# Volume accuracies (relative). The kernel's time grows steeply with it on curved bodies: 1e-6 was nearly all
+# of a boolean's or a capped extrude's time (220 of 223 ms).
+REPORT_ACC = 1e-4        # a volume shown to four digits
+SIGN_ACC = 1e-3          # only whether there is an inside, and on which side
+
+
 def _volume(b, accuracy=1e-6):
     try:
         return float(b.volume(accuracy))
@@ -2243,12 +2249,12 @@ def job_cap_solid(job):
     tol = 1e-6 * (float(np.linalg.norm(hi - lo)) or 1.0)
     def build(ws):
         b, caps = _capped(ws, tol)
-        v = _volume(b)
+        v = _volume(b, SIGN_ACC)
         if abs(v) <= 0:               # no inside region yet: the healer makes one
             try:
                 h = sm.heal_brep(b)
                 if h is not None and h.face_count() and h.is_manifold_solid():
-                    b, v = h, _volume(h)
+                    b, v = h, _volume(h, SIGN_ACC)
             except Exception:
                 pass
         return b, caps, v
@@ -2454,7 +2460,7 @@ def _swept_solid(sheet, start, vec, tol):
         pass
     if not b.is_manifold_solid():
         raise RuntimeError("the swept face does not close into a solid")
-    if _volume(b) < 0:
+    if _volume(b, SIGN_ACC) < 0:
         b = sm.heal_brep(b) or b
     return b, (b0, b1, walls)
 
@@ -6474,8 +6480,10 @@ def job_boolean(job):
                 raise RuntimeError(f"nothing left: {names.get(k, k)} encloses the whole body")
             raise RuntimeError(f"the boolean with {names.get(k, k)} gave an empty result")
         res = out
+    # worked out in any case, before the save: it also gives the result's edges the trim curves in their faces'
+    # (u, v) that the boolean left out. A rebuild does not show it (volume=False): the coarse one will do.
     try:
-        volume = abs(float(res.volume(1e-6)))
+        volume = abs(float(res.volume(REPORT_ACC if job.get("volume", True) else SIGN_ACC)))
     except Exception:
         volume = 0.0
     save(to_local(res, job.get("xforms", {}).get(job.get("into"))), job["out"]["result"])
@@ -6613,7 +6621,7 @@ def job_boundary_fill(job):
     volume = 0.0
     try:
         h = sm.heal_brep(b)
-        v = h.volume(1e-6) if h is not None else 0.0
+        v = h.volume(REPORT_ACC) if h is not None else 0.0
         if h is not None and abs(v) > 0:
             b, volume = h, abs(v)
     except Exception:
@@ -8788,7 +8796,7 @@ def job_thicken(job):
     volume = 0.0
     try:
         if r.is_manifold_solid():
-            volume = abs(r.volume(1e-6))
+            volume = abs(r.volume(REPORT_ACC))
     except Exception:
         pass
     save(to_local(r, job.get("xforms", {}).get("target")), job["out"]["result"])
