@@ -152,6 +152,11 @@ def run_trim(target, cutters, outs, **kw):
         return jobs.run("trim", {"target": target, **alt}, outs, cutter_breps=list(alt), **kw)
 
 
+def trim_ahead(target, cutters, outs, **kw):
+    """Start run_trim's job now; run_trim with the same arguments then takes its result."""
+    jobs.ahead("trim", {"target": target, **cutters}, outs, cutter_breps=list(cutters), **kw)
+
+
 def trim_regions(target, cutters, **kw):
     """The regions a trim would cut `target` into, for marking before it is
     committed: [{"text": local brep text, "point": world point inside it,

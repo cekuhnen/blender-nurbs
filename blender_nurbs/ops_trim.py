@@ -228,11 +228,38 @@ class NPROTO_OT_trim(bpy.types.Operator):
             self._regions.append({"point": r["point"], "tris": tris, "border": border, "side": tuple(r["side"])})
         self._hover = None
         self._sync_regions()
+        self._trim_ahead()
         return True
 
     def _sync_regions(self):
         draw.pick_overlay["regions"] = [(r["tris"], r["border"], k) for r, k in zip(self._regions, self._keep)]
         draw.pick_overlay["region_hover"] = self._hover
+
+    def _marks_action(self):
+        """(marks, action) as Enter sets them from the regions shown."""
+        marks = [[list(r["point"]), bool(k), list(r["side"])] for r, k in zip(self._regions, self._keep)]
+        # the marks say what goes; Split needs something discarded
+        keep = self.action == "DELETE" or (self.action == "SPLIT" and all(self._keep))
+        return marks, "KEEP" if keep else self.action
+
+    def _trim_job(self, pairs, marks, action):
+        """(outputs, settings, cutting surfaces) of the trim job."""
+        curves, cutter_objs, d = self._job_inputs(pairs)
+        outs = ["KEEP", "DELETE"] if action == "SPLIT" else [action]
+        return outs, dict(curves=curves, direction=list(d.normalized()), ref_point=list(self.ref_point),
+                          action=action, scope=self.scope, extend=bool(self.extend), marks=marks,
+                          reach=self.reach, through=self.through), cutter_objs
+
+    def _trim_ahead(self):
+        """Work the trim out while its regions are looked at: Enter then finds it done, or under way."""
+        if not any(self._keep):
+            jobs.drop_ahead()
+            return
+        try:
+            outs, kw, cutter_objs = self._trim_job(self._cuts, *self._marks_action())
+            steps.trim_ahead(self._target, cutter_objs, outs, **kw)
+        except Exception as exc:
+            print("NURBS trim ahead:", exc)
 
     def _region_under(self, context, event):
         return region_under(context, event, self._regions)
@@ -252,6 +279,7 @@ class NPROTO_OT_trim(bpy.types.Operator):
             return {'RUNNING_MODAL'}
         if event.type in {'ESC', 'RIGHTMOUSE'} and event.value == 'PRESS':
             self._end(context)
+            jobs.drop_ahead()
             return {'CANCELLED'}
         if self._stage == 0:
             if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
@@ -325,6 +353,7 @@ class NPROTO_OT_trim(bpy.types.Operator):
             if h is not None:
                 self._keep[h] = not self._keep[h]
                 self._sync_regions()
+                self._trim_ahead()
                 self._status(context)
                 context.area.tag_redraw()
         elif event.type == 'E' and event.value == 'PRESS' and any(r == "SURF" for _, r in self._cuts):
@@ -355,10 +384,12 @@ class NPROTO_OT_trim(bpy.types.Operator):
         elif event.type == 'I' and event.value == 'PRESS':
             self._keep = [not k for k in self._keep]
             self._sync_regions()
+            self._trim_ahead()
             self._status(context)
             context.area.tag_redraw()
         elif event.type == 'BACK_SPACE' and event.value == 'PRESS':
             self._stage = 1
+            jobs.drop_ahead()
             draw.pick_overlay["regions"] = []
             draw.pick_overlay["region_hover"] = None
             self._status(context)
@@ -370,10 +401,8 @@ class NPROTO_OT_trim(bpy.types.Operator):
             self._end(context)
             self.target = self._target.name
             self.cutters = json.dumps([[o.name, r] for o, r in self._cuts])
-            self.marks = json.dumps([[list(r["point"]), bool(k), list(r["side"])]
-                                     for r, k in zip(self._regions, self._keep)])
-            if self.action == "DELETE" or (self.action == "SPLIT" and all(self._keep)):
-                self.action = "KEEP"          # the marks say what goes; Split needs something discarded
+            marks, self.action = self._marks_action()
+            self.marks = json.dumps(marks)
             return self.execute(context)
         return {'RUNNING_MODAL'}
 
@@ -407,19 +436,15 @@ class NPROTO_OT_trim(bpy.types.Operator):
             return {'CANCELLED'}
         try:
             pairs = [(bpy.data.objects[n], r) for n, r in json.loads(self.cutters or "[]")]
-            curves, cutter_objs, d = self._job_inputs(pairs)
             marks = json.loads(self.marks) if self.marks else []
+            outs, kw, cutter_objs = self._trim_job(pairs, marks, self.action)
         except Exception as exc:
             self.report({'ERROR'}, f"Trim: bad cutter ({exc})")
             return {'CANCELLED'}
-        outs = ["KEEP", "DELETE"] if self.action == "SPLIT" else [self.action]
         pre_text = tgt[store.PROP_BREP]
         try:
             from .steps import run_trim
-            res, breps = run_trim(tgt, cutter_objs, outs, curves=curves,
-                                  direction=list(d.normalized()), ref_point=list(self.ref_point),
-                                  action=self.action, scope=self.scope, extend=bool(self.extend), marks=marks,
-                                  reach=self.reach, through=self.through)
+            res, breps = run_trim(tgt, cutter_objs, outs, **kw)
         except jobs.JobError as exc:
             self.report({'ERROR'}, f"Trim failed: {exc}")
             return {'CANCELLED'}

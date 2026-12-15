@@ -3,8 +3,11 @@ separate Python process, and bring the results back into Blender.
 
 A command's job gets a process of its own, started beforehand (warm): the job
 does not wait for Python and the kernel to load, and nothing is carried over
-from one job to the next. Live rebuilds share one kept worker instead."""
+from one job to the next. Live rebuilds share one kept worker instead.
+Finished jobs are remembered: the same one again costs nothing."""
 
+import collections
+import hashlib
 import json
 import os
 import shutil
@@ -65,14 +68,24 @@ class _Server:
     def ask(self, jpath, timeout, meanwhile=None):
         """The worker's result line for one job (None: it died during the job). meanwhile(): called once
         the job is under way."""
-        import queue
         import time
-        self.jobs += 1
-        self.proc.stdin.write((jpath + "\n").encode())
-        self.proc.stdin.flush()
+        self.send(jpath)
         end = time.monotonic() + timeout
         if meanwhile is not None:
             meanwhile()
+        return self.answer(end - time.monotonic(), timeout)
+
+    def send(self, jpath):
+        self.jobs += 1
+        self.proc.stdin.write((jpath + "\n").encode())
+        self.proc.stdin.flush()
+
+    def answer(self, left, timeout=None):
+        """The result line of the job sent (None: the worker died during it), waiting up to `left` seconds."""
+        import queue
+        import time
+        timeout = left if timeout is None else timeout
+        end = time.monotonic() + left
         while True:
             left = end - time.monotonic()
             if left <= 0:
@@ -109,13 +122,18 @@ def warm():
         pass
 
 
+def _spare():
+    """A waiting process that is still alive, taken off the list; None if there is none."""
+    while _spares:
+        s = _spares.pop(0)
+        if s.proc.poll() is None:
+            return s
+    return None
+
+
 def _ask_fresh(op, jpath, timeout):
     """One job in a process of its own, a waiting one if there is one; the next one starts while it runs."""
-    s = None
-    while _spares and s is None:
-        s = _spares.pop(0)
-        if s.proc.poll() is not None:
-            s = None
+    s = _spare()
     waited = s is not None
     s = s or _Server()
     try:
@@ -259,6 +277,7 @@ def _stop_server():
 def shutdown():
     """End every worker (the add-on is switched off; Blender quits)."""
     _stop_server()
+    forget()
     while _spares:
         _spares.pop().stop()
     if _async[0] is not None:
@@ -315,37 +334,149 @@ def run(op, objects, out_keys, timeout=120.0, persistent=False, **params):
 
 
 def _run(op, objects, out_keys, timeout, persistent, params):
+    made = _inputs(op, objects, out_keys, params)
+    got = _recall(made[0])
+    if got is None:
+        got = _take_ahead(made[0], timeout)
+    if got is not None:
+        return got
     tmp = tempfile.mkdtemp(prefix="nproto_job_")
     try:
-        job = {"op": op, "breps": {}, "xforms": {}, "out": {}}
-        for key, obj in objects.items():
-            path = os.path.join(tmp, f"in_{key}.sm")
-            if isinstance(obj, tuple):          # (brep text, xform dict): an intermediate result
-                text, xf = obj
-            else:
-                text, xf = obj[store.PROP_BREP], xform(obj)
-            with open(path, "w", newline="\n") as f:      # the same bytes on Windows (no \r added)
-                f.write(text)
-            job["breps"][key] = path
-            job["xforms"][key] = xf
-        for key in out_keys:
-            job["out"][key] = os.path.join(tmp, f"out_{key}.sm")
-        job["out_dir"] = tmp
-        job.update(params)
-        jpath = os.path.join(tmp, "job.json")
-        with open(jpath, "w") as f:
-            json.dump(job, f)
-        if persistent:
-            res = _ask_server(op, jpath, timeout)
-        else:
-            res = _ask_fresh(op, jpath, timeout)
-        if not res.get("ok"):
-            raise JobError(res.get("error", "kernel error"))
-        breps = {}
-        for name in sorted(os.listdir(tmp)):  # declared outputs + any out_*.sm a job wrote
-            if name.startswith("out_") and name.endswith(".sm"):
-                with open(os.path.join(tmp, name)) as f:
-                    breps[name[4:-3]] = f.read()
-        return res["result"], breps
+        jpath = _write_job(tmp, op, made[1], out_keys, params)
+        res = (_ask_server if persistent else _ask_fresh)(op, jpath, timeout)
+        return _results(made[0], tmp, res)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _inputs(op, objects, out_keys, params):
+    """(the job's key, [(name, brep text, xform)]). The key covers all a job reads: what it does, the
+    B-reps themselves (not the objects' names), where they stand, its settings."""
+    parts = []
+    for key, obj in objects.items():
+        if isinstance(obj, tuple):              # (brep text, xform dict): an intermediate result
+            text, xf = obj
+        else:
+            text, xf = obj[store.PROP_BREP], xform(obj)
+        parts.append((key, text, xf))
+    h = hashlib.sha1(json.dumps([WORKER, op, list(out_keys), [(k, len(t), xf) for k, t, xf in parts],
+                                 params]).encode())
+    for _, text, _ in parts:
+        h.update(text.encode())
+    return h.hexdigest(), parts
+
+
+def _write_job(tmp, op, parts, out_keys, params):
+    job = {"op": op, "breps": {}, "xforms": {}, "out": {}}
+    for key, text, xf in parts:
+        path = os.path.join(tmp, f"in_{key}.sm")
+        with open(path, "w", newline="\n") as f:      # the same bytes on Windows (no \r added)
+            f.write(text)
+        job["breps"][key] = path
+        job["xforms"][key] = xf
+    for key in out_keys:
+        job["out"][key] = os.path.join(tmp, f"out_{key}.sm")
+    job["out_dir"] = tmp
+    job.update(params)
+    jpath = os.path.join(tmp, "job.json")
+    with open(jpath, "w") as f:
+        json.dump(job, f)
+    return jpath
+
+
+def _results(key, tmp, res):
+    """(result dict, {name: brep text}) of a finished job, remembered for the next time it is asked for."""
+    if not res.get("ok"):
+        raise JobError(res.get("error", "kernel error"))
+    breps = {}
+    for name in sorted(os.listdir(tmp)):  # declared outputs + any out_*.sm a job wrote
+        if name.startswith("out_") and name.endswith(".sm"):
+            with open(os.path.join(tmp, name)) as f:
+                breps[name[4:-3]] = f.read()
+    _remember(key, res["result"], breps)
+    return res["result"], breps
+
+
+# -- finished jobs, remembered ----------------------------------------------
+# A job's result depends on its inputs alone. Rebuilding a body after its last step changed then runs only
+# that step: the ones before it get the same inputs as last time. Failed jobs are not remembered.
+
+MEMORY = 64 * 1024 * 1024                 # characters of results kept; the longest unused go first
+_memory = collections.OrderedDict()       # key -> (result as json, {name: brep text}, size)
+
+
+def _recall(key):
+    got = _memory.get(key)
+    if got is None:
+        return None
+    _memory.move_to_end(key)
+    return json.loads(got[0]), dict(got[1])
+
+
+def _remember(key, result, breps):
+    said = json.dumps(result)             # (callers change the dict they get)
+    _memory.pop(key, None)
+    _memory[key] = (said, dict(breps), len(said) + sum(len(t) for t in breps.values()))
+    size = sum(m[2] for m in _memory.values())
+    while size > MEMORY:
+        size -= _memory.popitem(last=False)[1][2]
+
+
+def forget():
+    """Drop the remembered results and the job started ahead (another file was opened)."""
+    drop_ahead()
+    _memory.clear()
+
+
+# -- one job started ahead -------------------------------------------------
+
+_ahead = [None]                           # (key, _Server, tmp dir)
+
+
+def ahead(op, objects, out_keys, **params):
+    """Start a job the user is about to ask for (what a preview shows, before Enter) in a process of its own
+    and return at once; run() with the same inputs then takes its result. Only the latest one is kept.
+    Never raises: without it run() does the job itself."""
+    tmp = s = None
+    try:
+        key, parts = _inputs(op, objects, out_keys, params)
+        if _ahead[0] is not None and _ahead[0][0] == key:
+            return
+        drop_ahead()
+        if key in _memory:
+            return
+        tmp = tempfile.mkdtemp(prefix="nproto_ahead_")
+        jpath = _write_job(tmp, op, parts, out_keys, params)
+        s = _spare() or _Server()
+        s.send(jpath)
+        _ahead[0] = (key, s, tmp)
+    except Exception as exc:
+        print("NURBS job ahead:", exc)
+        if s is not None:
+            s.stop()
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
+    warm()
+
+
+def drop_ahead():
+    if _ahead[0] is not None:
+        _, s, tmp = _ahead[0]
+        _ahead[0] = None
+        s.stop()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _take_ahead(key, timeout):
+    """The result of the job started ahead if it is this one (waiting for it to finish), else None. One that
+    failed gives None too: the job is then run as usual, and says why."""
+    if _ahead[0] is None or _ahead[0][0] != key:
+        return None
+    _, s, tmp = _ahead[0]
+    try:
+        line = s.answer(timeout)
+        return None if line is None else _results(key, tmp, json.loads(line))
+    except (JobError, OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        drop_ahead()
