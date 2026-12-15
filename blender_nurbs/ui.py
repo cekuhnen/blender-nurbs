@@ -377,7 +377,12 @@ class NprotoView(bpy.types.PropertyGroup):
         ("U", "U", "Each CV along its U hull line"),
         ("V", "V", "Each CV along its V hull line"),
         ("X", "X", "World X"), ("Y", "Y", "World Y"), ("Z", "Z", "World Z"),
-        ("FREE", "View", "In the view plane")])
+        ("FREE", "View", "In the view plane"),
+        ("REF", "Reference", "Along the picked hull line, edge or curve, or in the picked plane (R)")])
+    cv_ref_mode: EnumProperty(name="Reference", default="PARA", items=[
+        ("PARA", "Parallel", "Each CV moves parallel to the picked reference and keeps its distance from it"),
+        ("PROJ", "Project", "Each CV goes onto the picked reference first, then moves along it")],
+        description="How CVs move with a picked reference (R picks it in Nudge CVs, M switches this)")
     cv_guides: EnumProperty(name="Guides", default="G2", update=lambda s, c: _redraw_views(c), items=[
         ("OFF", "Off", "No continuity guides"),
         ("G0", "G0", "Where the edge CVs must sit to touch the neighbour"),
@@ -661,6 +666,9 @@ class VIEW3D_PT_nproto_active(_SidePanel, bpy.types.Panel):
         if obj is not None and obj.type == 'CURVE':
             from .curvetools import draw_curve_info
             draw_curve_info(lay, context, obj)
+            if obj.mode == 'EDIT':
+                from . import cvnudge
+                cvnudge.draw_panel(lay.box(), context, curve=True)
         if store.is_nurbs(obj):
             box = lay.box()
             brep = store.get_brep(obj)
