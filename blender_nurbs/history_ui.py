@@ -12,7 +12,7 @@ import json
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 
-from . import features, store
+from . import features, smoothcv, store
 
 _syncing = [False]
 
@@ -38,6 +38,8 @@ STEP_FIELDS = {
                       "merge_knots", "merge_seams", "merge_reduce_degree"],
     "deform": ["deform_kind", "deform_angle", "deform_factor", "deform_flat", "deform_axis", "deform_direction",
                "deform_smooth", "deform_infinite"],
+    "smooth_cvs": ["smooth_strength", "smooth_passes", "smooth_u", "smooth_v", "smooth_hold_u0", "smooth_hold_u1",
+                   "smooth_hold_v0", "smooth_hold_v1"],
 }
 MOVE_FACE_FIELDS = {"PLANE": ("move_x", "move_y"), "AXIS": ("slide", "turn"), "TURN": ("turn",),
                     "SLIDE": ("slide",), "SPHERE": ("turn", "tilt"), "FREE": ("move_x", "move_y")}
@@ -216,6 +218,14 @@ class NprotoStep(bpy.types.PropertyGroup):
     deform_direction: FloatProperty(name="Direction", soft_min=-180.0, soft_max=180.0, **_S())
     deform_smooth: BoolProperty(name="Smooth", **_S())
     deform_infinite: BoolProperty(name="Infinite", **_S())
+    smooth_strength: smoothcv.strength_prop(**_S())
+    smooth_passes: smoothcv.passes_prop(**_S())
+    smooth_u: BoolProperty(name="Smooth U", default=True, **_S())
+    smooth_v: BoolProperty(name="Smooth V", default=True, **_S())
+    smooth_hold_u0: EnumProperty(name="U Start", items=smoothcv.EDGE_ITEMS, default="G0", **_S())
+    smooth_hold_u1: EnumProperty(name="U End", items=smoothcv.EDGE_ITEMS, default="G0", **_S())
+    smooth_hold_v0: EnumProperty(name="V Start", items=smoothcv.EDGE_ITEMS, default="G0", **_S())
+    smooth_hold_v1: EnumProperty(name="V End", items=smoothcv.EDGE_ITEMS, default="G0", **_S())
 
 
 def sync_step(obj, k):
@@ -578,6 +588,8 @@ def draw_steps(box, obj, only=None, bare=False):
                                  "(viewport: amber = spans, purple = CVs)", icon='MESH_GRID')
                 from . import sweeps
                 sweeps.draw_rebuild_deviation(inner, bpy.context, [obj])
+            if e["op"] == "smooth_cvs":
+                smoothcv.draw_info(inner, bpy.context, [obj.name])
             if pg.error:
                 inner.label(text=pg.error, icon='ERROR')
 
@@ -601,7 +613,7 @@ def _deform_shows(pg, name, p):
 STEP_ICON = {"deform": 'MOD_SIMPLEDEFORM', "replace_face": 'FACE_MAPS', "push_pull": 'FACESEL', "shell": 'MOD_SOLIDIFY', "remove_fillets": 'SELECT_SUBTRACT', "merge_faces": 'EDGESEL', "remove_faces": 'FACESEL', "rotate_face": 'DRIVER_ROTATIONAL_DIFFERENCE', "move_face": 'ORIENTATION_GLOBAL', "untrim_region": 'SELECT_SUBTRACT', "untrim": 'LOOP_BACK', "edge_fillet": 'MOD_BEVEL', "fillet_trim": 'MOD_BEVEL', "trim": 'MOD_BOOLEAN',
              "flip_normal": 'NORMALS_FACE', "surface_align": 'SNAP_EDGE', "match_surface": 'SNAP_FACE', "extend_surface": 'FULLSCREEN_ENTER',
              "rebuild_surface": 'MOD_REMESH', "refit_trim": 'MOD_LATTICE', "merge_patches": 'MESH_GRID',
-             "split_bezier": 'UV_FACESEL'}
+             "split_bezier": 'UV_FACESEL', "smooth_cvs": 'MOD_SMOOTH'}
 
 
 def _summary(obj, steps=True):
