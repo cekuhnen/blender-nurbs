@@ -9012,7 +9012,8 @@ def job_subd_solve(job):
         return job_mesh_to_brep(sub), None
     _, nets, knots, st, conv, info = subd_core.solve(
         a["name"], V, F, sharp, float(a["angle"]), bool(a["g2"]), float(a["curvature"]), a["degree"],
-        bool(a["keep_corners"]), bool(a["fast"]), bool(a["reuse"]), make_brep, checks=False)
+        bool(a["keep_corners"]), bool(a["fast"]), bool(a["reuse"]), make_brep, checks=False,
+        semi={(int(e[0]), int(e[1])): float(e[2]) for e in job.get("semi", [])}, semi_mode=a.get("semi_mode", "LOCAL"))
     arrays = {}
     for i, (n, (ku, kv)) in enumerate(zip(nets, knots)):
         arrays["n%d" % i], arrays["u%d" % i], arrays["v%d" % i] = (np.asarray(n, float), np.asarray(ku, float),

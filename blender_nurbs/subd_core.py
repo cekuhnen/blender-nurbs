@@ -1228,18 +1228,37 @@ class MacroConverter(Converter):
     there), joined like any edge (subd_g2: the quad's half split at its middle). A lighter layout than
     one face per child of every face: the n-gons alone are split."""
 
-    def __init__(self, V, F, sharp, angle_tol=0.05, curv_tol=0.02, keep_corners=False):
-        V2, F2, s2 = refine_any(np.asarray(V, float), F, sharp, keep_corners)
-        F2 = [tuple(int(x) for x in f) for f in F2]
+    def __init__(self, V, F, sharp, angle_tol=0.05, curv_tol=0.02, keep_corners=False, semi=None, split=()):
+        """semi: {edge: sharpness} of semi-sharp edges (a quad cage): R by Blender's rules for them; split:
+        quads split like the n-gons (Local Split: the star faces a semi-sharp edge touches)."""
+        rest = None
+        if semi:
+            V = np.asarray(V, float)
+            nv = len(V)
+            Kk = np.sort(np.array([a * nv + b for a, b in sharp], np.int64))
+            sk = np.array([min(a, b) * nv + max(a, b) for a, b in semi], np.int64)
+            o = np.argsort(sk)
+            vf = np.bincount(np.asarray(F).ravel(), minlength=nv)
+            V2, F2a, Kk2, _, _, Sk2 = cc_step(V, np.asarray(F), Kk, np.zeros((len(F), 4, 2)),
+                                              (vf == 1) if keep_corners else None,
+                                              (sk[o], np.array(list(semi.values()), float)[o]))
+            n2 = len(V2)                                           # (the same layout as refine_any's)
+            F2 = [tuple(int(x) for x in f) for f in F2a]
+            s2 = {(int(k // n2), int(k % n2)) for k in Kk2}
+            rest = {(int(k // n2), int(k % n2)): float(v) for k, v in zip(*Sk2)} or None
+        else:
+            V2, F2, s2 = refine_any(np.asarray(V, float), F, sharp, keep_corners)
+            F2 = [tuple(int(x) for x in f) for f in F2]
         s2 = with_borders(F2, s2)
-        self.R = R = Converter(V2, F2, s2, angle_tol, curv_tol, keep_corners)
+        self.R = R = Converter(V2, F2, s2, angle_tol, curv_tol, keep_corners, semi=rest)
+        split = set(split)
         self.keep_corners, self.pin = keep_corners, R.pin
         emid, MF, off = {}, [], 0                                  # cage edge -> its edge point in R
-        for f in F:
+        for fi, f in enumerate(F):
             n = len(f)
             for i in range(n):
                 emid[(min(f[i], f[(i + 1) % n]), max(f[i], f[(i + 1) % n]))] = F2[off + i][1]
-            if n == 4:
+            if n == 4 and fi not in split:
                 MF.append((tuple(int(x) for x in f), "q", list(range(off, off + 4))))
             else:
                 MF += [(F2[c], "c", [c]) for c in range(off, off + n)]
@@ -1477,8 +1496,29 @@ class MacroConverter(Converter):
         return out
 
 
+def semi_refined(V, F, sharp, semi, keep_corners=False):
+    """The cage subdivided until its semi-sharp edges have gone smooth (ceil(max s) Catmull-Clark steps by
+    Blender's rules): (V, F, sharp) of an ordinary cage with the same limit surface, 4^K faces per face."""
+    V = np.asarray(V, float)
+    nv = len(V)
+    K = int(math.ceil(max(semi.values())))
+    vf = np.bincount(np.asarray(F).ravel(), minlength=nv)
+    pin = (vf == 1) if keep_corners else None
+    Kk = np.sort(np.array([a * nv + b for a, b in sharp], np.int64))
+    sk = np.array([min(a, b) * nv + max(a, b) for a, b in semi], np.int64)
+    o = np.argsort(sk)
+    Sk = (sk[o], np.array(list(semi.values()), float)[o])
+    Vk, Fk = V, np.asarray(F)
+    UV = np.zeros((len(F), 4, 2))
+    for _ in range(K):
+        Vk, Fk, Kk, UV, pin, Sk = cc_step(Vk, Fk, Kk, UV, pin, Sk)
+    n2 = len(Vk)
+    F2 = [tuple(int(x) for x in f) for f in Fk]
+    return Vk, F2, with_borders(F2, {(int(k // n2), int(k % n2)) for k in Kk})
+
+
 def build(V, F, sharp, g2=True, angle_tol=0.05, curv_tol=0.02, degree=None, keep_corners=False, fast=False,
-          prev=None, checks=True, semi=None):
+          prev=None, checks=True, semi=None, semi_mode="LOCAL"):
     """(nets, knots, stats, conv) for a cage: faces without a star corner bicubic
     (the SubD exactly), the others 2 x 2 pieces joined exactly, of degree 6 in
     G2, 5 in G1 (subd_g2); the joins measured as Continuity Check would. A cage
@@ -1489,7 +1529,40 @@ def build(V, F, sharp, g2=True, angle_tol=0.05, curv_tol=0.02, degree=None, keep
     hold_jet): one solve step fewer, a little further from the SubD on some cages. prev: the solver's
     info["state"] from the last build of this cage (same faces, creases and settings): only the faces near the
     vertices that moved are solved again. checks False: the joins and the distance to the SubD are not
-    measured (a live rebuild: nobody reads them)."""
+    measured (a live rebuild: nobody reads them). semi: {edge: sharpness} of semi-sharp edges (Blender's
+    10 crease^2, below 10): the faces by one away from star points exactly the SubD (finer knots); where one
+    reaches a star point, semi_mode "REFINE": the whole cage subdivided until they are gone, then converted
+    (exact, 4^K faces). (Not on cages with triangles or n-gons yet: there they count as smooth.)"""
+    semi = {e: float(v) for e, v in (semi or {}).items() if v > 0 and e not in sharp}
+    if semi and any(len(f) != 4 for f in F):
+        out = build(V, F, sharp, g2, angle_tol, curv_tol, degree, keep_corners, fast, prev, checks)
+        out[2]["semi_ignored"] = len(semi)
+        return out
+    if semi:
+        probe = Converter(V, F, sharp, angle_tol, curv_tol, keep_corners, semi=semi)
+        stars = {f for f in probe.semi_faces if probe.irr.intersection(F[f])}
+        if stars:
+            K = probe.semi_level
+            why = None
+            if semi_mode == "LOCAL" and K == 1:            # gone after one step: split only those star faces
+                try:
+                    out = _build(MacroConverter(V, F, sharp, angle_tol, curv_tol, keep_corners, semi=probe.semi,
+                                                split=stars), g2, macro=True, degree=degree, fast=fast, checks=checks)
+                    out[2]["semi_split"] = len(stars)
+                    out[2]["semi_edges"] = len(semi)
+                    return out
+                except (RuntimeError, ValueError, np.linalg.LinAlgError) as exc:
+                    why = str(exc)
+            elif semi_mode == "LOCAL":
+                why = "deeper than one step"
+            V2, F2, s2 = semi_refined(V, F, sharp, probe.semi, keep_corners)
+            out = _build(Converter(V2, F2, s2, angle_tol, curv_tol, keep_corners), g2, degree=degree, fast=fast,
+                         prev=prev, checks=checks)
+            out[2]["semi_refined"] = K
+            out[2]["semi_edges"] = len(semi)
+            if why:
+                out[2]["semi_local_fallback"] = why
+            return out
     if any(len(f) != 4 for f in F):
         try:
             return _build(MacroConverter(V, F, sharp, angle_tol, curv_tol, keep_corners), g2, macro=True, degree=degree,
@@ -1501,9 +1574,11 @@ def build(V, F, sharp, g2=True, angle_tol=0.05, curv_tol=0.02, degree=None, keep
                                            g2, degree=degree, fast=fast, checks=checks)
             st["layout_fallback"] = str(exc)
             return nets, knots, st, conv
-    return _build(Converter(V, F, sharp, angle_tol, curv_tol, keep_corners, semi=semi), g2, degree=degree, fast=fast,
-                  prev=prev,
-                  checks=checks)
+    out = _build(Converter(V, F, sharp, angle_tol, curv_tol, keep_corners, semi=semi or None), g2, degree=degree,
+                 fast=fast, prev=prev, checks=checks)
+    if semi:
+        out[2]["semi_edges"] = len(semi)
+    return out
 
 
 def _build(conv, g2, macro=False, degree=None, fast=False, prev=None, checks=True):
@@ -1550,14 +1625,17 @@ def _build(conv, g2, macro=False, degree=None, fast=False, prev=None, checks=Tru
 _LAST = {}             # (SubD object name, g2) -> (signature, solver state): the next solve of that cage starts there
 
 
-def solve(name, V, F, sharp, angle_tol, g2, curv_tol, degree, keep_corners, fast, reuse, make_brep, checks=True):
+def solve(name, V, F, sharp, angle_tol, g2, curv_tol, degree, keep_corners, fast, reuse, make_brep, checks=True,
+          semi=None, semi_mode="LOCAL"):
     """(brep text, nets, knots, stats, conv, brep info) for a cage; make_brep(patches, tol) -> (info, brep text)."""
     if not F:
         raise RuntimeError("the mesh has no faces")
-    sig = (tuple(F), frozenset(sharp), g2, degree, keep_corners, fast)
+    semi = semi or {}
+    sig = (tuple(F), frozenset(sharp), g2, degree, keep_corners, fast, tuple(sorted(semi.items())), semi_mode)
     last = _LAST.get((name, g2)) if reuse else None   # (G1 previews and the G2 body each keep their own)
     nets, knots, st, conv = build(V, F, sharp, g2, angle_tol, curv_tol, degree, keep_corners, fast,
-                                  prev=last[1] if last is not None and last[0] == sig else None, checks=checks)
+                                  prev=last[1] if last is not None and last[0] == sig else None, checks=checks,
+                                  semi=semi, semi_mode=semi_mode)
     state = (st.get("solver") or {}).pop("state", None)
     if state is not None:
         _LAST[(name, g2)] = (sig, state)

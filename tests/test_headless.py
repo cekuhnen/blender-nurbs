@@ -10136,6 +10136,114 @@ ctx.scene.nproto_settings.subd_background = False
 features.rebuild(_lvpb)
 _sdr["the operator offers Live Link, on by default"] = \
     bpy.ops.nproto.subd_to_brep.get_rna_type().properties["live"].default is True
+# semi-sharp creases (crease below 1: Blender's sharpness 10 crease^2, uniform decay)
+from mathutils.kdtree import KDTree as _KDT
+def _sm_cube(name, cuts=2):
+    def b_(bm_):
+        _bmx.ops.create_cube(bm_, size=2.0)
+        _bmx.ops.subdivide_edges(bm_, edges=bm_.edges[:], cuts=cuts, use_grid_fill=True)
+    return _sd_obj(name, b_)
+def _sm_set(o_, pick):
+    me_ = o_.data
+    a_ = me_.attributes.get("crease_edge") or me_.attributes.new("crease_edge", 'FLOAT', 'EDGE')
+    for e_ in me_.edges:
+        a_.data[e_.index].value = pick(me_, e_)
+    me_.update()
+# Blender's own Subdivision modifier on a perturbed cube with creases 0.1 .. 0.7 (a loop) == cc_step's semi rules
+_smo = _sm_cube("SD_SemiRules")
+_smr = np.random.default_rng(3)
+for v_ in _smo.data.vertices:
+    v_.co += Vector(_smr.normal(0, 0.15, 3))
+_smvals = {}
+_smloop = [e_ for e_ in _smo.data.edges if e_.index % 7 == 0][:12]
+for k_, e_ in enumerate(_smloop):
+    _smvals[e_.index] = 0.1 + 0.05 * k_
+_sm_set(_smo, lambda m_, e_: _smvals.get(e_.index, 0.0))
+_smo.modifiers[0].levels = 3
+_smo.modifiers[0].use_limit_surface = False
+_smb = np.array([v_.co for v_ in _smo.evaluated_get(ctx.evaluated_depsgraph_get()).to_mesh().vertices])
+_smkd = _KDT(len(_smb))
+for i_, p_ in enumerate(_smb):
+    _smkd.insert(p_, i_)
+_smkd.balance()
+_smV = np.array([v_.co for v_ in _smo.data.vertices], float)
+_smF = np.array([tuple(p_.vertices) for p_ in _smo.data.polygons])
+_smS = _sdb.semi_creases(_smo)
+_smn = len(_smV)
+_smk = np.array(sorted(a_ * _smn + b_ for a_, b_ in _smS), np.int64)
+_sms = (_smk, np.array([_smS[(int(k_ // _smn), int(k_ % _smn))] for k_ in _smk]))
+_smX, _smG, _smK, _smU = _smV, _smF, np.zeros(0, np.int64), np.zeros((len(_smF), 4, 2))
+for _ in range(3):
+    _smX, _smG, _smK, _smU, _, _sms = _sdb.cc_step(_smX, _smG, _smK, _smU, None, _sms)
+_smd = max(_smkd.find(p_)[2] for p_ in _smX)
+_sdr[f"semi-sharp: cc_step follows Blender's own Subdivision (creases 0.1 .. 0.65 read as 10 c^2): its level 3 "
+     f"within {_smd:.1e}"] = len(_smS) == 12 and _smd < 1e-5 and abs(min(_smS.values()) - 0.1) < 1e-6
+# a torus (no star points), a crease 0.5 loop: the faces by it exactly the SubD (refined until smooth, then its limit)
+bpy.ops.mesh.primitive_torus_add(major_segments=12, minor_segments=8, location=(30, 0, 0))
+_smt = ctx.active_object
+_smt.modifiers.new("Subdivision", 'SUBSURF').levels = 2
+_smzt = max(v_.co.z for v_ in _smt.data.vertices)
+_sm_set(_smt, lambda m_, e_: 0.5 if all(abs(m_.vertices[i_].co.z - _smzt) < 1e-6 for i_ in e_.vertices) else 0.0)
+def _sm_truth(V_, F_, S_, extra_=3):
+    nv_ = len(V_)
+    K_ = int(math.ceil(max(S_.values())))
+    sk_ = np.array(sorted(a_ * nv_ + b_ for a_, b_ in S_), np.int64)
+    Sk_ = (sk_, np.array([S_[(int(k_ // nv_), int(k_ % nv_))] for k_ in sk_]))
+    U_ = np.tile(np.array([[0, 0], [1, 0], [1, 1], [0, 1]], float), (len(F_), 1, 1))
+    o_ = np.arange(len(F_)); X_, G_, Kk_ = np.asarray(V_, float), np.asarray(F_), np.zeros(0, np.int64)
+    for i_ in range(K_ + extra_):
+        if i_ < K_:
+            X_, G_, Kk_, U_, _, Sk_ = _sdb.cc_step(X_, G_, Kk_, U_, None, Sk_)
+        else:
+            X_, G_, Kk_, U_, _ = _sdb.cc_step(X_, G_, Kk_, U_, None)
+        o_ = np.repeat(o_, 4)
+    L_ = _sdb.cc_limit(X_, G_, Kk_)
+    return o_, U_, G_, L_
+_smV, _smF, _smsh = _sdb.live_cage(_smt)
+_smS = _sdb.semi_creases(_smt)
+_smn_, _smk_, _smst, _smc = _sdb.build(_smV, _smF, _smsh, g2=True, semi=_smS)
+_smo_, _smU, _smG, _smL = _sm_truth(_smV, _smF, _smS)
+_smw = 0.0
+for q_ in range(len(_smG)):
+    f_ = int(_smo_[q_])
+    E_ = _sdb.derivs(_smn_[f_], *_smk_[f_], _smU[q_, :, 0], _smU[q_, :, 1], ((0, 0),))[(0, 0)]
+    _smw = max(_smw, float(np.linalg.norm(E_ - _smL[_smG[q_]], axis=1).max()))
+_smb2, _sms2, _ = _sdb.convert(ctx, _smt)[:3]
+_sdr[f"semi-sharp: a torus with a crease 0.5 loop (sharpness 2.5): every face on the true SubD (worst {_smw:.1e}), "
+     f"G1/G2 exact; the summary says so"] = \
+    len(_smS) == 12 and abs(list(_smS.values())[0] - 2.5) < 1e-6 and _smw < 1e-9 and _smst["normal"] < 1e-4 \
+    and _smst["curvature"] < 1e-4 and "semi-sharp edges, the faces by them exactly the SubD" in _sms2
+# a cube cage, a crease along one cube edge corner to corner (through two star points): Local Split (crease 0.3,
+# gone after one step: only the 6 star faces it touches split, T-junctions) and Refine Cage (0.4: two steps)
+_smq = _sm_cube("SD_SemiStar")
+_smq.data.vertices.foreach_set("co", (np.array([v_.co for v_ in _smq.data.vertices]) +
+                                      np.random.default_rng(2).normal(0, 0.03, (len(_smq.data.vertices), 3))).ravel())
+def _sm_edge(c_):
+    _sm_set(_smq, lambda m_, e_: c_ if all(abs(m_.vertices[i_].co.y + 1) < 0.1 and abs(m_.vertices[i_].co.z + 1) < 0.1
+                                            for i_ in e_.vertices) else 0.0)
+_sm_edge(0.3)
+_smqS = _sdb.semi_creases(_smq)
+_smqb, _smqs, _smqn = _sdb.convert(ctx, _smq)[:3]
+_smqg, _smqsh = _sd_seams(store.get_brep(_smqb))
+_sdr[f"semi-sharp at star points, Local Split (the default): a crease 0.3 along a cube edge: the 6 star faces it "
+     f"touches split by one step, {store.get_brep(_smqb).face_count()} faces, G1 {_smqg:.4f} deg"] = \
+    len(_smqS) == 3 and "6 faces there split by one step (Local Split)" in _smqs \
+    and store.get_brep(_smqb).face_count() == 54 - 6 + 24 and _smqg < 0.01 and _smqsh == 0 \
+    and bpy.ops.nproto.subd_to_brep.get_rna_type().properties["semi_mode"].default == "LOCAL"
+_sm_edge(0.4)
+_smqr, _smqrs, _ = _sdb.convert(ctx, _smq, semi_mode="REFINE")[:3]
+_smqrg, _smqrsh = _sd_seams(store.get_brep(_smqr))
+_smql, _smqls, _ = _sdb.convert(ctx, _smq)[:3]
+_sdr[f"semi-sharp at star points, Refine Cage: a crease 0.4 (two steps): the cage subdivided twice, "
+     f"{store.get_brep(_smqr).face_count()} faces, G1 {_smqrg:.4f} deg; Local Split there falls back to it and says so"] = \
+    "subdivided 2 times first" in _smqrs and store.get_brep(_smqr).face_count() == 54 * 16 and _smqrg < 0.01 \
+    and _smqrsh == 0 and "Local Split takes creases up to 0.31 so far" in _smqls
+# a live body follows a crease value change (its key includes the semi-sharp edges)
+_smlv = _sdb.convert(ctx, _smt, live=True)[0]
+_smlt = _smlv[store.PROP_BREP]
+_sm_set(_smt, lambda m_, e_: 0.7 if all(abs(m_.vertices[i_].co.z - _smzt) < 1e-6 for i_ in e_.vertices) else 0.0)
+_sdr["semi-sharp: a live body is built again when a crease value changes (0.5 -> 0.7)"] = \
+    features.rebuild(_smlv) is True and _smlv[store.PROP_BREP] != _smlt
 # the operator: the selected meshes, originals hidden, the new bodies selected; not for NURBS objects
 for o_ in ctx.view_layer.objects:
     o_.select_set(o_ in (_ocube, _otor))

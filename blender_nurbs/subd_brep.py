@@ -111,6 +111,44 @@ def live_cage(obj, depsgraph=None):
     return V, F, sharp
 
 
+def semi_creases(obj, depsgraph=None):
+    """{edge: sharpness} of the cage's semi-sharp edges: a crease below 1 (and above 0) is Blender's sharpness
+    10 crease^2, smooth again after that many subdivision steps (crease 1 stays a sharp edge, cage())."""
+    def pick(pairs):
+        return {e: 10.0 * c * c for e, c in pairs if 1e-6 < c < 0.999}
+    if not _plain_cage(obj):
+        subs = [m for m in obj.modifiers if m.type == 'SUBSURF']
+        shown = [m.show_viewport for m in subs]
+        dg = depsgraph or bpy.context.evaluated_depsgraph_get()
+        for m in subs:
+            m.show_viewport = False
+        try:
+            dg.update()
+            ev = obj.evaluated_get(dg)
+            me = ev.to_mesh()
+            cr = me.attributes.get("crease_edge")
+            out = pick((tuple(sorted(e.vertices)), d.value) for e, d in zip(me.edges, cr.data)) if cr else {}
+            ev.to_mesh_clear()
+        finally:
+            for m, s_ in zip(subs, shown):
+                m.show_viewport = s_
+            dg.update()
+        return out
+    me = obj.data
+    if obj.mode == 'EDIT':
+        import bmesh
+        bm = bmesh.from_edit_mesh(me)
+        lay = bm.edges.layers.float.get("crease_edge")
+        return pick((tuple(sorted(v.index for v in e.verts)), e[lay]) for e in bm.edges) if lay else {}
+    cr = me.attributes.get("crease_edge")
+    if cr is None:
+        return {}
+    c = np.empty(len(me.edges))
+    cr.data.foreach_get("value", c)
+    hit = np.nonzero((c > 1e-6) & (c < 0.999))[0]
+    return pick((tuple(sorted(me.edges[i].vertices)), float(c[i])) for i in hit)
+
+
 def cage_key(obj):
     """Fingerprint of a SubD object's cage and Boundary Smooth: what a live SubD to BREP body is built from."""
     import hashlib
@@ -119,6 +157,7 @@ def cage_key(obj):
     h.update(str(F).encode())
     h.update(str(sorted(sharp)).encode())
     h.update(str(keeps_corners(obj)).encode())
+    h.update(str(sorted(semi_creases(obj).items())).encode())
     return h.hexdigest()
 
 
@@ -170,9 +209,9 @@ def request(src, p):
     kc = keeps_corners(src) if kc is None else kc
     V = np.asarray(V, float)
     args = (src.name, V, F, sharp, p.get("angle", 0.05), g2, p.get("curvature", 0.02), degree, kc,
-            p.get("fast", False), p.get("reuse", True))
+            p.get("fast", False), p.get("reuse", True), semi_creases(src), p.get("semi_mode", "LOCAL"))
     h = hashlib.sha1(np.round(V, 12).tobytes())
-    h.update(repr((F, sorted(sharp), args[4:], src.name)).encode())
+    h.update(repr((F, sorted(sharp), args[4:11], sorted(args[11].items()), args[12], src.name)).encode())
     return args, h.hexdigest(), preview
 
 
@@ -185,11 +224,12 @@ def start(body, key, args):
     when it ends, so the newest edit is the one solved next)."""
     if body in _RUNNING:
         return False
-    name, V, F, sharp, angle, g2, curv, degree, kc, fast, reuse = args
+    name, V, F, sharp, angle, g2, curv, degree, kc, fast, reuse, semi, semi_mode = args
     handle = jobs.submit("subd_solve", ["result"], V=np.asarray(V, float).tolist(), F=[list(f) for f in F],
-                         sharp=[list(e) for e in sharp],
+                         sharp=[list(e) for e in sharp], semi=[[a, b, s_] for (a, b), s_ in semi.items()],
                          args={"name": name, "angle": angle, "g2": g2, "curvature": curv, "degree": degree,
-                               "keep_corners": bool(kc), "fast": bool(fast), "reuse": bool(reuse)})
+                               "keep_corners": bool(kc), "fast": bool(fast), "reuse": bool(reuse),
+                               "semi_mode": semi_mode})
     _RUNNING[body] = key
     _HANDLES[handle] = (body, key, _GEN[0])
     return True
@@ -232,22 +272,28 @@ def flush_background():
     _HANDLES.clear()
 
 
-def _solve(obj, V, F, sharp, angle_tol, g2, curv_tol, degree, keep_corners, fast, reuse, checks=True):
-    """(brep text, nets, knots, stats, conv, worker info) for obj's cage."""
+def _solve(obj, V, F, sharp, angle_tol, g2, curv_tol, degree, keep_corners, fast, reuse, checks=True, semi=None,
+           semi_mode="LOCAL"):
+    """(brep text, nets, knots, stats, conv, worker info) for obj's cage (semi: its semi-sharp edges, None:
+    read from obj)."""
     if keep_corners is None:
         keep_corners = keeps_corners(obj)
+    if semi is None:
+        semi = semi_creases(obj)
     with _SOLVE_LOCK:                     # (one solve at a time: a background one may be running)
-        return solve_text(obj.name, V, F, sharp, angle_tol, g2, curv_tol, degree, keep_corners, fast, reuse, checks)
+        return solve_text(obj.name, V, F, sharp, angle_tol, g2, curv_tol, degree, keep_corners, fast, reuse, checks,
+                          semi=semi, semi_mode=semi_mode)
 
 
-def solve_text(name, V, F, sharp, angle_tol, g2, curv_tol, degree, keep_corners, fast, reuse, checks=True):
+def solve_text(name, V, F, sharp, angle_tol, g2, curv_tol, degree, keep_corners, fast, reuse, checks=True, semi=None,
+               semi_mode="LOCAL"):
     """_solve without Blender objects (keep_corners resolved, name: the SubD object's)."""
     def make_brep(patches, tol):
         info, breps = jobs.run("mesh_to_brep", {}, ["result"], xform=None, faces=[], cylinders=[], fillets=[],
                                sweeps=[], patches=patches, tol=tol, persistent=True)
         return info, breps["result"]
     text, nets, knots, st, conv, info = _core.solve(name, V, F, sharp, angle_tol, g2, curv_tol, degree, keep_corners,
-                                                    fast, reuse, make_brep, checks)
+                                                    fast, reuse, make_brep, checks, semi=semi, semi_mode=semi_mode)
     remember_nets(text, nets, knots)
     return text, nets, knots, st, conv, info
 
@@ -361,12 +407,12 @@ def build_subd_to_brep(inputs, p):
     if text is None:
         _FAILED.discard(key)
         with _SOLVE_LOCK:
-            text = solve_text(*args, checks=False)[0]
+            text = solve_text(*args[:11], checks=False, semi=args[11], semi_mode=args[12])[0]
     return ("brep_text", text)
 
 
 def convert(context, obj, angle_tol=0.05, g2=True, curv_tol=0.02, degree=None, keep_corners=None, fast=False,
-            reuse=True, live=False):
+            reuse=True, live=False, semi_mode="LOCAL"):
     """(new NURBS object, summary text, note) for a SubD (or any quad) mesh object. keep_corners: the border
     corners stay put (None: as the object's Subdivision modifier's Boundary Smooth says). reuse: start from the
     object's last conversion and solve again only near the vertices that moved since. live: the body keeps
@@ -374,12 +420,12 @@ def convert(context, obj, angle_tol=0.05, g2=True, curv_tol=0.02, degree=None, k
     M = obj.matrix_world.copy()
     V, F, sharp = live_cage(obj, context.evaluated_depsgraph_get())
     text, nets, knots, st, conv, info = _solve(obj, V, F, sharp, angle_tol, g2, curv_tol, degree, keep_corners,
-                                               fast, reuse)
+                                               fast, reuse, semi_mode=semi_mode)
     new = store.new_object_text(context, obj.name + " BREP", text, Matrix(M))
     if live:
         features.record(new, "subd_to_brep", [(obj, "")],
                         {"angle": angle_tol, "g2": g2, "curvature": curv_tol, "degree": degree,
-                         "keep_corners": keep_corners, "fast": fast, "reuse": reuse})
+                         "keep_corners": keep_corners, "fast": fast, "reuse": reuse, "semi_mode": semi_mode})
     for coll in obj.users_collection:
         if new.name not in coll.objects:
             coll.objects.link(new)
@@ -397,6 +443,17 @@ def convert(context, obj, angle_tol=0.05, g2=True, curv_tol=0.02, degree=None, k
     else:
         layout, near, at_points = "one bicubic span each", "exactly the SubD surface", ""
     tj = f" ({st['t_junctions']} T-junctions by the n-gons)" if st["t_junctions"] else ""
+    if st.get("semi_split"):
+        tj += (f" · {st['semi_edges']} semi-sharp edges reach star points: {st['semi_split']} faces there split by "
+               f"one step (Local Split)")
+    elif st.get("semi_refined"):
+        tj += (f" · {st['semi_edges']} semi-sharp edges reach star points: the cage subdivided "
+               f"{st['semi_refined']} times first" + (" (Local Split takes creases up to 0.31 so far)"
+                                                       if st.get("semi_local_fallback") == "deeper than one step"
+                                                       else f" (Local Split: {st['semi_local_fallback']})"
+                                                       if st.get("semi_local_fallback") else ""))
+    elif st.get("semi_edges"):
+        tj += f" · {st['semi_edges']} semi-sharp edges, the faces by them exactly the SubD"
     loc = (st.get("solver") or {}).get("local")
     if loc and not loc["fallback"]:
         tj += f" · {loc['faces']} of {loc['of']} star faces solved again"
@@ -405,6 +462,9 @@ def convert(context, obj, angle_tol=0.05, g2=True, curv_tol=0.02, degree=None, k
     notes = [] if info.get("solid") or conv.open else ["the faces did not close into a solid"]
     if st["fallback"]:
         notes.append(f"the exact solve failed ({st['fallback']}): joined by the earlier method")
+    if st.get("semi_ignored"):
+        notes.append(f"{st['semi_ignored']} semi-sharp edges counted as smooth: not yet on cages with triangles "
+                     f"or n-gons")
     if st["layout_fallback"]:
         notes.append(f"the n-gons could not be joined to the quads ({st['layout_fallback']}): every face split by "
                      f"one subdivision step")
@@ -469,6 +529,15 @@ class NPROTO_OT_subd_to_brep(bpy.types.Operator):
                                    "its faces) and solve only the rest: about a third faster, still exactly G2; "
                                    "on some cages closer to the SubD, on others up to twice as far. Not used on "
                                    "cages with triangles or n-gons")
+    semi_mode: EnumProperty(
+        name="Semi-Sharp at Star Points", default="LOCAL",
+        items=[("LOCAL", "Local Split", "Where a semi-sharp crease (below 1.0) reaches a star point, split only the "
+                                        "faces there by one subdivision step (T-junctions where they meet the "
+                                        "others): few extra faces. For creases up to 0.31 (gone after one step); "
+                                        "stronger ones use Refine Cage for now"),
+               ("REFINE", "Refine Cage", "Where a semi-sharp crease reaches a star point, subdivide the whole cage "
+                                         "until the crease has gone smooth, then convert: exact, but 4x the faces "
+                                         "per step (crease 0.45: 3 steps, 64x)")])
     hide_original: BoolProperty(name="Hide Meshes", default=True,
                                 description="Hide the SubD objects in the viewport and in renders (they stay)")
 
@@ -487,6 +556,7 @@ class NPROTO_OT_subd_to_brep(bpy.types.Operator):
             col.prop(self, "fast")
             col.prop(self, "curvature")
         col.prop(self, "boundary")
+        col.prop(self, "semi_mode")
         col.prop(self, "reuse")
         col.prop(self, "live")
         col.prop(self, "hide_original")
@@ -506,7 +576,8 @@ class NPROTO_OT_subd_to_brep(bpy.types.Operator):
                                              degree=int(self.degree) if g2 else None,
                                              keep_corners=None if self.boundary == "MODIFIER"
                                              else self.boundary == "PRESERVE_CORNERS",
-                                             fast=g2 and self.fast, reuse=self.reuse, live=self.live)
+                                             fast=g2 and self.fast, reuse=self.reuse, live=self.live,
+                                             semi_mode=self.semi_mode)
             except (jobs.JobError, RuntimeError, np.linalg.LinAlgError) as exc:
                 warn.append(f"{src.name}: not converted ({exc})")
                 continue

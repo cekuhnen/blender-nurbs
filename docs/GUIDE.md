@@ -923,6 +923,17 @@ before its Subdivision Surface modifier), with **one face per cage face**.
 * A cage without star points or odd creases (a torus) becomes exact faces of 16 CVs.
 * **Creases** (edge crease 1.0) become sharp edges along the SubD's own crease curves: each side follows its own
   surface, and the smooth faces around a crease's star point join exactly within their side.
+* **Semi-sharp creases** (edge crease above 0 and below 1.0) follow Blender's own rule: crease c is sharpness 10·c²
+  (0.5 is 2.5), and an edge stays that sharp for that many subdivision steps, then goes smooth (OpenSubdiv's
+  uniform rule; the converter matches Blender's modifier to 1e-6 of the model's size). Faces by such an edge get
+  knots that fine and are exactly the SubD there (G1 and G2 exact): a torus with a crease 0.5 loop, 4,056 CVs
+  instead of about 1,500. Where a semi-sharp edge reaches a **star point**, **Semi-Sharp at Star Points** decides:
+  *Local Split* (the default) splits only the faces it touches there by one subdivision step, T-junctions where
+  they meet the others (a cube with a crease 0.3 along an edge: 72 faces instead of 54); it takes creases up to
+  0.31, gone after one step, so far: a stronger one is converted with *Refine Cage*, and the report says so.
+  *Refine Cage* subdivides the whole cage until the crease has gone smooth, then converts it: exact, but four
+  times the faces per step (crease 0.3: 216 faces; 0.4: 864; 0.45, three steps: 3,456). Not yet on cages with
+  triangles or n-gons: their semi-sharp edges count as smooth (the report says so). Vertex creases are not used.
 * **Open borders** stay open (a sheet), smooth along the SubD's own border curves. A border running straight past a
   vertex is no star point: the faces there stay bicubic. **Boundary Smooth**: *Per Object (its Modifier)*, the
   default, converts each object as its own Subdivision modifier's Boundary Smooth says; *All Objects: Smooth All* and
@@ -946,8 +957,8 @@ before its Subdivision Surface modifier), with **one face per cage face**.
   in G2 the curvature difference, and how close the faces stay to the SubD surface, e.g. *38 faces · 26 of degree 6
   by the 22 star points, the rest one bicubic span · 3,936 CVs · G1 within 0.000° · G2 within 0.00% · within 2.8 mm
   of the SubD surface (exactly on it on the one-span faces)*.
-* Modifiers other than the Subdivision Surface count (a Mirror, for instance). Creases below 1.0 are treated as smooth.
-* Not yet: partial creases (below 1.0).
+* Modifiers other than the Subdivision Surface count (a Mirror, for instance).
+* Not yet: semi-sharp creases on cages with triangles or n-gons; Local Split for creases above 0.31.
 
 ### Fit to Scan (the Scan panel: Cage from Scan, Fit Cage to Scan, Drape Patch to Scan)
 
