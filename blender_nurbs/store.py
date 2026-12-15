@@ -1549,7 +1549,15 @@ def set_geometry(obj, geom, context=None):
     write_mesh(obj, brep, context)
 
 
+def _expect_jobs():
+    """There is NURBS geometry to work on: have kernel processes ready for the next command."""
+    if not bpy.app.background:
+        from . import jobs
+        jobs.warm()
+
+
 def new_object(context, name, geom, matrix=None):
+    _expect_jobs()
     me = bpy.data.meshes.new(name)
     obj = bpy.data.objects.new(name, me)
     coll = context.collection or context.scene.collection
@@ -1573,6 +1581,7 @@ def _discard(obj):
 
 def new_object_text(context, name, text, matrix=None):
     """New NURBS object from kernel ASCII brep text (local space = matrix)."""
+    _expect_jobs()
     me = bpy.data.meshes.new(name)
     obj = bpy.data.objects.new(name, me)
     coll = context.collection or context.scene.collection

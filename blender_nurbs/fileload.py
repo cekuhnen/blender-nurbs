@@ -74,6 +74,8 @@ def _on_load(*_):
         flush()
     except Exception as exc:
         print("NURBS file load flush:", exc)
+    if any(store.PROP_BREP in o for o in bpy.data.objects):
+        store._expect_jobs()
     history.resume()                    # (an autosaved file can hold a rebuild that was put off: finished now)
 
 

@@ -1024,7 +1024,8 @@ def _register():
     def build_boolean(inputs, p):
         objs = {f"s{i}": o for i, (o, _) in enumerate(inputs)}
         _, breps = jobs.run("boolean", objs, ["result"], order=list(objs), into="_world_",
-                            operation=p.get("bool_op", "UNION"), names={k: o.name for k, o in objs.items()})
+                            operation=p.get("bool_op", "UNION"), names={k: o.name for k, o in objs.items()},
+                            volume=False)
         return ("brep_text", breps["result"])
 
     @features.builder("boundary_fill")

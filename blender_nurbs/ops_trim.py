@@ -3244,7 +3244,7 @@ class NPROTO_OT_boundary_fill(bpy.types.Operator):
         _select_only(context, [res])
         b = store.get_brep(res)
         try:
-            vol = abs(b.volume(1e-6)) if b.is_manifold_solid() else 0.0
+            vol = abs(b.volume(1e-4)) if b.is_manifold_solid() else 0.0
         except Exception:
             vol = 0.0
         self.report({'INFO'}, f"Boundary Fill: solid of {b.face_count()} faces, volume {vol:.4g}")
