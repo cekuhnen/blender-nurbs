@@ -154,6 +154,16 @@ Exchange exact geometry with your CAD app: **File → Import / Export → STEP (
   cylinders, cones, spheres, tori, revolutions, extrusions, offsets, circles, ellipses and lines as STEP's own analytic entities; closed bodies as solids;
   curve objects as exact wireframe curves; in mm, cm or m
 
+### IGES Import and Export
+
+For CAD, CAM and surfacing programs that work in IGES: **File → Import / Export → IGES (.igs)**.
+
+- **Import:** trimmed and bounded surfaces, IGES 5.3 solids (MSBO) and free curves, as exact
+  trimmed NURBS; loose surfaces are joined into bodies, units converted
+- **Export:** exact B-spline surfaces and curves, each face a trimmed surface with 3D and UV trim
+  curves, or closed bodies as IGES 5.3 solids; curve objects as exact curves; in mm, cm, m or inches;
+  offset faces as fitted B-splines (read everywhere) or exact offset surfaces (type 140)
+
 ## Learn more
 
 - [Tool Guide](docs/GUIDE.md): every tool in detail, by area
