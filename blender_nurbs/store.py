@@ -8,6 +8,8 @@ A NURBS object is a regular mesh object (the tessellation) carrying:
   obj["nproto_in_<i>"] ID pointers to the history inputs
 """
 
+import collections
+import hashlib
 import json
 import math
 import random
@@ -1225,6 +1227,59 @@ def _coarse_first(obj, brep):
     return took > COARSE_OVER if n == brep.face_count() else None
 
 
+# -- meshes, remembered ------------------------------------------------------
+# The copies of a pattern hold the same B-rep each, and an undo or a rebuild often gives a body the shape it had a
+# moment ago: the same shape at the same tolerances gives the same mesh, so the kernel is asked once. "The same"
+# but for rounding: a copy was moved to its place and back, which changes the last digit of some numbers.
+MESH_MEMORY = 64 * 1024 * 1024            # bytes of arrays kept; the longest unused go first
+SAME_SHAPE = 1e-12                        # numbers this near (relative to those over 1) are the same
+_meshes = collections.OrderedDict()       # _mesh_key -> (points, normals, triangles, corner normals or None,
+                                          #               s it took, the B-rep's numbers)
+_last_shape = [None, None, None]          # the text _shape read last, what it found
+
+
+def _shape(text):
+    """(digest of all in a B-rep's text but its decimal numbers, those numbers)."""
+    if _last_shape[0] != text:
+        words = text.split()
+        try:
+            at = [i for i, w in enumerate(words) if "." in w and w[0] in "-.0123456789"]   # (keywords have dots too)
+            nums = np.array([words[i] for i in at], float)
+            for i in at:
+                words[i] = "."
+            rest = " ".join(words)
+        except ValueError:                # (no number after all: only the very same text then)
+            nums, rest = np.zeros(0), text
+        _last_shape[:] = text, hashlib.sha1(rest.encode()).digest(), nums
+    return _last_shape[1:]
+
+
+def _mesh_key(obj, brep, *settings):
+    """The key obj's mesh is remembered by: that of one of the same shape if there is one. None: not remembered (a
+    textured body needs the kernel's triangles; one surface is meshed as quickly as it is compared)."""
+    text = obj.get(PROP_BREP)
+    if not isinstance(text, str) or "nproto_tex" in obj.keys() or brep.face_count() < 2:
+        return None
+    rest, nums = _shape(text)
+    head = (rest, is_natural(obj)) + settings
+    for key in reversed(_meshes):
+        if key[:-1] == head:
+            old = _meshes[key][5]
+            if len(old) == len(nums) and np.all(np.abs(old - nums) <= SAME_SHAPE * np.maximum(1.0, np.abs(nums))):
+                return key
+    return head + (hashlib.sha1(nums.tobytes()).digest(),)
+
+
+def _remember_mesh(key, *entry):
+    def size(m):
+        return sum(a.nbytes for a in m if isinstance(a, np.ndarray))
+    _meshes.pop(key, None)
+    _meshes[key] = entry
+    total = sum(map(size, _meshes.values()))
+    while total > MESH_MEMORY:
+        total -= size(_meshes.popitem(last=False)[1])
+
+
 def write_mesh(obj, brep, context=None, exact=False):
     """obj's mesh from its B-rep. exact: at once, whatever it takes (see _coarse_first)."""
     set_waits(obj, W_PREVIEW | W_DRAFT, False)
@@ -1242,6 +1297,8 @@ def write_mesh(obj, brep, context=None, exact=False):
                 QUICK[obj.session_uid] = obj.get(PROP_REV)
                 return
     first = False if DRAFT[0] or exact else _coarse_first(obj, brep)
+    if first is not False and _mesh_key(obj, brep, chord, angle, edge_angle, max_edge, False) in _meshes:
+        first = False                           # (the exact one is there already)
     if first is not False:
         t0 = time.perf_counter()
         _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, True)
@@ -1249,14 +1306,21 @@ def write_mesh(obj, brep, context=None, exact=False):
             from . import history
             history.drafted(obj)
             return
-    t0 = time.perf_counter()
-    _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, DRAFT[0])
+    took = _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, DRAFT[0])
     if not DRAFT[0]:
-        _exact_cost[obj.session_uid] = (brep.face_count(), time.perf_counter() - t0)
+        _exact_cost[obj.session_uid] = (brep.face_count(), took)
 
 
 def _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, draft):
-    """draft: a coarser mesh, for a live edit or until the exact one is written."""
+    """draft: a coarser mesh, for a live edit or until the exact one is written. -> the seconds it takes to make
+    (also when it was remembered: the body's next shape has to be meshed)."""
+    t0 = time.perf_counter()
+    key = _mesh_key(obj, brep, chord, angle, edge_angle, max_edge, bool(draft))
+    hit = _meshes.get(key) if key is not None else None
+    if hit is not None:
+        _meshes.move_to_end(key)
+        _write_remembered(obj, *hit[:4])
+        return hit[4]
     if draft and brep.face_count() > 1:
         # a quarter of the time: most triangles come from the angles and the edge length limit. Not from the
         # chord height, and a coarser one lets the mesher cut across bends (1 % of the size off a bent sheet);
@@ -1288,6 +1352,7 @@ def _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, draft):
         faces = [f for f in faces if len(set(f)) == len(f)]
         me.from_pydata(pts.tolist(), [], faces)
         me.update()
+    loop_n, shaded = None, False
     try:
         me.shade_smooth()
         loop_n = _corner_normals(brep, pts, nrm, faces, n_own, draft)
@@ -1296,15 +1361,38 @@ def _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, draft):
             me.normals_split_custom_set_from_vertices(nrm.tolist())
         else:
             me.normals_split_custom_set(loop_n)
+        shaded = True
     except Exception as exc:
         print("NURBS normals:", exc)
     me.update()
+    took = time.perf_counter() - t0
+    if key is not None and shaded and isinstance(tris, np.ndarray) and tris.ndim == 2 and tris.shape[1] == 3:
+        if loop_n is not None:
+            loop_n = np.array(loop_n, np.float32).reshape(-1, 3) if len(loop_n) == len(me.loops) else None
+        _remember_mesh(key, np.array(pts, np.float32), np.array(nrm, np.float32), tris.astype(np.int32), loop_n, took,
+                       _shape(obj[PROP_BREP])[1])
     if textured:
         from . import facetex
         LAST_RAW[0] = n_raw
         facetex.apply(obj, brep, pts, all_faces)
     from .pivot import remember
     remember(obj)              # (Set Origin / Apply Transform move the mesh: pivot.py follows with the B-rep)
+    return took
+
+
+def _write_remembered(obj, pts, nrm, tris, loop_n):
+    """The mesh _write_kernel_mesh made of the same B-rep before, again."""
+    me = obj.data
+    me.clear_geometry()
+    _fill_mesh(me, pts, tris)
+    me.shade_smooth()
+    if loop_n is not None and len(loop_n) == len(me.loops):
+        me.normals_split_custom_set(loop_n.tolist())
+    else:
+        me.normals_split_custom_set_from_vertices(nrm.tolist())
+    me.update()
+    from .pivot import remember
+    remember(obj)
 
 
 CREASE_DEG = 30.0

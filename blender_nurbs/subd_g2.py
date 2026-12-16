@@ -39,7 +39,9 @@ NEWTON_STEPS = 14
 REUSE_STEPS = 3      # cheap steps on one factorisation after each Newton step
 ANCHORED = 6         # the first Newton steps also pull the CVs back towards the SubD fit
 ANCHORED_WARM = 2    # ... when G2 starts from the G1 solve raised to degree 6 (already near: fewer needed)
-TOL = 5e-5           # largest condition left (each normalised by its own scale): G2 then within 0.001 %
+TOL = 2e-4           # largest condition left (each normalised by its own scale): G2 then within 0.005 %. The last
+                     # steps crawl (a few conditions nearly follow from the others): 5e-5 took up to twice the
+                     # factorisations for the same distance to the SubD; 1e-3 left 0.02 % on a creased cube
 FAIR = 3.0           # weight of the moves' second differences against their size
 
 

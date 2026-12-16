@@ -214,8 +214,16 @@ check("a background Blender: the exact mesh at once", not store.waits(o) and not
 timers0, store._timers = store._timers, lambda: True
 started = []
 soon0, history._settle_soon = history._settle_soon, lambda first=None: started.append(1)
+
+
+def anew(o):
+    """o given its shape as one never meshed before (a remembered exact mesh would show at once)."""
+    store._meshes.clear()
+    store.set_geometry_text(o, out, ctx)
+
+
 store._exact_cost.clear()
-store.set_geometry_text(o, out, ctx)
+anew(o)
 coarse = tris(o)
 check("in a window: a coarse mesh first", store.waits(o, store.W_DRAFT) and o.name in history._drafted and started
       and coarse < 0.5 * full, (coarse, full))
@@ -242,13 +250,13 @@ check("the exact one once things settle", done and tris(o) == full and not store
 check("... also on copies made meanwhile", tris(dup) == full and tris(pat) == full and not store.waits(dup)
       and not store.waits(pat), (tris(dup), tris(pat)))
 check("nothing waits any more", not history._drafted)
-store.set_geometry_text(o, out, ctx)
+anew(o)
 history._on_save()
 check("saving writes the exact one first", tris(o) == full and not store.waits(o))
-store.set_geometry_text(o, out, ctx)
+anew(o)
 store.retessellate(o, ctx)
 check("a changed tolerance shows at once, exactly", tris(o) == full and not store.waits(o))
-store.set_geometry_text(o, out, ctx)
+anew(o)
 ctx.view_layer.objects.active = o
 bpy.ops.object.mode_set(mode='EDIT')
 history._last_build[0] = -1e9
@@ -267,6 +275,9 @@ store.set_waits(small, store.W_DRAFT, False)
 store._exact_cost[small.session_uid] = (6, 0.004)
 store.write_mesh(small, store.get_brep(small), ctx)
 check("a body known to mesh quickly: exactly at once", not store.waits(small) and not history._drafted)
+store.set_geometry_text(o, out, ctx)
+check("a shape meshed before: its exact mesh at once", tris(o) == full and not store.waits(o))
+store._meshes.clear()
 store.COARSE_FIRST[0] = False
 store.set_geometry_text(o, out, ctx)
 check("switched off: exactly at once", tris(o) == full and not store.waits(o))
