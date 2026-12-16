@@ -559,7 +559,7 @@ def fill_soft_corners(text, info):
     lo, hi = (np.array(v, float) for v in b.bounding_box())
     size = float(np.linalg.norm(hi - lo)) or 1.0
     loops = _corner_loops(b, info.get("new_faces_local") or [], 1e-5 * size)
-    patches = []
+    patches, solved = [], []
     _, ext = store._k()
     for lp in loops:
         try:
@@ -575,7 +575,7 @@ def fill_soft_corners(text, info):
                 raw = [square.sample_side(None, f"E{i}", 48, brep=b, M=Matrix.Identity(4)) for i in lp]
                 p = {f"e{k}": "G2" for k in range(4)}
                 p.update(extra)
-                surf, _ = square.surface_from_sides(raw, p)
+                surf, _ = square.surface_from_sides(raw, p, solved)
                 if not _folded(surf):
                     break
             patches.append(store.brep_to_text(ext.brep_from_surface(surf)))

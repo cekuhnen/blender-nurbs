@@ -948,8 +948,10 @@ before its Subdivision Surface modifier), with **one face per cage face**.
   stays the finished one until the new one is ready. On `subd Live.blend` that takes about 15 ms of Blender's time
   per update instead of 190 ms. Live rebuilds (of any
   feature, not only SubD bodies) run the steps on the body (Trim and the like) in that kept worker too, and draw a
-  quicker mesh with about half the triangles; the exact mesh follows once nothing has changed for 0.4 s, and before
-  the file is saved. The B-rep itself is always exact. On `subd Live.blend` (17 faces and a Trim) a rebuild went
+  coarser mesh (a body of several faces in about a quarter of the time); the exact mesh follows once nothing has
+  changed for 0.4 s, and before the file is saved. A command on a body whose exact mesh takes longer than 60 ms (a
+  fillet on a solid, a boolean) shows its result the same way: the coarse mesh at once, the exact one when you
+  pause. The B-rep itself is always exact. On `subd Live.blend` (17 faces and a Trim) a rebuild went
   from 0.55 s to 0.34 s. **Edit in G1** (History panel, and with SubD Wait under Pause Rebuild in a live body's Active
   Object panel; on by default): while the cage of a live G2 body is being
   edited, the body is built G1 (still exactly tangent, about ten times quicker to solve); it is built G2 again
