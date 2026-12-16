@@ -1136,11 +1136,12 @@ Measured on a residual-limb scan (38 cm, 92k triangles), 10 rings × 12: the NUR
 * **Edges:** lines, circles, ellipses, B-splines and polylines, plus the 3D curve of surface, seam and trimmed curves. Each is cut exactly between its vertices, so both faces of an edge get the same curve.
 * **Faces** are trimmed by their edge loops. When the kernel can't trim a face whose loop is its surface's own boundary (thin slivers), the whole surface is used. When the edges sit slightly off their surface (approximate offsets from other CAD systems), they are projected onto it.
 * **Stitching:** each body's faces are stitched; solids come back closed. The tolerance is the file's own (×10), and at least 0.001 mm.
+* **Curves** (on by default): free curves become curve objects, exact. These are sketch curves and wireframes: GEOMETRIC_CURVE_SETs and GEOMETRIC_SETs (in wireframe or other shape representations), EDGE_BASED_WIREFRAME_MODELs (connected edges chained into one spline), and curves placed straight in a representation. Each set becomes one curve object named after the set, else its representation, else its product. Each curve is one NURBS spline: B-splines (rational too), polylines, circles, ellipses, composite curves (one spline end to end), and trimmed curves, cut by parameter or by point, against the basis' direction too. Arcs are exact rational quadratics. Placement and Origin apply as for bodies. Unbounded lines and curve types that can't be read are skipped and counted in the report; curve sets that only annotations (PMI) draw are left out. Curves exported by STEP export come back as the same objects, on the originals to ~1e-7 of their size (Blender's single-precision points).
 * **Units and assemblies:**
   * The file's units (mm, inch, m…) are converted, with an optional extra **Scale**.
   * Faces are built in millimetres and scaled at the end, because the kernel's tolerances suit part-sized numbers.
   * Assembly placements (transforms between representations, and mapped items) become object transforms, and a part used several times is imported once per placement.
-* **Not read:** colours and layers, PMI, mesh and faceted bodies, wireframe-only geometry.
+* **Not read:** colours and layers, PMI, mesh and faceted bodies, loose points.
 * **Faces that can't be built** are skipped and listed in the import report.
 
 ### STEP export
