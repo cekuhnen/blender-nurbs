@@ -630,7 +630,7 @@ With construction history every copy follows its source: change the source's sha
 * **Trims and holes** come along: a pipe cut at an angle unrolls into the classic sine-curve pattern, and a hole in a cone stays a hole in its pattern.
 * **Curves Along:** selected curves lying on the surface (Iso Curve, Project, Offset on Surface, Duplicate Edge results) are unrolled with it, onto the sheet. A curve crossing a cut of the layout comes apart there.
 * **Place:** **Beside** puts the pattern flat on the ground (the object's lowest Z) beside the object, the outside of the part facing up. **Touching** puts it in the surface's tangent plane at its middle, touching it there.
-* **Not developable** (a sphere, a double-curved panel): the report gives the largest stretch. With **Relax** (on) the pattern is flattened with the least stretch (an approximate pattern, like Rhino's Smash); otherwise it is laid out from the middle of the surface outward.
+* **Not developable** (a sphere, a double-curved panel): the report gives the largest stretch. With **Relax** (on) the pattern is flattened with the least stretch (an approximate pattern, like Rhino's Smash); otherwise it is laid out from the middle of the surface outward. A surface so strongly curved both ways that the sheet would fold over itself (a whole torus) is refused: cut it into smaller pieces (Detach at Isoparm, Split) and unroll those.
 * The surfaces are measured as they are (zero thickness): for a bent sheet of real thickness, unroll the surface on the sheet's neutral axis (an Offset by half the thickness, or your K-factor's share).
 * With history the pattern follows its surface: change the cone's radius and the pattern is laid out again.
 

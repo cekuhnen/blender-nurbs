@@ -66,6 +66,17 @@ def zspan(o):
     P = np.vstack([surfmap.edge_samples(e, 9) for e in wbrep(o).edges()])
     return float(np.ptp(P[:, 2]))
 
+def least_turn(fl, n=150):
+    """The smallest signed area a cell of the (u, v) grid gets on an unplaced flat face (over its
+    mean): above 0 the sheet nowhere folds over itself."""
+    (u0, u1), (v0, v1) = fl.S.u_domain, fl.S.v_domain
+    Bu = surfmap.basis(fl.U, fl.p, np.linspace(u0, u1, n))
+    Bv = surfmap.basis(fl.V, fl.q, np.linspace(v0, v1, n))
+    X = np.einsum("ia,abd,jb->ijd", Bu, fl.C, Bv) * [1.0, -1.0 if fl.mirror else 1.0]
+    a, b = X[1:, 1:] - X[:-1, :-1], X[:-1, 1:] - X[1:, :-1]
+    A = 0.5 * (a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0])
+    return float(A.min() / np.abs(A).mean())
+
 def run(op, **kw):
     try:
         return op(**kw)
@@ -329,8 +340,51 @@ for hist in (True, False):
     bpy.ops.nproto.add_primitive(kind="SPHERE", radius=1.0)
     sph = ctx.active_object
     select([sph], sph)
+    # the sheet is looked at before the kernel meshes it: one that folds over itself many
+    # times (an unsettled relaxation, different in every run) filled the memory there
+    nets = [unroll.layout(wbrep(sph), relax=True)[0][0] for _ in range(4 if hist else 1)]
+    same = all(a.C.shape == nets[0].C.shape and np.abs(a.C - nets[0].C).max() < 1e-9 for a in nets)
+    check(f"[{tag}] sphere: the same sheet every time", same)
+    sound = same and min(least_turn(a) for a in nets) > 0.0
+    check(f"[{tag}] sphere: the sheet does not fold", sound, f"{[round(least_turn(a), 6) for a in nets]}")
+    if sound:
+        r = run(bpy.ops.nproto.unroll)
+        flat = ctx.active_object
+        check(f"[{tag}] sphere: a pattern anyway", r == {'FINISHED'} and flat is not sph)
+        check(f"[{tag}] sphere: a light mesh", len(flat.data.polygons) < 20000, f"{len(flat.data.polygons)} polygons")
+
+    # a relaxation that comes back turned over is not used, however small its stretch
+    real = unroll.relax_map
+    try:
+        unroll.relax_map = lambda *a, **kw: real(*a, **kw) * [1.0, -1.0]
+        fl = unroll.layout(wbrep(sph), relax=True)[0][0]
+        check(f"[{tag}] a relaxation that folds is dropped",
+              nets[0].info["relaxed"] and not fl.info["relaxed"] and least_turn(fl) > 0.0)
+    finally:
+        unroll.relax_map = real
+
+    # a torus laid out in one piece folds over itself: refused, nothing made; a patch of it unrolls
+    clear()
+    bpy.ops.nproto.add_primitive(kind="TORUS")
+    tor = ctx.active_object
+    select([tor], tor)
+    for relax in (True, False):
+        msg = ""
+        try:
+            r = bpy.ops.nproto.unroll(relax=relax)
+        except RuntimeError as exc:
+            r, msg = {'CANCELLED'}, str(exc)
+        check(f"[{tag}] torus refused (relax {relax})", r == {'CANCELLED'} and "fold over itself" in msg
+              and len(bpy.data.objects) == 1, msg.strip()[:90])
+    s = store.get_surfaces(tor)[0]
+    q = [(0.42, 0.42), (0.58, 0.42), (0.58, 0.58), (0.42, 0.58), (0.42, 0.42)]
+    sides = [sm.create_curve_interp_points([tuple(s.evaluate(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t))
+                                            for t in np.linspace(0, 1, 33)]) for a, b in zip(q, q[1:])]
+    patch = store.new_object(ctx, "TorusPatch",
+                             ext.trim_surface_with_3d_curves_tol(isodetach.copy(s), [4], sides, 1e-6, 1e-4))
+    select([patch], patch)
     r = run(bpy.ops.nproto.unroll)
-    check(f"[{tag}] sphere: a pattern anyway", r == {'FINISHED'} and ctx.active_object is not sph)
+    check(f"[{tag}] a patch of the torus unrolls", r == {'FINISHED'} and ctx.active_object is not patch)
 
 print("ALL OK" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)

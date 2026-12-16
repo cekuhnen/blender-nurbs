@@ -149,10 +149,10 @@ def develop(S, au, av):
     return F, (au.b[au.P // 2], vs)
 
 
-def strain(S, C, U, p, V, q, au, av):
-    """(largest, rms) |stretch - 1| of the flat net C (2D or 3D) against S at
-    the Gauss grid (principal stretches of the map), skipping degenerate points."""
-    tu, tv = au.gauss[::2], av.gauss[::2]
+def _stretches(S, C, U, p, V, q, tu, tv):
+    """(good, Gs, Gf, turn) at the grid tu x tv: where S is not degenerate, the
+    first fundamental forms of S and of the flat net C there (g, 2, 2), and the
+    map's signed area scale (g,): below 0 the sheet lies turned over."""
     D = S.grid(tu, tv, 1)
     Bu = surfeval._basis_matrix(np.asarray(U, float), p, len(U) - p - 1, tu, 1)
     Bv = surfeval._basis_matrix(np.asarray(V, float), q, len(V) - q - 1, tv, 1)
@@ -164,20 +164,45 @@ def strain(S, C, U, p, V, q, au, av):
                    np.stack([_dot(Fu, Fv), _dot(Fv, Fv)], -1)], -2)
     det = np.linalg.det(Gs)
     good = det > 1e-10 * np.maximum(np.trace(Gs, axis1=-2, axis2=-1) ** 2, 1e-300)
+    turn = (Fu[..., 0] * Fv[..., 1] - Fu[..., 1] * Fv[..., 0])[good] / np.sqrt(det[good])
+    return good, Gs[good], Gf[good], turn
+
+
+def strain(S, C, U, p, V, q, au, av):
+    """(largest, rms) |stretch - 1| of the flat net C (2D or 3D) against S at
+    the Gauss grid (principal stretches of the map), skipping degenerate points."""
+    good, Gs, Gf, _ = _stretches(S, C, U, p, V, q, au.gauss[::2], av.gauss[::2])
     if not good.any():
         return 0.0, 0.0
-    M = np.linalg.solve(Gs[good], Gf[good])
+    M = np.linalg.solve(Gs, Gf)
     ev = np.linalg.eigvals(M).real
     e = np.abs(np.sqrt(np.maximum(ev, 0.0)) - 1.0)
     return float(e.max()), float(np.sqrt(np.mean(e * e)))
 
 
-def flat_net(surf, tol_rel=FIT_TOL, relax=False):
+def folds(S, C, U, p, V, q, au, av, inside=None):
+    """Whether the flat net C turns over anywhere on the face (the Gauss grid;
+    inside(u, v) -> whether it is on it, None: the whole surface).
+    develop lays every sheet out the same way up, so a turned-over place means
+    the sheet folds back over itself. Such a sheet is no pattern, and it must not
+    reach the mesher: the normal flips at every fold line, the angle tolerance
+    is never met there, and many folds refine until the memory is full."""
+    good, _, _, turn = _stretches(S, C, U, p, V, q, au.gauss, av.gauss)
+    bad = np.zeros(good.shape, bool)
+    bad[good] = turn < -1e-6
+    if inside is None or not bad.any():
+        return bool(bad.any())
+    i, j = np.nonzero(bad)
+    return any(inside(u, v) for u, v in zip(au.gauss[i], av.gauss[j]))
+
+
+def flat_net(surf, tol_rel=FIT_TOL, relax=False, inside=None):
     """(C (nu, nv, 2), U, p, V, q, info) of the flat map of a kernel surface:
     the net of a B-spline over the surface's own domain, within tol_rel of
     its size of the isometric map. info: "strain" / "rms" (the largest and
     the rms stretch), "fit" (its miss / size), "developable", "relaxed",
-    "base" (the (u, v) laid out at the origin, S_u along +x), "size"."""
+    "base" (the (u, v) laid out at the origin, S_u along +x), "size".
+    ValueError when the sheet folds over itself on the face (see folds)."""
     S = surfeval.Surf(surf)
     au, av = axes_for(S)
     F, base = develop(S, au, av)
@@ -193,15 +218,20 @@ def flat_net(surf, tol_rel=FIT_TOL, relax=False):
     st, rms = strain(S, C, U, p, V, q, au, av)
     kmax = gauss_curvature(S, au, av) * size * size
     developable = kmax < DEVELOPABLE_K
+    folded = not developable and folds(S, C, U, p, V, q, au, av, inside)
     if relax and not developable:
-        F2 = relax_map(P, F)
-        p, q = max(p, 3), max(q, 3)
-        U0 = surfmap.fit_knots(S.U, S.p, p, *S.u_domain)
-        V0 = surfmap.fit_knots(S.V, S.q, q, *S.v_domain)
-        C2, U2, V2, err2 = surfmap.fit_grid(au.t, av.t, F2, U0, p, V0, q, tol, min_u=mu, min_v=mv)
-        st2, rms2 = strain(S, C2, U2, p, V2, q, au, av)
-        if rms2 < rms:
-            C, U, V, err, st, rms, relaxed = C2, U2, V2, err2, st2, rms2, True
+        p2, q2 = max(p, 3), max(q, 3)
+        U0 = surfmap.fit_knots(S.U, S.p, p2, *S.u_domain)
+        V0 = surfmap.fit_knots(S.V, S.q, q2, *S.v_domain)
+        F2 = relax_map(P, F, au.t, av.t, U0, p2, V0, q2, size)
+        C2, U2, V2, err2 = surfmap.fit_grid(au.t, av.t, F2, U0, p2, V0, q2, tol, min_u=mu, min_v=mv)
+        st2, rms2 = strain(S, C2, U2, p2, V2, q2, au, av)
+        if (folded or rms2 < rms) and not folds(S, C2, U2, p2, V2, q2, au, av, inside):
+            C, U, p, V, q, err, st, rms = C2, U2, p2, V2, q2, err2, st2, rms2
+            relaxed, folded = True, False
+    if folded:
+        raise ValueError("it is curved both ways too strongly to lay flat in one piece (the sheet would fold "
+                         "over itself); cut it into smaller pieces (Detach at Isoparm, Split) and unroll those")
     return C, U, p, V, q, {"strain": st, "rms": rms, "fit": err / size, "relaxed": relaxed, "base": base,
                            "size": size, "developable": developable, "curvature": kmax}
 
@@ -213,20 +243,54 @@ def gauss_curvature(S, au, av):
     return float(np.abs(K).max(initial=0.0))
 
 
-def relax_map(P, F, iters=40):
+def _corner_turns(X):
+    """Twice the signed area at the four corners of every cell of a 2D grid
+    (m, n, 2): all positive, the cell is laid out without turning over."""
+    a, b, c, d = X[:-1, :-1], X[1:, :-1], X[1:, 1:], X[:-1, 1:]
+
+    def cr(p, q):
+        return p[..., 0] * q[..., 1] - p[..., 1] * q[..., 0]
+    return np.stack([cr(b - a, d - a), cr(c - b, a - b), cr(d - c, b - c), cr(a - d, c - d)])
+
+
+def _solve_rows(D, E, b):
+    """x (m, k) of the symmetric block tridiagonal system with the diagonal
+    blocks D (m, k, k), E (m - 1, k, k) from row i to row i + 1 and the right
+    side b (m, k). Small dense blocks in a fixed order: the same input gives
+    the same bits, which the kernel's threaded sparse solver does not."""
+    m, k = b.shape
+    W, x = np.empty_like(E), np.empty_like(b)
+    Di, bi = D[0], b[0]
+    for i in range(m - 1):
+        Z = np.linalg.solve(Di, np.c_[E[i], bi])
+        W[i], x[i] = Z[:, :k], Z[:, k]
+        Di = D[i + 1] - E[i].T @ W[i]
+        bi = b[i + 1] - E[i].T @ x[i]
+    x[-1] = np.linalg.solve(Di, bi)
+    for i in range(m - 2, -1, -1):
+        x[i] -= W[i] @ x[i + 1]
+    return x
+
+
+def relax_map(P, F, tu, tv, U, p, V, q, size, solves=60):
     """F moved so the grid's edge and diagonal lengths come as near those of
-    the 3D grid P as the plane allows: Gauss-Newton on the relative length
-    misfits of a coarse subgrid (sparse normal equations, the rigid motions
-    pinned), the fine grid following its moves bilinearly."""
-    _, ext = store._k()
+    the 3D grid P (both on the nodes tu x tv) as the plane allows: damped
+    Gauss-Newton (Levenberg-Marquardt) on the relative length misfits of a
+    coarse subgrid, the fine grid following its moves through a smooth spline
+    (degree (p, q), starting from the knots U, V).
+
+    A step is only taken when the misfit falls and no cell of the subgrid turns
+    over: lengths alone don't notice a fold, and full steps on a closed surface
+    (a sphere's poles) never settled, so rounding decided which tangle came out."""
     nu, nv = F.shape[:2]
     iu = np.unique(np.r_[np.arange(0, nu, max(1, nu // 48)), nu - 1])
     iv = np.unique(np.r_[np.arange(0, nv, max(1, nv // 48)), nv - 1])
     Pc, F0 = P[np.ix_(iu, iv)].reshape(-1, 3), F[np.ix_(iu, iv)]
     m, n = len(iu), len(iv)
     idx = np.arange(m * n).reshape(m, n)
+    # (A never in a later row than B: the blocks of _solve_rows)
     pairs = [(idx[:-1, :], idx[1:, :]), (idx[:, :-1], idx[:, 1:]),
-             (idx[:-1, :-1], idx[1:, 1:]), (idx[1:, :-1], idx[:-1, 1:])]
+             (idx[:-1, :-1], idx[1:, 1:]), (idx[:-1, 1:], idx[1:, :-1])]
     A = np.concatenate([a.ravel() for a, _ in pairs])
     B = np.concatenate([b.ravel() for _, b in pairs])
     L = np.linalg.norm(Pc[A] - Pc[B], axis=1)
@@ -234,39 +298,59 @@ def relax_map(P, F, iters=40):
     A, B, L = A[keep], B[keep], L[keep]
     if not len(A):
         return F
-    x = F0.reshape(-1, 2).copy()
-    nvar = 2 * m * n
-    k2 = int(idx[min(1, m - 1), 0] if m > 1 else idx[0, min(1, n - 1)])
-    cr = np.arange(3, dtype=np.int64)
-    cc = np.array([0, 1, 2 * k2 + 1], np.int64)
-    for _ in range(iters):
+    k = 2 * n                                             # unknowns per row
+    ra, ca, rb, cb = A // n, 2 * (A % n), B // n, 2 * (B % n)
+    same = ra == rb
+
+    def misfit(x):
         d = x[A] - x[B]
         cur = np.maximum(np.linalg.norm(d, axis=1), 1e-300)
         r = cur / L - 1.0
-        g = d / (cur * L)[:, None]
-        ec = np.stack([2 * A, 2 * A + 1, 2 * B, 2 * B + 1], 1)
-        ev = np.concatenate([g, -g], 1)
-        Jtr = np.zeros(nvar)
-        np.add.at(Jtr, ec.ravel(), (ev * r[:, None]).ravel())
-        Mr = np.concatenate([np.repeat(ec, 4, axis=1).ravel(), np.arange(nvar)])
-        Mc = np.concatenate([np.tile(ec, (1, 4)).ravel(), np.arange(nvar)])
-        Mv = np.concatenate([(ev[:, :, None] * ev[:, None, :]).ravel(), np.full(nvar, 1e-10)])
-        dx = ext.sparse_kkt(Mr.astype(np.int64), Mc.astype(np.int64), Mv, nvar, cr, cc, np.ones(3), 3,
-                            -Jtr, np.zeros(3))
-        dx = np.asarray(dx).reshape(-1, 2)
-        x += dx
-        if np.abs(dx).max() < 1e-10 * float(L.max()):
+        return d, cur, r, float(r @ r)
+
+    def normal_blocks(g, r):
+        D, E, b = np.zeros(m * k * k), np.zeros((m - 1) * k * k), np.zeros(m * k)
+        for s in (0, 1):
+            ia, ib = ra * k + ca + s, rb * k + cb + s
+            b += np.bincount(ib, g[:, s] * r, m * k) - np.bincount(ia, g[:, s] * r, m * k)
+            for t in (0, 1):
+                v = g[:, s] * g[:, t]
+                D += np.bincount(ia * k + ca + t, v, D.size) + np.bincount(ib * k + cb + t, v, D.size)
+                D -= (np.bincount((ia * k + cb + t)[same], v[same], D.size)
+                      + np.bincount((ib * k + ca + t)[same], v[same], D.size))
+                E -= np.bincount((ia * k + cb + t)[~same], v[~same], E.size)
+        return D.reshape(m, k, k), E.reshape(m - 1, k, k), b.reshape(m, k)
+
+    upright = _corner_turns(F0) > 0.0
+    x = F0.reshape(-1, 2).copy()
+    d, cur, r, e = misfit(x)
+    damp, fresh = 1e-3, True
+    for _ in range(solves):
+        if fresh:
+            D, E, b = normal_blocks(d / (cur * L)[:, None], r)
+            dg = np.einsum("ikk->ik", D)
+            dg = np.maximum(dg, 1e-9 * dg.max())          # (the rigid motions are free: damping holds them)
+        Dm = D.copy()
+        np.einsum("ikk->ik", Dm)[...] += damp * dg
+        x2 = x + _solve_rows(Dm, E, b).reshape(-1, 2)
+        d2, cur2, r2, e2 = misfit(x2)
+        fresh = e2 < e and not np.any((_corner_turns(x2.reshape(m, n, 2)) <= 0.0) & upright)
+        if not fresh:
+            damp *= 4.0
+            if damp > 1e12:
+                break
+            continue
+        fall = e - e2
+        x, d, cur, r, e = x2, d2, cur2, r2, e2
+        damp = max(0.2 * damp, 1e-12)
+        if fall <= 1e-7 * e:
             break
-    Dc = x.reshape(m, n, 2) - F0
-    fu = np.interp(np.arange(nu), iu, np.arange(m))
-    fv = np.interp(np.arange(nv), iv, np.arange(n))
-    i0 = np.clip(np.floor(fu).astype(int), 0, max(m - 2, 0))
-    j0 = np.clip(np.floor(fv).astype(int), 0, max(n - 2, 0))
-    i1, j1 = np.minimum(i0 + 1, m - 1), np.minimum(j0 + 1, n - 1)
-    a = (fu - i0)[:, None, None]
-    b = (fv - j0)[None, :, None]
-    return F + ((1 - a) * (1 - b) * Dc[i0][:, j0] + a * (1 - b) * Dc[i1][:, j0]
-                + (1 - a) * b * Dc[i0][:, j1] + a * b * Dc[i1][:, j1])
+    R, t = _rigid(x, F0.reshape(-1, 2))                   # back over where it was laid out
+    Dc = (x @ R.T + t).reshape(m, n, 2) - F0
+    C, Ud, Vd, _ = surfmap.fit_grid(tu[iu], tv[iv], Dc, U, p, V, q, 1e-4 * size,
+                                    min_u=2.0 * float(np.diff(tu[iu]).max()),
+                                    min_v=2.0 * float(np.diff(tv[iv]).max()))
+    return F + np.einsum("ia,abd,jb->ijd", surfmap.basis(Ud, p, tu), C, surfmap.basis(Vd, q, tv))
 
 
 # --------------------------------------------------------------------------
@@ -286,7 +370,12 @@ class Flat:
             self.S = surfeval.Surf(surf)
         except Exception:
             raise ValueError(f"face {index} is not a B-spline surface")
-        self.C, self.U, self.p, self.V, self.q, self.info = flat_net(surf, tol_rel, relax)
+        def inside(u, v):
+            return face.classify_uv(float(u), float(v)) == "inside"
+        try:
+            self.C, self.U, self.p, self.V, self.q, self.info = flat_net(surf, tol_rel, relax, inside)
+        except ValueError as exc:
+            raise ValueError(f"face {index}: {exc}")
         self.uv_in = inside_uvs(face, self.S)
         u, v = self.uv_in[len(self.uv_in) // 2] if len(self.uv_in) else (
             0.5 * sum(self.S.u_domain), 0.5 * sum(self.S.v_domain))
