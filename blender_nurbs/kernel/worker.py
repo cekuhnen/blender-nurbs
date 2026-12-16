@@ -266,6 +266,10 @@ def _regions(job, cutters):
     bb = original.bounding_box()
     size = float(np.linalg.norm(np.array(bb[1]) - np.array(bb[0]))) or 1.0
     tol = 1e-5 * size
+    # every segment of them in one array: start, direction, squared length
+    seg0 = np.vstack([P[:-1] for P in orig_polys]) if orig_polys else np.zeros((0, 3))
+    segd = np.vstack([P[1:] - P[:-1] for P in orig_polys]) if orig_polys else seg0
+    seg2 = np.maximum((segd * segd).sum(axis=1), 1e-30)
 
     b = world_brep(job, "target")
     for c in cutters:
@@ -282,13 +286,12 @@ def _regions(job, cutters):
         return i
 
     def on_original(pt):
-        for P in orig_polys:
-            seg = P[1:] - P[:-1]
-            t = np.clip(np.einsum("ij,ij->i", pt - P[:-1], seg)
-                        / np.maximum(np.einsum("ij,ij->i", seg, seg), 1e-30), 0, 1)
-            if np.min(np.linalg.norm(P[:-1] + seg * t[:, None] - pt, axis=1)) <= tol * 10:
-                return True
-        return False
+        if not len(seg0):
+            return False
+        r = pt - seg0
+        t = np.clip((r * segd).sum(axis=1) / seg2, 0, 1)
+        r -= segd * t[:, None]
+        return float((r * r).sum(axis=1).min()) <= (tol * 10) ** 2
 
     # faces sharing an edge that runs ALONG an original edge (e.g. the seam of a
     # revolve) belong to the same region; a cut edge that merely crosses an
@@ -743,12 +746,20 @@ def job_trim(job):
     return out
 
 
-def _foot(surf, q):
+def _foot_seeds(surf):
+    """The 17 x 17 points a foot on surf is looked for from: (u values, v values, points)."""
+    np = _np()
+    gu, gv = (np.linspace(a, b, 17) for a, b in (surf.u_domain(), surf.v_domain()))
+    return gu, gv, np.array([surf.evaluate(u, v) for u in gu for v in gv], float)
+
+
+def _foot(surf, q, seeds=None):
+    """(u, v) of the point of surf nearest q. seeds: _foot_seeds(surf), for many points on one surface."""
     np = _np()
     (u0, u1), (v0, v1) = surf.u_domain(), surf.v_domain()
-    best = min(((np.linalg.norm(np.array(surf.evaluate(u, v)) - q), u, v)
-                for u in np.linspace(u0, u1, 17) for v in np.linspace(v0, v1, 17)))
-    _, u, v = best
+    gu, gv, G = seeds or _foot_seeds(surf)
+    k = int(np.argmin(((G - q) ** 2).sum(axis=1)))
+    u, v = gu[k // 17], gv[k % 17]
     for _ in range(40):
         pt, su, sv = surf.derivatives(u, v)
         r = np.array(pt) - q
@@ -778,13 +789,17 @@ def _normal_sheet(d, base, h):
     W = np.array(d["weights"], float) if d.get("weights") else np.ones(len(P))
     c = curve(d)
     faces = base.faces()
+    surfs = {}                                      # face index -> (surface, its seeds)
     N = []
     for i in range(len(P)):
         g = sum(U[i + 1:i + p + 1]) / p
         q = np.array(c.evaluate(g), float)
-        f = min(faces, key=lambda fc: fc.closest_point(tuple(q))[1])
-        s = f.surface()
-        u, v = _foot(s, q)
+        k = min(range(len(faces)), key=lambda j: faces[j].closest_point(tuple(q))[1]) if len(faces) > 1 else 0
+        if k not in surfs:
+            s = faces[k].surface()
+            surfs[k] = (s, _foot_seeds(s))
+        s, seeds = surfs[k]
+        u, v = _foot(s, q, seeds)
         _, su, sv = s.derivatives(u, v)
         n = np.cross(su, sv)
         N.append(n / (np.linalg.norm(n) or 1.0))

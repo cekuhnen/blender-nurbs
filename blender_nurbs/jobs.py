@@ -7,6 +7,7 @@ from one job to the next. Live rebuilds share one kept worker instead.
 Finished jobs are remembered: the same one again costs nothing."""
 
 import collections
+import contextlib
 import hashlib
 import json
 import os
@@ -23,6 +24,7 @@ WORKER = os.path.join(os.path.dirname(__file__), "kernel", "worker.py")
 
 class JobError(RuntimeError):
     timed_out = False
+    shared = False                        # reported by a process that had run another job before (attempts())
 
 
 class JobTimeout(JobError):
@@ -130,11 +132,34 @@ def _spare():
     return None
 
 
+_attempts = [None]                        # inside attempts(): [the process whose last job failed, or None]
+
+
+@contextlib.contextmanager
+def attempts():
+    """For a command that tries one job after another until one works (the sides of a Surface Fillet): an
+    attempt that failed with an error, not a crash, leaves its process to the next one. Each wrong guess used
+    up a waiting process, and the later ones stood waiting for Python and the kernel to load."""
+    before, _attempts[0] = _attempts[0], [None]
+    try:
+        yield
+    finally:
+        if _attempts[0][0] is not None:
+            _attempts[0][0].stop()
+        _attempts[0] = before
+
+
 def _ask_fresh(op, jpath, timeout):
-    """One job in a process of its own, a waiting one if there is one; the next one starts while it runs."""
-    s = _spare()
+    """One job in a process of its own, a waiting one if there is one; the next one starts while it runs.
+    Inside attempts() the process of a failed attempt before it."""
+    held, s = _attempts[0], None
+    if held is not None:
+        s, held[0] = held[0], None
+    shared = s is not None
+    s = s or _spare()
     waited = s is not None
     s = s or _Server()
+    keep = False
     try:
         try:
             line = s.ask(jpath, timeout, warm)
@@ -144,7 +169,7 @@ def _ask_fresh(op, jpath, timeout):
             if not waited:
                 raise JobError(f"the kernel process for {op} could not be started")
             s.stop()
-            s = _Server()
+            s, shared = _Server(), False
             try:
                 line = s.ask(jpath, timeout)
             except subprocess.TimeoutExpired:
@@ -158,9 +183,15 @@ def _ask_fresh(op, jpath, timeout):
                 code = "?"
             raise JobError(f"kernel crashed during {op} (exit {code}); "
                            "Blender is fine -- try other inputs or settings")
-        return json.loads(line)
+        res = json.loads(line)
+        res["shared"] = shared
+        keep = held is not None and not res.get("ok")
+        return res
     finally:
-        s.stop()
+        if keep:
+            held[0] = s
+        else:
+            s.stop()
 
 
 _server = [None]
@@ -387,7 +418,9 @@ def _write_job(tmp, op, parts, out_keys, params):
 def _results(key, tmp, res, t0):
     """(result dict, {name: brep text}) of a finished job, remembered for the next time it is asked for."""
     if not res.get("ok"):
-        raise JobError(res.get("error", "kernel error"))
+        exc = JobError(res.get("error", "kernel error"))
+        exc.shared = res.get("shared", False)
+        raise exc
     breps = {}
     for name in sorted(os.listdir(tmp)):  # declared outputs + any out_*.sm a job wrote
         if name.startswith("out_") and name.endswith(".sm"):

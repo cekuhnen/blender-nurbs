@@ -1292,16 +1292,25 @@ class NPROTO_OT_fillet(ValueDrag, AskValue, bpy.types.Operator):
         order = [(self.flip_a, self.flip_b)]
         if self.auto_flip:
             order += [(fa, fb) for fa in (False, True) for fb in (False, True) if (fa, fb) != order[0]]
-        last, res, breps = None, None, {}
-        for fa, fb in order:
-            try:
-                res, breps = self._try(a, b, fa, fb)
-                break
-            except jobs.JobError as exc:
-                # wrong-side combinations fail with "no fillet found" OR a kernel
-                # error, depending on the surfaces: keep trying the other sides
-                last = exc
-                continue
+        last, res, breps, again = None, None, {}, []
+        with jobs.attempts():
+            for fa, fb in order:
+                try:
+                    res, breps = self._try(a, b, fa, fb)
+                    break
+                except jobs.JobError as exc:
+                    # wrong-side combinations fail with "no fillet found" OR a kernel
+                    # error, depending on the surfaces: keep trying the other sides
+                    last = exc
+                    if exc.shared:
+                        again.append((fa, fb))
+        if res is None:                 # (those that followed another in its process: once more, each in its own)
+            for fa, fb in again:
+                try:
+                    res, breps = self._try(a, b, fa, fb)
+                    break
+                except jobs.JobError as exc:
+                    last = exc
         if res is None or "fillet" not in breps:
             tried = "all four side combinations" if self.auto_flip else "this side combination"
             size = part_size([a, b])
