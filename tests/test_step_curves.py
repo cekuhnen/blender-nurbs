@@ -1,4 +1,4 @@
-"""STEP export of curve objects: each spline an exact wireframe curve (B-spline,
+"""STEP export and import of curve objects: each spline an exact wireframe curve (B-spline,
 or a trimmed LINE / CIRCLE / ELLIPSE when it is one), per object a
 GEOMETRIC_CURVE_SET in a GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION:
     blender -b --factory-startup --python tests/test_step_curves.py
@@ -200,6 +200,174 @@ sf = StepFile(open(out).read())
 check("operator exports the selected curves with the body", r == {'FINISHED'}
       and len(sf.of_type("GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION")) == 2
       and len(sf.of_type("MANIFOLD_SOLID_BREP")) == 1)
+
+# ---------------------------------------------------------------------------
+# Import: the curves come back as curve objects, exact
+# ---------------------------------------------------------------------------
+from blender_nurbs import step_import as si
+
+
+def exact_points(o, n=4001):
+    """[world points along each spline of o, by exact NURBS evaluation]."""
+    M = np.array(o.matrix_world)
+    out = []
+    for sp in o.data.splines:
+        deg, P, W, U, closed = step_export.spline_nurbs(sp)
+        ts = np.unique(np.r_[np.linspace(U[deg], U[len(P)], n), U[deg:len(P) + 1]])     # kinks at knots
+        Q = np.array([geom.eval_bspline(P, W, U, deg, float(t)) for t in ts])
+        out.append(Q @ M[:3, :3].T + M[:3, 3])
+    return out
+
+
+for analytic in (True, False):
+    step_export.export_step(out, list(objs.values()) + [box], unit="MM", scale=1.0, analytic=analytic)
+    before = set(bpy.data.objects)
+    r = bpy.ops.nproto.import_step(filepath=out)
+    new_objs = [o for o in bpy.data.objects if o not in before]
+    got = {o.name.split(".")[0]: o for o in new_objs if o.type == 'CURVE'}
+    check(f"[import, analytic {analytic}] one curve object per exported curve object, the body too",
+          r == {'FINISHED'} and sorted(got) == sorted(objs) and sum(o.type != 'CURVE' for o in new_objs) == 1,
+          f"{sorted(got)} {[o.name for o in new_objs]}")
+    for name, src in objs.items():
+        o = got.get(name)
+        if o is None:
+            continue
+        X = blender_points(src)
+        size = float(np.linalg.norm(np.ptp(X, axis=0)))
+        Qs = exact_points(o)
+        d = np.min([seg_dist(Q, X) for Q in Qs], axis=0)            # source points on the imported curves
+        back = max(float(seg_dist(X, Q[::40]).max()) for Q in Qs) if len(src.data.splines) == 1 else 0.0
+        check(f"[import, analytic {analytic}] {name}: {len(src.data.splines)} splines, exact",
+              len(o.data.splines) == len(src.data.splines) and d.max() < 1e-6 * size and back < 2e-3 * size,
+              f"{len(o.data.splines)} {d.max():.2e} back {back:.2e}")
+    for o in new_objs:
+        bpy.data.objects.remove(o)
+
+# Centered origin: the curve object sits at its curves' centre, the curves stay put
+out_c = os.path.join(os.path.dirname(out), "circle.step")
+step_export.export_step(out_c, [objs["Circle"]], unit="MM", scale=1.0)
+before = set(bpy.data.objects)
+bpy.ops.nproto.import_step(filepath=out_c, origin='CENTRE')
+new_objs = [o for o in bpy.data.objects if o not in before]
+c_obj = new_objs[0] if len(new_objs) == 1 else None
+if c_obj is not None:
+    Q = exact_points(c_obj)[0]
+    d = float(seg_dist(Q, blender_points(objs["Circle"])).max())
+check("Centered origin: curve object at the circle's centre, the circle where it was",
+      c_obj is not None and np.abs(np.array(c_obj.matrix_world.translation) - [0, 0, 1]).max() < 1e-6 and d < 1e-6,
+      str(c_obj and tuple(c_obj.matrix_world.translation)))
+for o in new_objs:
+    bpy.data.objects.remove(o)
+
+# Curves off: only the body
+before = set(bpy.data.objects)
+bpy.ops.nproto.import_step(filepath=out, curves=False)
+new_objs = [o for o in bpy.data.objects if o not in before]
+check("import with Curves off leaves the curves out", [o.type for o in new_objs] == ['MESH'],
+      str([o.type for o in new_objs]))
+for o in new_objs:
+    bpy.data.objects.remove(o)
+# a file of curves alone imports
+step_export.export_step(out, [objs["Arc"]])
+res, rep = si.read_step(out, 1.0)
+check("curves-only file imports its curves", not res and rep["curves"] == 1 and len(rep["wires"]) == 1, str(rep["curves"]))
+
+# Forms other writers use: point trims against the basis sense, parameter trims
+# on a B-spline, composite curves, unbounded lines, edge-based wireframes and
+# PMI annotation curves (left out)
+hand = """ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION((''),'2;1');
+FILE_NAME('hand.step','',(''),(''),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));
+#2=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));
+#3=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('',''));
+#10=CARTESIAN_POINT('',(0.,0.,0.));
+#11=DIRECTION('',(0.,0.,1.));
+#12=DIRECTION('',(1.,0.,0.));
+#13=AXIS2_PLACEMENT_3D('',#10,#11,#12);
+#14=CIRCLE('',#13,10.);
+#15=CARTESIAN_POINT('',(10.,0.,0.));
+#16=CARTESIAN_POINT('',(0.,10.,0.));
+#17=TRIMMED_CURVE('cw arc',#14,(#15),(#16),.F.,.CARTESIAN.);
+#20=CARTESIAN_POINT('',(0.,0.,5.));
+#21=CARTESIAN_POINT('',(10.,10.,5.));
+#22=CARTESIAN_POINT('',(20.,0.,5.));
+#23=CARTESIAN_POINT('',(30.,10.,5.));
+#24=B_SPLINE_CURVE_WITH_KNOTS('',2,(#20,#21,#22,#23),.UNSPECIFIED.,.F.,.F.,(3,1,3),(0.,1.,2.),.UNSPECIFIED.);
+#25=TRIMMED_CURVE('',#24,(PARAMETER_VALUE(0.5)),(PARAMETER_VALUE(1.5)),.T.,.PARAMETER.);
+#30=CARTESIAN_POINT('',(0.,0.,-5.));
+#31=VECTOR('',#12,1.);
+#32=LINE('',#30,#31);
+#33=TRIMMED_CURVE('',#32,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(20.)),.T.,.PARAMETER.);
+#34=CARTESIAN_POINT('',(20.,10.,-5.));
+#35=CARTESIAN_POINT('',(20.,0.,-5.));
+#36=POLYLINE('',(#34,#35));
+#37=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#33);
+#38=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.F.,#36);
+#39=COMPOSITE_CURVE('',(#37,#38),.F.);
+#40=GEOMETRIC_CURVE_SET('Sketch',(#17,#25,#39,#32,#10));
+#41=GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION('Sketch rep',(#40,#13),#3);
+#50=CARTESIAN_POINT('',(0.,0.,20.));
+#51=CARTESIAN_POINT('',(10.,0.,20.));
+#52=CARTESIAN_POINT('',(10.,10.,20.));
+#53=VERTEX_POINT('',#50);
+#54=VERTEX_POINT('',#51);
+#55=VERTEX_POINT('',#52);
+#56=DIRECTION('',(0.,1.,0.));
+#57=VECTOR('',#56,1.);
+#58=LINE('',#51,#57);
+#59=LINE('',#50,#31);
+#60=EDGE_CURVE('',#53,#54,#59,.T.);
+#61=EDGE_CURVE('',#54,#55,#58,.T.);
+#62=CONNECTED_EDGE_SET('',(#60,#61));
+#63=EDGE_BASED_WIREFRAME_MODEL('Frame',(#62));
+#64=EDGE_BASED_WIREFRAME_SHAPE_REPRESENTATION('',(#63,#13),#3);
+#70=POLYLINE('',(#10,#15));
+#71=GEOMETRIC_CURVE_SET('pmi',(#70));
+#72=ANNOTATION_CURVE_OCCURRENCE('',(),#71);
+ENDSEC;
+END-ISO-10303-21;
+"""
+hp = os.path.join(os.path.dirname(out), "hand.step")
+open(hp, "w").write(hand)
+res, rep = si.read_step(hp, 1.0)
+W = {name: (sps, M) for name, sps, M in rep["wires"]}
+check("hand file: the Sketch set and the Frame wireframe, no PMI curves", sorted(W) == ["Frame", "Sketch"], str(sorted(W)))
+check("hand file: the unbounded line is reported, not imported",
+      any("unbounded LINE" in k for k in rep["reasons"]) and len(W.get("Sketch", ([],))[0]) == 3, str(rep["reasons"]))
+
+
+def spline_pts(sp, n=401):
+    from blender_nurbs import curvejoin
+    return np.vstack([curvejoin.eval_span(s, np.linspace(0, 1, n)) for s, _, _ in sp])
+
+
+if "Sketch" in W:
+    arc, bs, comp = (spline_pts(sp) for sp in W["Sketch"][0])
+    r_ = np.linalg.norm(arc[:, :2], axis=1)
+    ang = np.degrees(np.arctan2(arc[:, 1], arc[:, 0]))
+    check("point-trimmed arc against the circle's sense: clockwise 270 degrees on r 10 mm",
+          np.abs(r_ - 0.010).max() < 1e-12 and np.abs(arc[0] - [0.010, 0, 0]).max() < 1e-12
+          and np.abs(arc[-1] - [0, 0.010, 0]).max() < 1e-12 and (ang < -170).any() and not ((ang > 5) & (ang < 85)).any(),
+          f"{np.abs(r_ - 0.010).max():.1e}")
+    P = [np.array(p) * 0.001 for p in ((0, 0, 5), (10, 10, 5), (20, 0, 5), (30, 10, 5))]
+    Ub = [0, 0, 0, 1, 2, 2, 2]
+    e0, e1 = (geom.eval_bspline(P, None, Ub, 2, t) for t in (0.5, 1.5))
+    mid = geom.eval_bspline(P, None, Ub, 2, 1.0)
+    check("parameter-trimmed B-spline: ends at its parameters 0.5 and 1.5, exact",
+          np.abs(bs[0] - e0).max() < 1e-12 and np.abs(bs[-1] - e1).max() < 1e-12
+          and np.linalg.norm(bs - mid, axis=1).min() < 1e-12)
+    check("composite curve: line then the reversed polyline, one spline",
+          np.abs(comp[0] - [0, 0, -0.005]).max() < 1e-12 and np.abs(comp[-1] - [0.020, 0.010, -0.005]).max() < 1e-12
+          and np.linalg.norm(comp - [0.020, 0, -0.005], axis=1).min() < 1e-12)
+if "Frame" in W:
+    fr = W["Frame"][0]
+    check("edge-based wireframe: its connected edges chained into one spline",
+          len(fr) == 1 and np.abs(spline_pts(fr[0])[-1] - [0.010, 0.010, 0.020]).max() < 1e-12, str(len(fr)))
 
 print("ALL PASS" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)

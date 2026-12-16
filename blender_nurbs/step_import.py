@@ -14,6 +14,12 @@ bodies and turns every ADVANCED_FACE into an exact trimmed NURBS face:
   faces of an edge get the same curve).
 * Faces are trimmed with their 3D edge loops by the kernel, the faces of a
   body are merged and stitched (solids come back as closed bodies).
+* Free curves -- GEOMETRIC_CURVE_SETs and GEOMETRIC_SETs (as in wireframe
+  representations), EDGE_BASED_WIREFRAME_MODELs and curves placed straight
+  in a representation: B-spline, POLYLINE, CIRCLE, ELLIPSE, COMPOSITE_CURVE
+  and TRIMMED_CURVE (trimmed by parameter or point, either sense) become
+  exact NURBS splines of one curve object per set / representation.
+  Curve sets that only annotations (PMI) use are left out.
 
 Units (mm, cm, m, inch, foot...) are converted to Blender units, and
 assembly placements (REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION,
@@ -482,6 +488,169 @@ class Importer:
         self._edge[edge_ref] = spans
         return spans
 
+    # -- free curves (wireframe) -------------------------------------------
+    def _trim(self, sel):
+        """(parameter or None, point or None) of a TRIMMED_CURVE trim select."""
+        par = pt = None
+        for v in sel or []:
+            if isinstance(v, Typed) and v.name == "PARAMETER_VALUE":
+                par = float(v.args[0])
+            elif isinstance(v, Ref):
+                pt = self.sf.point(v) * self.f
+        return par, pt
+
+    def trimmed_spans(self, ref):
+        """Homogeneous Bezier spans of a TRIMMED_CURVE, from trim 1 to trim 2
+        (backwards along the basis when its sense disagrees)."""
+        sf = self.sf
+        a = sf.args(ref)
+        basis, sense = a[1], a[4] != "F"
+        (p1, P1), (p2, P2) = self._trim(a[2]), self._trim(a[3])
+        by_point = str(a[5]) == "CARTESIAN"
+        if (p1 is None or p2 is None) and (P1 is None or P2 is None):
+            raise ValueError("trimmed curve without usable trims")
+        use_par = p1 is not None and p2 is not None and not (by_point and P1 is not None and P2 is not None)
+        bt = sf.type(basis)
+        if bt == "LINE":
+            ba = sf.args(basis)
+            o = sf.point(ba[1]) * self.f
+            va = sf.args(ba[2])
+            d = sf.direction(va[1])
+            if use_par:
+                m = float(va[2]) * self.f
+                s0, s1 = p1 * m, p2 * m
+            else:
+                s0, s1 = float((P1 - o) @ d), float((P2 - o) @ d)
+            if abs(s1 - s0) <= 1e-12 * (1 + abs(s0)):
+                raise ValueError("zero-length trimmed line")
+            return [np.array([[*(o + s0 * d), 1.0], [*(o + s1 * d), 1.0]])]
+        if bt in ("CIRCLE", "ELLIPSE"):
+            ba = sf.args(basis)
+            o, x, y, z = placement(sf, ba[1], self.f)
+            r1 = float(ba[2]) * self.f
+            r2 = float(ba[3]) * self.f if bt == "ELLIPSE" else r1
+            if use_par:
+                a0, a1 = p1 * self.ang, p2 * self.ang
+            else:
+                a0, a1 = (self._ellipse_angle(o, x, y, r1, r2, P) for P in (P1, P2))
+            full = abs(math.remainder(a1 - a0, 2 * math.pi)) <= 1e-9
+            if sense:
+                if full and abs(a1 - a0) < 1e-9:
+                    a1 = a0 + 2 * math.pi
+                while a1 <= a0 - 1e-12 or (a1 <= a0 + 1e-12 and full):
+                    a1 += 2 * math.pi
+                return arc_spans(o, x, y, r1, r2, a0, a1)
+            if full and abs(a1 - a0) < 1e-9:
+                a1 = a0 - 2 * math.pi
+            while a1 >= a0 + 1e-12 or (a1 >= a0 - 1e-12 and full):
+                a1 -= 2 * math.pi
+            return curvejoin._reverse(arc_spans(o, x, y, r1, r2, a1, a0))
+        # B-spline / polyline basis: parameters are its own knots / vertex indices
+        plain = bt in ("B_SPLINE_CURVE_WITH_KNOTS", "POLYLINE") or \
+            (bt == "COMPLEX" and sf.has(basis, "B_SPLINE_CURVE_WITH_KNOTS"))
+        if plain:
+            cs = self.curve_spans(basis)
+        else:
+            sp = self.free_curve(basis)
+            cs, acc = [], 0.0
+            for s in sp:
+                cs.append((s, acc, acc + 1.0))
+                acc += 1.0
+            if P1 is None or P2 is None:
+                raise ValueError(f"parameter trims on a {bt} basis")
+            use_par = False
+        tlo, thi = cs[0][1], cs[-1][2]
+        if use_par:
+            ta, tb = p1, p2
+        else:
+            ta, tb = closest_param(cs, P1), closest_param(cs, P2)
+        ends = _cart(cs[0][0])[0], _cart(cs[-1][0])[-1]
+        size = float(np.ptp(np.vstack([_cart(s) for s, _, _ in cs]), axis=0).max()) + 1e-12
+        closed = np.linalg.norm(ends[0] - ends[1]) <= 1e-7 * size
+        lo, hi = (ta, tb) if sense else (tb, ta)
+        if hi > lo + 1e-12:
+            spans = sub_spans(cs, lo, hi)
+        elif closed:
+            spans = (sub_spans(cs, lo, thi) if lo < thi - 1e-12 else []) + \
+                (sub_spans(cs, tlo, hi) if hi > tlo + 1e-12 else [])
+        else:
+            raise ValueError("trim range not found on its curve")
+        spans = [s for s in spans if len(s)]
+        if not spans:
+            raise ValueError("empty trimmed curve")
+        return spans if sense else curvejoin._reverse(spans)
+
+    def free_curve(self, ref):
+        """Homogeneous Bezier spans of one bounded curve entity (a spline)."""
+        sf = self.sf
+        t = sf.type(ref)
+        if t in ("SURFACE_CURVE", "SEAM_CURVE", "INTERSECTION_CURVE"):
+            return self.free_curve(sf.args(ref)[1])
+        if t == "TRIMMED_CURVE":
+            return self.trimmed_spans(ref)
+        if t == "COMPOSITE_CURVE" or (t == "COMPLEX" and sf.has(ref, "COMPOSITE_CURVE")):
+            segs = sf.args(ref)[1] if t == "COMPOSITE_CURVE" else sf.args(ref, "COMPOSITE_CURVE")[0]
+            out = []
+            for sg in segs:
+                ga = sf.args(sg)
+                sp = self.free_curve(ga[2])
+                out += sp if ga[1] != "F" else curvejoin._reverse(sp)
+            if not out:
+                raise ValueError("empty composite curve")
+            return out
+        if t == "LINE":
+            raise ValueError("unbounded LINE")
+        if t in ("B_SPLINE_CURVE_WITH_KNOTS", "POLYLINE", "CIRCLE", "ELLIPSE") or \
+                (t == "COMPLEX" and sf.has(ref, "B_SPLINE_CURVE_WITH_KNOTS")):
+            return [np.array(s, float) for s, _, _ in self.curve_spans(ref)]
+        raise ValueError(f"unsupported curve {t}")
+
+    def wire_splines(self, ref, depth=0):
+        """[spans] of a free-curve item: a GEOMETRIC_(CURVE_)SET, an
+        EDGE_BASED_WIREFRAME_MODEL or one curve. Points and surfaces are
+        skipped; curves that cannot be read go to self.warnings."""
+        sf = self.sf
+        t = sf.type(ref)
+        out = []
+        if t in ("GEOMETRIC_CURVE_SET", "GEOMETRIC_SET") and depth < 8:
+            for el in sf.args(ref)[1]:
+                et = sf.type(el)
+                if et in ("GEOMETRIC_CURVE_SET", "GEOMETRIC_SET"):
+                    out += self.wire_splines(el, depth + 1)
+                elif _is_curve_type(et) or (et == "COMPLEX" and any(sf.has(el, k) for k in WIRE_CURVE_TYPES)):
+                    out += self.wire_splines(el, depth + 1)       # unsupported ones are reported
+            return out
+        if t == "EDGE_BASED_WIREFRAME_MODEL":
+            for ces in sf.args(ref)[1]:
+                chain = []
+                for e in sf.args(ces)[1]:
+                    try:
+                        if sf.type(e) == "ORIENTED_EDGE":
+                            ea = sf.args(e)
+                            sp = self.edge_spans(ea[3])
+                            sp = sp if ea[4] != "F" else curvejoin._reverse(sp)
+                        else:
+                            sp = self.edge_spans(e)
+                    except Exception as exc:
+                        self.warnings.append(str(exc).split("\n")[0][:60])
+                        continue
+                    sp = [np.array(s, float) for s in sp]
+                    if chain:
+                        a, b = _cart(chain[-1])[-1], _cart(sp[0])[0]
+                        if np.linalg.norm(a - b) <= 1e-9 * (1 + np.linalg.norm(a)):
+                            chain += sp
+                            continue
+                        out.append(chain)
+                    chain = sp
+                if chain:
+                    out.append(chain)
+            return out
+        try:
+            out.append(self.free_curve(ref))
+        except Exception as exc:
+            self.warnings.append(str(exc).split("\n")[0][:60])
+        return out
+
     # -- faces -----------------------------------------------------------
     def face_loops(self, face_ref):
         """[(is_outer, [spans of each oriented edge, in loop order])], seam edge refs."""
@@ -931,7 +1100,16 @@ def _cover(th, seam):
 
 BODY_TYPES = ("MANIFOLD_SOLID_BREP", "BREP_WITH_VOIDS", "SHELL_BASED_SURFACE_MODEL")
 REP_TYPES = ("ADVANCED_BREP_SHAPE_REPRESENTATION", "MANIFOLD_SURFACE_SHAPE_REPRESENTATION", "SHAPE_REPRESENTATION",
-             "FACETED_BREP_SHAPE_REPRESENTATION")
+             "FACETED_BREP_SHAPE_REPRESENTATION", "GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION",
+             "EDGE_BASED_WIREFRAME_SHAPE_REPRESENTATION", "GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION")
+# free curves: sets of curves, wireframe models, and curves placed straight in a representation
+WIRE_SET_TYPES = ("GEOMETRIC_CURVE_SET", "GEOMETRIC_SET", "EDGE_BASED_WIREFRAME_MODEL")
+WIRE_CURVE_TYPES = ("B_SPLINE_CURVE_WITH_KNOTS", "TRIMMED_CURVE", "COMPOSITE_CURVE", "POLYLINE", "CIRCLE", "ELLIPSE")
+
+
+def _is_curve_type(t):
+    """Any curve entity type (a set's points, placements and surfaces are not)."""
+    return t.endswith("_CURVE") or t in WIRE_CURVE_TYPES or t in ("LINE", "PARABOLA", "HYPERBOLA", "PCURVE")
 
 
 def body_faces(sf, ref):
@@ -966,6 +1144,33 @@ def _rep_items(sf, rep):
 
 def scene_bodies(sf):
     """[(body ref, name, 4x4 transform in file units, context ref)]."""
+    return [(it, prod or own or "", M, ctx) for it, own, rname, prod, M, ctx in scene_items(sf, BODY_TYPES)]
+
+
+def scene_wires(sf):
+    """[(free-curve item ref, name, 4x4 transform in file units, context ref)]:
+    curve sets and wireframe models (also ones no representation holds) and
+    curves placed straight in a representation. The name is the item's own,
+    else its representation's, else its product's."""
+    def is_curve(sf, it):
+        t = sf.type(it)
+        return t in WIRE_CURVE_TYPES or (t == "COMPLEX" and sf.has(it, "B_SPLINE_CURVE_WITH_KNOTS"))
+    out = scene_items(sf, WIRE_SET_TYPES, extra=is_curve, loose=False)
+    held = set()
+    for it, *_ in out:                     # sets inside other sets are read with their parent
+        if sf.type(it) in ("GEOMETRIC_CURVE_SET", "GEOMETRIC_SET"):
+            held.update(e for e in sf.args(it)[1] if sf.type(e) in ("GEOMETRIC_CURVE_SET", "GEOMETRIC_SET"))
+    return [(it, own or rname or prod or "", M, ctx) for it, own, rname, prod, M, ctx in out if it not in held]
+
+
+def scene_items(sf, types, extra=None, loose=True):
+    """[(item ref, own name, representation name, product name, 4x4 transform
+    in file units, context ref)] of the items of the given entity types (or
+    for which extra(sf, item) holds) in the file's shape representations,
+    once per assembly placement; items of the given types that no
+    representation holds come last, unplaced -- with loose False only those
+    nothing at all refers to (a curve set drawn by an annotation, PMI, is
+    not a free curve)."""
     reps = {}
     for r in sf.of_type(*REP_TYPES):
         items, ctx = _rep_items(sf, r)
@@ -1072,19 +1277,34 @@ def scene_bodies(sf):
                     return n
         return None
 
+    def rep_name(r):
+        a = sf.args(r)
+        if a is None:
+            e = sf[r]
+            a = e.get("REPRESENTATION") or e.get("SHAPE_REPRESENTATION")
+        return (a[0] if a else None) or None
+
     out, used = [], set()
     for r, (items, ctx) in reps.items():
         for it in items:
-            if sf.type(it) in BODY_TYPES and it not in used:
-                nm = sf.args(it)[0] or name_of(r) or ""
-                nm_prod = name_of(r)
-                for M in paths(r):
-                    out.append((it, nm_prod or nm, M, ctx))
-                used.add(it)
-    # bodies not referenced from any representation
-    for b in sf.of_type(*BODY_TYPES):
+            if it in used or not (sf.type(it) in types or (extra is not None and extra(sf, it))):
+                continue
+            a = sf.args(it)
+            own = a[0] if a and isinstance(a[0], str) else None
+            for M in paths(r):
+                out.append((it, own or None, rep_name(r), name_of(r), M, ctx))
+            used.add(it)
+    # items not referenced from any representation
+    referenced = None
+    for b in sf.of_type(*types):
         if b not in used:
-            out.append((b, sf.args(b)[0] or "", np.eye(4), None))
+            if not loose:
+                if referenced is None:
+                    referenced = {int(m) for raw in sf.raw.values() for m in re.findall(r"#(\d+)", raw)}
+                if b in referenced:
+                    continue
+            a = sf.args(b)
+            out.append((b, (a[0] if a and isinstance(a[0], str) else None) or None, None, None, np.eye(4), None))
     return out
 
 
@@ -1109,9 +1329,12 @@ def _append(sm, ext, dst, src):
                            "restart Blender to load the updated kernel, then import again")
 
 
-def read_step(path, scale=1.0, stitch=True, progress=None):
+def read_step(path, scale=1.0, stitch=True, progress=None, curves=True):
     """Import a STEP file. Returns ([(name, brep, 4x4 matrix in Blender units, info)], report).
-    scale = Blender units per metre."""
+    scale = Blender units per metre. With curves, the free curves (curve
+    sets, wireframes) are in report["wires"]: [(name, [spline spans], 4x4
+    matrix in Blender units)], each spline a list of (homogeneous Bezier
+    span, t0, t1) in the item's own frame."""
     from .kernel import load
     sm = load()
     if sm is None:
@@ -1122,10 +1345,12 @@ def read_step(path, scale=1.0, stitch=True, progress=None):
     t_start = time.time()
     sf = StepFile(text)
     bodies = scene_bodies(sf)
-    if not bodies:
-        raise ValueError("no B-rep bodies in this file (only B-rep solids and surface models are read)")
+    wires = scene_wires(sf) if curves else []
+    if not bodies and not wires:
+        raise ValueError("no B-rep bodies or curves in this file (B-rep solids, surface models and "
+                         "free curves are read)")
     results = []
-    report = {"bodies": 0, "faces": 0, "failed": 0, "solids": 0, "reasons": {}}
+    report = {"bodies": 0, "faces": 0, "failed": 0, "solids": 0, "reasons": {}, "curves": 0, "wires": []}
     cache = {}
     total = sum(len(body_faces(sf, b)[0]) for b, _, _, _ in bodies)
     done = 0
@@ -1191,6 +1416,30 @@ def read_step(path, scale=1.0, stitch=True, progress=None):
                         {"faces": nok, "failed": nfail, "solid": closed}))
         report["bodies"] += 1
         report["solids"] += int(closed)
+    # free curves, grouped per name and placement
+    groups, wcache = {}, {}
+    for item, name, M, ctx in wires:
+        Lf, Af = length_factor(sf, ctx) if ctx is not None else (0.001, 1.0)
+        f = Lf * scale
+        key = (item, f)
+        if key not in wcache:
+            imp = Importer(sf, f, Af)
+            splines = imp.wire_splines(item)
+            for why in imp.warnings:
+                why = "curve: " + why
+                report["reasons"][why] = report["reasons"].get(why, 0) + 1
+            wcache[key] = [[(np.asarray(s, float), 0.0, 1.0) for s in sp] for sp in splines if sp]
+        splines = wcache[key]
+        if not splines:
+            continue
+        Mb = np.array(M, float)
+        Mb[:3, 3] *= f
+        g = groups.setdefault((name or os.path.splitext(os.path.basename(path))[0] + " Curves", Mb.tobytes()),
+                              (Mb, []))
+        g[1].extend(splines)
+    for (name, _), (Mb, splines) in groups.items():
+        report["wires"].append((name, splines, Mb))
+        report["curves"] += len(splines)
     report["seconds"] = time.time() - t_start
     return results, report
 
@@ -1216,19 +1465,39 @@ def _body_centre(brep):
     return bb.mean(axis=0)
 
 
-def import_into_scene(context, path, stitch=True, extra_scale=1.0, placement='ORIGINAL', origin='KEEP'):
+def _curve_object(coll, name, splines, M, placement, origin):
+    """Curve object of the free curves (spans in their item's frame): with
+    ORIGINAL the assembly placement goes into the CVs (or, with CENTRE, the
+    object sits at the curves' centre)."""
+    from .iges_import import _xform_spans, make_curve_object
+    if placement == 'ORIGINAL':
+        splines = [_xform_spans(sp, M) for sp in splines]
+    T = np.eye(4)
+    if origin == 'CENTRE':
+        P = np.vstack([curvejoin.eval_span(s, np.linspace(0, 1, 9)) for sp in splines for s, _, _ in sp])
+        c = 0.5 * (P.min(axis=0) + P.max(axis=0))
+        T[:3, 3] = c
+        splines = [_xform_spans(sp, np.linalg.inv(T)) for sp in splines]
+    obj = make_curve_object(coll, name, splines)
+    obj.matrix_world = Matrix([list(r) for r in T])
+    return obj
+
+
+def import_into_scene(context, path, stitch=True, extra_scale=1.0, placement='ORIGINAL', origin='KEEP',
+                      curves=True):
     """placement ORIGINAL: bodies keep their place in space; WORLD: every body
     is moved to the world origin (no assembly transform).
     origin KEEP: a body's origin is the world origin (with ORIGINAL the
     assembly placement goes into the geometry); CENTRE: it moves to the
     centre of the body's bounding box. With WORLD + CENTRE each body ends
-    up centred on the world origin."""
+    up centred on the world origin. curves: the file's free curves become
+    curve objects too (placed the same way)."""
     sc = (context.scene.unit_settings.scale_length or 1.0)
     wm = context.window_manager
     wm.progress_begin(0, 100)
     try:
         res, rep = read_step(path, extra_scale / sc, stitch,
-                             progress=lambda d, t: wm.progress_update(int(100 * d / max(t, 1))))
+                             progress=lambda d, t: wm.progress_update(int(100 * d / max(t, 1))), curves=curves)
     finally:
         wm.progress_end()
     stem = os.path.splitext(os.path.basename(path))[0]
@@ -1271,11 +1540,15 @@ def import_into_scene(context, path, stitch=True, extra_scale=1.0, placement='OR
         store.set_geometry_text(obj, texts[key], context, keep_untrimmed=False)
         obj["nproto_step_source"] = os.path.basename(path)
         objs.append(obj)
+    for name, splines, M in rep.get("wires", []):
+        obj = _curve_object(coll, name, splines, M, placement, origin)
+        obj["nproto_step_source"] = os.path.basename(path)
+        objs.append(obj)
     return objs, rep
 
 
 class NPROTO_OT_import_step(bpy.types.Operator, ImportHelper):
-    """Import B-rep solids and surfaces from a STEP file (AP203 / AP214 / AP242) as exact trimmed NURBS"""
+    """Import B-rep solids, surfaces and curves from a STEP file (AP203 / AP214 / AP242) as exact trimmed NURBS"""
     bl_idname = "nproto.import_step"
     bl_label = "Import STEP"
     bl_options = {'REGISTER', 'UNDO', 'PRESET'}
@@ -1284,6 +1557,8 @@ class NPROTO_OT_import_step(bpy.types.Operator, ImportHelper):
     filter_glob: StringProperty(default="*.step;*.stp;*.STEP;*.STP", options={'HIDDEN'})
     stitch: BoolProperty(name="Stitch Faces", default=True,
                          description="Sew the faces of each body together (solids come back closed)")
+    curves: BoolProperty(name="Curves", default=True,
+                         description="Also import free curves (curve sets, wireframes) as curve objects")
     extra_scale: FloatProperty(name="Scale", default=1.0, min=1e-6, soft_max=1000.0,
                                description="Extra scale on top of the file's own units")
 
@@ -1301,6 +1576,7 @@ class NPROTO_OT_import_step(bpy.types.Operator, ImportHelper):
         lay.use_property_split = True
         lay.use_property_decorate = False
         lay.prop(self, "stitch")
+        lay.prop(self, "curves")
         lay.prop(self, "extra_scale")
         lay.prop(self, "placement")
         lay.prop(self, "origin")
@@ -1310,7 +1586,7 @@ class NPROTO_OT_import_step(bpy.types.Operator, ImportHelper):
             bpy.ops.object.mode_set(mode='OBJECT')
         try:
             objs, rep = import_into_scene(context, self.filepath, self.stitch, self.extra_scale,
-                                          self.placement, self.origin)
+                                          self.placement, self.origin, self.curves)
         except Exception as exc:
             self.report({'ERROR'}, f"STEP import failed: {exc}")
             return {'CANCELLED'}
@@ -1320,8 +1596,14 @@ class NPROTO_OT_import_step(bpy.types.Operator, ImportHelper):
             o.select_set(True)
         if objs:
             context.view_layer.objects.active = objs[-1]
-        msg = (f"Imported {rep['bodies']} bodies, {rep['faces']} faces ({rep['solids']} closed solids) "
-               f"in {rep['seconds']:.1f}s")
+        msg = (f"Imported {rep['bodies']} bodies, {rep['faces']} faces ({rep['solids']} closed solids)"
+               + (f", {rep['curves']} curves" if rep.get("curves") else "") + f" in {rep['seconds']:.1f}s")
+        bad_curves = sum(v for k, v in rep.get("reasons", {}).items() if k.startswith("curve: "))
+        if bad_curves:
+            msg += f" -- {bad_curves} curves could not be read"
+            if not rep["failed"]:
+                self.report({'WARNING'}, msg)
+                return {'FINISHED'}
         if rep["failed"]:
             top = sorted(rep["reasons"].items(), key=lambda kv: -kv[1])[:3]
             msg += f" -- {rep['failed']} faces could not be built: " + "; ".join(f"{k} ({v})" for k, v in top)

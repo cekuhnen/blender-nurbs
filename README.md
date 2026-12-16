@@ -149,7 +149,8 @@ everything built from it rebuilds.
 Exchange exact geometry with your CAD app: **File → Import / Export → STEP (.step)**.
 
 - **Import:** AP203, AP214 and AP242 solids and surface models, as exact trimmed NURBS,
-  with units and assembly placements converted
+  and free curves (sketches, wireframes) as exact curve objects, with units and assembly
+  placements converted
 - **Export:** AP214 with exact B-spline surfaces and full B-rep topology; true planes,
   cylinders, cones, spheres, tori, revolutions, extrusions, offsets, circles, ellipses and lines as STEP's own analytic entities; closed bodies as solids;
   curve objects as exact wireframe curves; in mm, cm or m
