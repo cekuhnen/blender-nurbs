@@ -109,7 +109,9 @@ def ask(self, *args, **kw):
     return ask0(self, *args, **kw)
 jobs._Server.ask = ask
 sheet = prim("PLANE", (12, 0, 0))
-flip = lambda **kw: jobs.run("flip", {"target": (sheet[store.PROP_BREP], jobs.xform(sheet))}, ["result"], **kw)
+def flip(**kw):
+    jobs.forget()                     # (the same job again: run it, don't remember it)
+    return jobs.run("flip", {"target": (sheet[store.PROP_BREP], jobs.xform(sheet))}, ["result"], **kw)
 jobs.warm()
 ready = [s.proc.pid for s in jobs._spares]
 jobs.warm()

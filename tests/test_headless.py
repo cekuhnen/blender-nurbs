@@ -10186,6 +10186,7 @@ try:
     jobs._ask_server = _lvk_fail
     _lvk_res, _lvk_out = jobs.run("flip", _lvk_tgt, ["result"])
     jobs._ask_server = _lvk_slow
+    jobs.forget()                     # (or the result just made is taken)
     try:
         jobs.run("flip", _lvk_tgt, ["result"])
         _lvk_to = False
