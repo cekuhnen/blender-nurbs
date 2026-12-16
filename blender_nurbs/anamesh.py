@@ -33,6 +33,9 @@ MAX_STEPS = 4000          # per knot span (a safety cap)
 MAX_FACE_VERTS = 2000000  # per face: beyond this the tolerances are relaxed
 COARSE_ANGLE = 10.0       # the kernel's tessellation of a trimmed face, before the split
 MAX_SPLIT = 16            # most pieces per triangle edge
+TIGHT_ANGLE, TIGHT_CHORD = 0.7, 0.35 # display_mesh: a cell keeps the tolerances along its sides, its diagonal is
+                                     # off by both; with these it is as close as the kernel's mesh is
+SAME_NORMAL = math.cos(math.radians(1.0))  # display_mesh: vertices at one place closer than this are one
 MAX_EDGE_REL = 1.0 / 30.0  # longest triangle edge, relative to the body's size (as the kernel's mesh had)
 
 
@@ -89,16 +92,31 @@ def _turning(d):
     return np.where(defined, np.arccos(cos), 0.0)
 
 
-def _steps(ends, n, bend, speed, tang, angle_rad, chord_abs, edge_abs, probe=8):
+def _without_folds(turn, ends, folds, probe=8):
+    """_turning's angles with the jump at a fold (a C0 knot) taken out: the
+    last step before one ends on the other side's normal, and that turn is not
+    the surface bending. A smooth C0 knot (a circle's) keeps its angle."""
+    if not folds:
+        return turn
+    turn = turn.copy()
+    for s, x in enumerate(ends[1:]):
+        if min(abs(x - k) for k in folds) <= 1e-12 * (ends[-1] - ends[0]):
+            i = (s + 1) * probe - 1
+            turn[i] = np.minimum(turn[i], 2.0 * turn[i - 1] + 0.01)
+    return turn
+
+
+def _steps(ends, n, bend, speed, tang, angle_rad, chord_abs, edge_abs, probe=8, folds=()):
     """Parameters along one direction (axis 0 of the probe arrays): every span
     [ends[i], ends[i + 1]] split into equal steps, as many as its normals turn
     by (angle_rad each, the most of any probe row) -- and the iso curves along
     the face's two borders turn by (tang: their unit tangents; the outline
     then follows a curved edge as the display mesh's does) --, its sag allows
     (chord_abs) and its length needs (edge_abs: no triangle edge longer; 0 =
-    no limit)."""
-    turn = _turning(n)                                       # (len(ts) - 1, rows)
-    rim = _turning(tang[:, [0, -1]])                         # (len(ts) - 1, 2)
+    no limit). folds: the C0 knots, whose jump in the normals is no bending
+    (none given: it counts, and the span before a fold gets finer)."""
+    turn = _without_folds(_turning(n), ends, folds, probe)   # (len(ts) - 1, rows)
+    rim = _without_folds(_turning(tang[:, [0, -1]]), ends, folds, probe)      # (len(ts) - 1, 2)
     out = []
     for s in range(len(ends) - 1):
         a, b = ends[s], ends[s + 1]
@@ -153,10 +171,86 @@ def _fix_poles(E, uu, vv, D, nrm, ln):
     return nrm
 
 
-def grid_mesh(E, angle_deg, chord_abs, curv=False, edge_abs=0.0):
+def _rim_cuts(ts, ends, tang, rim_rad, folds=(), probe=8):
+    """Into how many equal parts each step of ts is cut along a border whose
+    unit tangents on _probe's samples are tang, for at most rim_rad each."""
+    tp = np.concatenate([np.linspace(a, b, probe + 1)[:-1] for a, b in zip(ends[:-1], ends[1:])] + [ends[-1:]])
+    turned = np.interp(ts, tp, np.r_[0.0, np.cumsum(_without_folds(_turning(tang), ends, folds, probe))])
+    return np.maximum(np.ceil(np.diff(turned) / rim_rad - 1e-9), 1).astype(int)
+
+
+def _fan_rims(T, mu, mv, us, vs, cuts):
+    """The grid's triangles with their border edges cut finer: cuts {(direction
+    along the border, 0 or 1 end): parts per step}. Returns (T, the new
+    vertices' (u, v)), those numbered from mu * mv on. Each border triangle
+    becomes a fan from its corner inside; none has two border edges (the
+    diagonal of a corner cell is turned to run through the corner)."""
+    for i, j, a, b, c, d in ((i, j, i * mv + j, (i + 1) * mv + j, (i + 1) * mv + j + 1, i * mv + j + 1)
+                             for i in (0, mu - 2) for j in (0, mv - 2)):
+        n = (mu - 1) * (mv - 1)
+        k = i * (mv - 1) + j
+        if (i == 0) == (j == 0):
+            T[k], T[n + k] = (a, b, c), (a, c, d)
+        else:
+            T[k], T[n + k] = (a, b, d), (b, c, d)
+    new, fans, gone, base = [], [], [], mu * mv
+    cells = (mu - 1) * (mv - 1)
+    for (along, end), parts in cuts.items():
+        m = np.nonzero(parts > 1)[0]
+        if not len(m):
+            continue
+        if along == 0:                                   # v = const: from (i, j) to (i + 1, j)
+            j = (mv - 1) * end
+            A, B, ts, other = m * mv + j, (m + 1) * mv + j, us, vs[j]
+            cell = m * (mv - 1) + (mv - 2) * end
+        else:
+            i = (mu - 1) * end
+            A, B, ts, other = i * mv + m, i * mv + m + 1, vs, us[i]
+            cell = (mu - 2) * end * (mv - 1) + m
+        for s, a, b, c in zip(m.tolist(), A.tolist(), B.tolist(), cell.tolist()):
+            k = next(q for q in (c, cells + c) if a in T[q] and b in T[q])
+            t = T[k].tolist()
+            o = t.index(next(x for x in t if x != a and x != b))
+            o, x, y = t[o], t[(o + 1) % 3], t[(o + 2) % 3]      # (o, x, y): the triangle's own turn kept
+            w = np.linspace(ts[s], ts[s + 1], parts[s] + 1)[1:-1]
+            new += [(float(q), other) if along == 0 else (other, float(q)) for q in w]
+            row = [a] + list(range(base, base + len(w))) + [b]
+            base += len(w)
+            if x != a:
+                row.reverse()
+            fans += [(o, p_, q_) for p_, q_ in zip(row[:-1], row[1:])]
+            gone.append(k)
+    if not new:
+        return T, np.zeros((0, 2))
+    keep = np.ones(len(T), bool)
+    keep[gone] = False
+    return np.vstack([T[keep], np.array(fans, T.dtype)]), np.array(new, float)
+
+
+def _flat_pieces(n, eu, ev, cu, cv, probe=8):
+    """Whether every piece between the C0 knots is flat (n: _probe's normals; each piece's own samples run
+    from its first to before its last)."""
+    iu, iv = ([int(np.argmin(np.abs(e - x))) * probe for x in c] for e, c in ((eu, cu), (ev, cv)))
+    for a0, a1 in zip(iu[:-1], iu[1:]):
+        for b0, b1 in zip(iv[:-1], iv[1:]):
+            m = n[a0:a1, b0:b1].reshape(-1, 3)
+            m = m[np.einsum("ij,ij->i", m, m) > 0.5]
+            if len(m) and float((m @ m[0]).min()) <= 1.0 - 1e-12:
+                return False
+    return True
+
+
+def _two_steps(t):
+    return t if len(t) > 2 else np.array([t[0], 0.5 * (t[0] + t[-1]), t[-1]])
+
+
+def grid_mesh(E, angle_deg, chord_abs, curv=False, edge_abs=0.0, rim_deg=0.0):
     """(P, N, T, uv, D) of an untrimmed surface, P / N / uv per vertex; D: the
     evaluation dict on the vertices (second derivatives when curv). edge_abs:
-    longest triangle edge (not on a flat surface, whose normals are all one)."""
+    longest triangle edge (not on a flat surface, whose normals are all one).
+    rim_deg: most the surface's own borders turn per edge (0: as the inside);
+    only the triangles along them get finer, and not along a closed
+    surface's seam, where both sides have the same points anyway."""
     (u0, u1), (v0, v1) = E.u_domain, E.v_domain
     ang = math.radians(angle_deg)
     cu = [u0] + _c0_knots(E.U, E.p, u0, u1) + [u1]
@@ -166,26 +260,41 @@ def grid_mesh(E, angle_deg, chord_abs, curv=False, edge_abs=0.0):
     ref = n.reshape(-1, 3)[np.argmax(np.einsum("ij,ij->i", n.reshape(-1, 3), n.reshape(-1, 3)))]
     if float(np.einsum("ijk,k->ij", n, ref)[np.einsum("ijk,ijk->ij", n, n) > 0.5].min()) > 1.0 - 1e-12:
         edge_abs = 0.0                                       # flat: two triangles shade it exactly
+    fu, fv = (cu[1:-1], cv[1:-1]) if rim_deg else ((), ())
+    if edge_abs and (fu or fv) and _flat_pieces(n, eu, ev, cu, cv):
+        edge_abs = 0.0
     f = 1.0
     while True:
-        us_all = _steps(eu, n, bu, su, du, ang * f, chord_abs * f * f, edge_abs * f)
+        us_all = _steps(eu, n, bu, su, du, ang * f, chord_abs * f * f, edge_abs * f, folds=fu)
         vs_all = _steps(ev, n.transpose(1, 0, 2), bv.T, sv.T, dv.transpose(1, 0, 2), ang * f, chord_abs * f * f,
-                        edge_abs * f)
+                        edge_abs * f, folds=fv)
         if len(us_all) * len(vs_all) <= MAX_FACE_VERTS:
             break
         f *= 1.25 * math.sqrt(len(us_all) * len(vs_all) / MAX_FACE_VERTS)
+    rims = {}                                                # (direction along it, 0 / 1 end) -> its tangents
+    if rim_deg:
+        t = np.linspace(0.0, 1.0, 9)
+        tu, tv = u0 + (u1 - u0) * t, v0 + (v1 - v0) * t
+        R = E.grid(tu, tv, 0)[0, 0]
+        near = 1e-7 * (float(np.ptp(R.reshape(-1, 3), axis=0).max()) or 1.0)
+        if np.abs(R[:, 0] - R[:, -1]).max() > near:
+            rims[0, 0], rims[0, 1] = du[:, 0], du[:, -1]
+        if np.abs(R[0] - R[-1]).max() > near:
+            rims[1, 0], rims[1, 1] = dv[0], dv[-1]
     Ps, Ns, Ts, UVs, Ds, base = [], [], [], [], [], 0
     nd = 2 if curv else 1
     hu, hv = 1e-11 * (u1 - u0), 1e-11 * (v1 - v0)
     for a0, a1 in zip(cu[:-1], cu[1:]):
         us = us_all[(us_all >= a0 - hu) & (us_all <= a1 + hu)].copy()
         us = np.unique(np.r_[a0, us, a1])
+        us = _two_steps(us) if rims else us
         ue = us.copy()
         ue[-1] = a1 - (hu if a1 < u1 else 0.0)       # the piece's own side of a crease
         ue[0] = a0 + (hu if a0 > u0 else 0.0)
         for b0, b1 in zip(cv[:-1], cv[1:]):
             vs = vs_all[(vs_all >= b0 - hv) & (vs_all <= b1 + hv)].copy()
             vs = np.unique(np.r_[b0, vs, b1])
+            vs = _two_steps(vs) if rims else vs
             ve = vs.copy()
             ve[-1] = b1 - (hv if b1 < v1 else 0.0)
             ve[0] = b0 + (hv if b0 > v0 else 0.0)
@@ -196,14 +305,65 @@ def grid_mesh(E, angle_deg, chord_abs, curv=False, edge_abs=0.0):
             n, ln = n.reshape(-1, 3), ln.ravel()
             uu, vv = np.repeat(ue, mv), np.tile(ve, mu)
             n = _fix_poles(E, uu, vv, D, n, ln)
+            T, uv = _grid_tris(mu, mv, P), np.stack([uu, vv], 1)
+            D = {k: x.reshape(-1, 3) for k, x in D.items()}
+            cuts = {(al, end): _rim_cuts(us if al == 0 else vs, eu if al == 0 else ev, tang,
+                                         math.radians(rim_deg) * f, fu if al == 0 else fv)
+                    for (al, end), tang in rims.items()
+                    if ((b0, b1)[end] == (v0, v1)[end] if al == 0 else (a0, a1)[end] == (u0, u1)[end])}
+            if cuts:
+                T, more = _fan_rims(T, mu, mv, ue, ve, cuts)
+                if len(more):
+                    D2 = E.at(more[:, 0], more[:, 1], nd)
+                    n2, l2 = surfeval.normals(D2)
+                    n2 = _fix_poles(E, more[:, 0], more[:, 1], D2, n2, l2)
+                    P, n, uv = np.vstack([P, D2[0, 0]]), np.vstack([n, n2]), np.vstack([uv, more])
+                    D = {k: np.vstack([x, D2[k]]) for k, x in D.items()}
             Ps.append(P)
             Ns.append(n)
-            Ts.append(_grid_tris(mu, mv, P) + base)
-            UVs.append(np.stack([uu, vv], 1))
-            Ds.append({k: x.reshape(-1, 3) for k, x in D.items()})
+            Ts.append(T + base)
+            UVs.append(uv)
+            Ds.append(D)
             base += len(P)
     D = {k: np.vstack([d[k] for d in Ds]) for k in Ds[0]}
     return np.vstack(Ps), np.vstack(Ns), np.vstack(Ts), np.vstack(UVs), D
+
+
+def display_mesh(face, angle_deg, chord_abs, edge_abs, rim_deg):
+    """(P, N, T) of an untrimmed face for the viewport: grid_mesh with the
+    vertices joined along a closed surface's seam, at its poles and along C0
+    knot lines -- wherever both sides have the same normal (a crease keeps
+    its own vertices on either side, so it shades sharp)."""
+    E = surfeval.Surf(face.surface())
+    P, N, T, uv, _ = grid_mesh(E, TIGHT_ANGLE * angle_deg, TIGHT_CHORD * chord_abs, edge_abs=edge_abs,
+                               rim_deg=rim_deg)
+    if not np.isfinite(P).all() or not np.isfinite(N).all():
+        raise ValueError("the surface has points or normals that are not numbers")
+    i = int(np.argmin(np.abs(uv - 0.5 * (uv.min(axis=0) + uv.max(axis=0))).sum(axis=1)))
+    if N[i] @ np.array(face.outward_normal_at_uv(float(uv[i, 0]), float(uv[i, 1])), float) < 0:
+        N = -N
+    a, b, c = P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]
+    if np.einsum("ij,ij->i", np.cross(b - a, c - a), N[T].sum(axis=1)).sum() < 0:
+        T = T[:, ::-1]
+    (u0, u1), (v0, v1) = E.u_domain, E.v_domain
+    hu, hv = 1e-9 * (u1 - u0), 1e-9 * (v1 - v0)
+    lines = np.zeros(len(P), bool)
+    for x in [u0, u1] + _c0_knots(E.U, E.p, u0, u1):
+        lines |= np.abs(uv[:, 0] - x) <= hu
+    for x in [v0, v1] + _c0_knots(E.V, E.q, v0, v1):
+        lines |= np.abs(uv[:, 1] - x) <= hv
+    L = np.nonzero(lines)[0]
+    h = 1e-7 * (float(np.ptp(P, axis=0).max()) or 1.0)
+    key = np.round(P[L] / h + 0.2718).astype(np.int64)       # (off the round numbers, where a tie would be)
+    _, first, inv = np.unique(key, axis=0, return_index=True, return_inverse=True)
+    to = L[first][inv.ravel()]
+    same = np.einsum("ij,ij->i", N[L], N[to]) > SAME_NORMAL
+    m = np.arange(len(P))
+    m[L[same]] = to[same]
+    T = m[T]
+    T = T[(T[:, 0] != T[:, 1]) & (T[:, 1] != T[:, 2]) & (T[:, 2] != T[:, 0])]
+    used, T = np.unique(T, return_inverse=True)
+    return P[used], N[used], T.reshape(-1, 3)
 
 
 def is_untrimmed(face, E, size):

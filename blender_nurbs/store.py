@@ -13,6 +13,7 @@ import math
 import random
 import os
 import tempfile
+import time
 
 import bpy
 import numpy as np
@@ -377,14 +378,18 @@ def _crease_pieces(surf, angle_deg, v_rows=None):
 LAST_RAW = [0]     # triangles the kernel gave the last _tessellate (facetex: which face each one is on)
 
 
-def _tessellate(brep, chord, angle, edge_angle=None, max_edge_rel=1.0 / 30.0, natural=False, diag=None):
+def _tessellate(brep, chord, angle, edge_angle=None, max_edge_rel=1.0 / 30.0, natural=False, diag=None,
+                grid=False):
     """edge_angle: separate (finer) angle tolerance for the edges. Neighbouring
     objects are tessellated independently; along a shared curved edge each
     mesh's chords cut inside the curve, leaving slits between the meshes. Fine
     edge sampling keeps those slits sub-pixel without densifying the faces.
     natural: the brep is one untrimmed face -- a surface with folds is then
     tessellated piece by piece (_crease_pieces). diag: size the relative
-    tolerances refer to (default: the brep's own)."""
+    tolerances refer to (default: the brep's own). grid: a natural brep may
+    be meshed from its control points instead of by the kernel, several
+    times quicker (anamesh.display_mesh; its triangles are the surface's
+    grid cells, the same tolerances hold)."""
     if diag is None:
         bb = brep.bounding_box()
         try:
@@ -392,6 +397,15 @@ def _tessellate(brep, chord, angle, edge_angle=None, max_edge_rel=1.0 / 30.0, na
             diag = float(np.linalg.norm(hi - lo)) or 1.0
         except Exception:  # bbox format differs: fall back to absolute
             diag = 1.0
+    if natural and grid and brep.face_count() == 1:
+        try:
+            from .anamesh import display_mesh
+            p_, n_, t_ = display_mesh(brep.faces()[0], angle, chord * diag, max_edge_rel * diag, edge_angle or angle)
+            LAST_RAW[0] = len(t_)
+            return p_.astype(np.float32), n_.astype(np.float32), t_
+        except Exception as exc:
+            if "B-spline" not in str(exc):           # (a surface of another kind has no control points to mesh from)
+                print("NURBS: grid mesh skipped:", exc)
     if natural and brep.face_count() == 1:
         pieces = _crease_pieces(brep.faces()[0].surface(), angle)
         if pieces:
@@ -1153,10 +1167,8 @@ MESH_SOURCES = []   # f(obj, brep, chord, angle, max_edge) -> (points, normals, 
                     # without the kernel's tessellation (subd_brep: a SubD body straight from its nets)
 
 
-def _write_quick_mesh(obj, pts, nrm, tris):
-    """A mesh from arrays (no per-corner crease normals: the source gives each face its own vertices)."""
-    me = obj.data
-    me.clear_geometry()
+def _fill_mesh(me, pts, tris):
+    """Points and triangles into an empty mesh, as arrays (from_pydata takes lists, several times slower)."""
     me.vertices.add(len(pts))
     me.vertices.foreach_set("co", np.ascontiguousarray(pts, np.float32).ravel())
     me.loops.add(3 * len(tris))
@@ -1164,6 +1176,13 @@ def _write_quick_mesh(obj, pts, nrm, tris):
     me.polygons.add(len(tris))
     me.polygons.foreach_set("loop_start", np.arange(0, 3 * len(tris), 3, dtype=np.int32))
     me.update(calc_edges=True)
+
+
+def _write_quick_mesh(obj, pts, nrm, tris):
+    """A mesh from arrays (no per-corner crease normals: the source gives each face its own vertices)."""
+    me = obj.data
+    me.clear_geometry()
+    _fill_mesh(me, pts, tris)
     try:
         me.shade_smooth()
         me.normals_split_custom_set_from_vertices(np.asarray(nrm, np.float32).tolist())
@@ -1183,7 +1202,31 @@ def write_preview(obj, mesh, disp):
     set_waits(obj, W_STALE | W_PREVIEW)
 
 
-def write_mesh(obj, brep, context=None):
+COARSE_FIRST = [True]   # a command on a body of several faces shows a coarse mesh at once, the exact one follows
+COARSE_OVER = 0.06      # ... when the exact one takes longer than this (s)
+COARSE_QUICK = 0.005    # ... or, not known yet, when the coarse one took longer than this: the exact one takes
+                        # three to nine times as long
+_exact_cost = {}        # object session_uid -> (faces, s its last exact mesh took)
+
+
+def _timers():
+    return not bpy.app.background       # (no timers run in a background Blender: a script reads the mesh right away)
+
+
+def _coarse_first(obj, brep):
+    """Show a coarse mesh now and write the exact one once things settle (history)? True, False, or None: it
+    isn't known how long the exact one takes. Not in history's own passes, which know what they want."""
+    if not COARSE_FIRST[0] or not _timers() or brep.face_count() < 2:
+        return False
+    from . import history
+    if history._busy:
+        return False
+    n, took = _exact_cost.get(obj.session_uid, (0, 0.0))
+    return took > COARSE_OVER if n == brep.face_count() else None
+
+
+def write_mesh(obj, brep, context=None, exact=False):
+    """obj's mesh from its B-rep. exact: at once, whatever it takes (see _coarse_first)."""
     set_waits(obj, W_PREVIEW | W_DRAFT, False)
     chord, angle = tess_settings(context)
     edge_angle, max_edge = edge_angle_setting(context), max_edge_setting(context)
@@ -1198,9 +1241,32 @@ def write_mesh(obj, brep, context=None):
                 _write_quick_mesh(obj, *quick)
                 QUICK[obj.session_uid] = obj.get(PROP_REV)
                 return
-    if DRAFT[0]:                    # a live drag: half the triangles (27 -> 15 ms), exact once it settles
+    first = False if DRAFT[0] or exact else _coarse_first(obj, brep)
+    if first is not False:
+        t0 = time.perf_counter()
+        _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, True)
+        if first or time.perf_counter() - t0 > COARSE_QUICK:
+            from . import history
+            history.drafted(obj)
+            return
+    t0 = time.perf_counter()
+    _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, DRAFT[0])
+    if not DRAFT[0]:
+        _exact_cost[obj.session_uid] = (brep.face_count(), time.perf_counter() - t0)
+
+
+def _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, draft):
+    """draft: a coarser mesh, for a live edit or until the exact one is written."""
+    if draft and brep.face_count() > 1:
+        # a quarter of the time: most triangles come from the angles and the edge length limit. Not from the
+        # chord height, and a coarser one lets the mesher cut across bends (1 % of the size off a bent sheet);
+        # without any length limit it steps right over a fold inside a face (a turned profile with a corner)
+        angle, edge_angle, max_edge = (max(angle, min(2.0 * angle, 10.0)),
+                                       max(edge_angle, min(2.5 * edge_angle, 5.0)), 4.0 * max_edge)
+    elif draft:                     # half the triangles (27 -> 15 ms)
         chord, angle, edge_angle, max_edge = 2.0 * chord, 1.5 * angle, 1.5 * edge_angle, 2.0 * max_edge
-    pts, nrm, tris = _tessellate(brep, chord, angle, edge_angle, max_edge, natural=is_natural(obj))
+    pts, nrm, tris = _tessellate(brep, chord, angle, edge_angle, max_edge, natural=is_natural(obj),
+                                 grid="nproto_tex" not in obj.keys())
     me = obj.data
     me.clear_geometry()
     faces = tris.tolist() if isinstance(tris, np.ndarray) else [list(map(int, t)) for t in tris]
@@ -1210,12 +1276,21 @@ def write_mesh(obj, brep, context=None):
     # a face using one vertex twice (the kernel's mesh of a closed seam can have
     # them) is not kept by Blender: drop it here so the per-corner normals
     # below count the same corners as the mesh
-    faces = [f for f in faces if len(set(f)) == len(f)]
-    me.from_pydata(pts.tolist(), [], faces)
-    me.update()
+    n_own = LAST_RAW[0]
+    if isinstance(tris, np.ndarray) and tris.ndim == 2 and tris.shape[1] == 3:
+        good = (tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 2] != tris[:, 0])
+        n_own = int(good[:n_own].sum())
+        tris = tris[good]
+        faces = tris.tolist()
+        _fill_mesh(me, pts, tris)
+    else:
+        n_own = sum(1 for f in faces[:n_own] if len(set(f)) == len(f))
+        faces = [f for f in faces if len(set(f)) == len(f)]
+        me.from_pydata(pts.tolist(), [], faces)
+        me.update()
     try:
         me.shade_smooth()
-        loop_n = _corner_normals(brep, pts, nrm, faces)
+        loop_n = _corner_normals(brep, pts, nrm, faces, n_own, draft)
         if loop_n is None or len(loop_n) != len(me.loops):
             # (a wrong-length list crashes Blender inside normals_split_custom_set)
             me.normals_split_custom_set_from_vertices(nrm.tolist())
@@ -1236,15 +1311,117 @@ CREASE_DEG = 30.0
 SHARP_DEG = 2.0     # a B-rep edge whose faces bend more than this shades sharp, however shallow
 
 
-DRAFT = [False]     # a live drag (Face CVs): a coarser mesh, and crease corners take their triangle's own
-                    # normal (no kernel feet: ~90 ms on a body with curved faces); exact once it settles
+DRAFT = [False]     # a live drag (Face CVs): a coarser mesh, its crease corners shaded from the triangles
+                    # (_draft_normals: no kernel feet); exact once it settles
+DRAFT_SAME = 10.0   # degrees: the kernel's own normal this near to the triangles' mean is kept
 
 
-def _corner_normals(brep, pts, nrm, tris):
+def _draft_normals(P, nrm, A, tri_n, crease):
+    """Per-corner normals of a draft mesh, the kernel not asked: at a crease vertex the mean (by corner angle)
+    of the triangles round it that lean less than CREASE_DEG from the corner's own, so a cylinder's wall shades
+    round right up to its sharp rim. Where that agrees with the kernel's normal, that one: no crease after all."""
+    flat, tri_of = A.ravel(), np.repeat(np.arange(len(A)), 3)
+    out = np.asarray(nrm, float)[flat]
+    # at a crease the kernel's normal is a mean of the faces', away from all of them: one that some triangle has
+    # is a smooth face's, only its other triangles there are long and lean off it
+    agree = np.sum(tri_n[tri_of] * out, axis=1) > np.cos(np.radians(DRAFT_SAME)) * np.linalg.norm(out, axis=1)
+    crease = crease & (np.bincount(flat[agree], minlength=len(P)) == 0)
+    at = np.nonzero(crease[flat])[0]
+    at = at[np.argsort(flat[at], kind="stable")]             # the corners at crease vertices, one vertex after another
+    V = flat[at]
+    size = np.bincount(V, minlength=len(P))
+    start = np.searchsorted(V, np.arange(len(P)))
+    unit = lambda x: x / np.maximum(np.linalg.norm(x, axis=1), 1e-300)[:, None]
+    k = at % 3
+    t = tri_of[at]
+    e1, e2 = unit(P[A[t, (k + 1) % 3]] - P[V]), unit(P[A[t, (k + 2) % 3]] - P[V])
+    w = np.arccos(np.clip(np.sum(e1 * e2, axis=1), -1.0, 1.0))
+    one = np.repeat(np.arange(len(at)), size[V])             # every pair of corners at the same vertex
+    other = start[V[one]] + np.arange(len(one)) - np.repeat(np.cumsum(size[V]) - size[V], size[V])
+    near = np.sum(tri_n[t[one]] * tri_n[t[other]], axis=1) > np.cos(np.radians(CREASE_DEG))
+    one, other = one[near], other[near]
+    mean = np.stack([np.bincount(one, w[other] * tri_n[t[other], c], len(at)) for c in range(3)], axis=1)
+    ln = np.linalg.norm(mean, axis=1)
+    mean = np.where((ln > 1e-12)[:, None], mean / np.maximum(ln, 1e-300)[:, None], tri_n[t])
+    same = np.sum(mean * unit(out[at]), axis=1) > np.cos(np.radians(DRAFT_SAME))
+    out[at[~same]] = mean[~same]
+    return out
+
+
+def _triangle_faces(faces, lo, hi, C, ks, n_raw):
+    """The face each of some triangles lies on (C: their middles, ks: their places in the mesh, ascending):
+    the one whose box (lo, hi) holds the middle, the nearest where several do (or none does). The kernel's
+    triangles, the first n_raw (None: not known), come in one run per face, so between two of the same face
+    nothing needs asking -- a closest point per triangle was most of the time on a body with many faces."""
+    inside = np.ones((len(C), len(lo)), bool)
+    for c in range(3):
+        inside &= (lo[None, :, c] <= C[:, c, None]) & (C[:, c, None] <= hi[None, :, c])
+    count = inside.sum(axis=1)
+    fk = np.where(count == 1, np.argmax(inside, axis=1), -1)
+
+    def ask(m):
+        if fk[m] < 0:
+            cand = np.nonzero(inside[m])[0].tolist() or range(len(faces))
+            c = tuple(map(float, C[m]))
+            fk[m] = min(cand, key=lambda i: faces[i].closest_point(c)[1])
+        return fk[m]
+    last = int(np.searchsorted(ks, n_raw)) - 1 if n_raw else -1
+    if last > 0:
+        ask(0)
+        ask(last)
+        known = np.nonzero(fk[:last + 1] >= 0)[0].tolist()
+        stack = [(a, b) for a, b in zip(known[:-1], known[1:]) if b - a > 1]
+        while stack:
+            a, b = stack.pop()
+            if fk[a] == fk[b]:
+                m = np.arange(a + 1, b)
+                fk[m[inside[m, fk[a]]]] = fk[a]
+            else:
+                mid = (a + b) // 2
+                ask(mid)
+                stack += [q for q in ((a, mid), (mid, b)) if q[1] - q[0] > 1]
+    for m in np.nonzero(fk < 0)[0].tolist():
+        ask(m)
+    return fk
+
+
+MANY_FEET = 120     # crease vertices on one face from which finding their feet all at once (numpy) is quicker
+
+
+def _crease_normals(sm, faces, fi, surf_cache, flat_n, P, vs, tn):
+    """_crease_normal for many corners of face fi: at the vertices vs, turned like the triangles' normals tn."""
+    uv_, first, inv = np.unique(vs, return_index=True, return_inverse=True)
+    n = None
+    if len(uv_) >= MANY_FEET:
+        try:
+            s = surf_cache.setdefault(fi, faces[fi].surface())
+            if not s.is_planar(1e-9):
+                from . import surfeval
+                E = surfeval.Surf(s)
+                Q = P[uv_]
+                uv = E.feet(Q)
+                D = E.at(uv[:, 0], uv[:, 1], 1)
+                n, _ = surfeval.normals(D)
+                off = np.linalg.norm(D[0, 0] - Q, axis=1) > 1e-4 * (float(np.ptp(Q, axis=0).max()) or 1.0)
+                for m in np.nonzero(off | (np.linalg.norm(n, axis=1) < 0.5))[0].tolist():  # (a foot missed, a pole)
+                    n[m] = _crease_normal(sm, faces, fi, surf_cache, flat_n, Q[m], tn[first[m]])
+        except Exception:
+            n = None
+    if n is None:
+        n = np.array([_crease_normal(sm, faces, fi, surf_cache, flat_n, P[v], tn[k])
+                      for v, k in zip(uv_.tolist(), first.tolist())], float)
+    n = n[inv.ravel()]
+    n[np.einsum("ij,ij->i", n, tn) < 0] *= -1.0
+    return n
+
+
+def _corner_normals(brep, pts, nrm, tris, n_raw=None, draft=False):
     """Per-corner normals that keep B-rep creases sharp. The tessellator shares
     one vertex (with ONE averaged normal) between faces meeting at an edge, so
     a 90 degree cap rim would shade as if rounded. At such crease vertices each
-    triangle gets the exact normal of its own face. None = no creases."""
+    triangle gets the exact normal of its own face. None = no creases. n_raw:
+    how many of the first triangles are the kernel's own (one run per face).
+    draft: quickly, from the triangles alone (_draft_normals)."""
     if brep.face_count() < 2 or not len(tris):
         return None
     P = np.asarray(pts, float)
@@ -1279,6 +1456,8 @@ def _corner_normals(brep, pts, nrm, tris):
         Nk = np.asarray(nrm, float)
         Nk = Nk / np.maximum(np.linalg.norm(Nk, axis=1), 1e-300)[:, None]
         crease |= (count > 0) & ((Nk * mean).sum(1) < np.cos(np.radians(CREASE_DEG / 2)))
+        if draft:
+            return _draft_normals(P, nrm, A, tri_n, crease).tolist() if crease.any() else None
     else:
         tri_n = []
         for t in T:
@@ -1317,23 +1496,17 @@ def _corner_normals(brep, pts, nrm, tris):
     lo_all, hi_all = np.array([b[0] for b in boxes]), np.array([b[1] for b in boxes])
     surf_cache, flat_n = {}, {}
     face_of = {}
-    if all(len(t) == 3 for t in T) and DRAFT[0]:     # a draft: sharp rims from the triangles themselves
-        A = np.array(T, int)
-        out = np.asarray(nrm, float)[A]
-        m = crease[A]
-        out[m] = np.repeat(tri_n[:, None, :], 3, axis=1)[m]
-        return out.reshape(-1, 3).tolist()
     if all(len(t) == 3 for t in T):                 # the smooth corners at once, the crease ones below
         out = np.asarray(nrm, float)[np.array(T, int)].reshape(-1, 3)
-        for k in np.nonzero(crease[np.array(T, int)].any(1))[0]:
-            t = T[k]
-            c = P[t].mean(axis=0)
-            cand = np.nonzero(np.all((lo_all <= c) & (c <= hi_all), axis=1))[0]
-            cand = cand if len(cand) else range(len(faces))
-            fi = int(cand[0]) if len(cand) == 1 else min(cand, key=lambda i: faces[i].closest_point(tuple(c))[1])
-            for j, v in enumerate(t):
-                if crease[v]:
-                    out[3 * k + j] = _crease_normal(sm, faces, fi, surf_cache, flat_n, P[v], tri_n[k])
+        A = np.array(T, int)
+        ks = np.nonzero(crease[A].any(1))[0]
+        fk = _triangle_faces(faces, lo_all, hi_all, P[A[ks]].mean(axis=1), ks, n_raw)
+        for fi in np.unique(fk).tolist():
+            kf = ks[fk == fi]
+            on = crease[A[kf]]
+            kk = np.repeat(kf, 3).reshape(-1, 3)[on]                # one entry per crease corner of this face
+            jj = np.broadcast_to(np.arange(3), (len(kf), 3))[on]
+            out[3 * kk + jj] = _crease_normals(sm, faces, fi, surf_cache, flat_n, P, A[kk, jj], tri_n[kk])
         return out.tolist()
     loops = []
     for k, t in enumerate(T):
@@ -1623,4 +1796,4 @@ def shared_edges(obj):
 
 
 def retessellate(obj, context=None):
-    write_mesh(obj, get_brep(obj), context)
+    write_mesh(obj, get_brep(obj), context, exact=True)

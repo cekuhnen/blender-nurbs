@@ -388,18 +388,38 @@ def _settle():
         return min(left, RELEASED) if dragging else left       # (dragging: look for the release)
     _settling[0] = True
     due = {n for n in _g1 if not _editing(n)}
+    rough = _still_drafted()
     if due:
         _finish_g1(due, wait=False)
-    elif _drafted:
-        _write_exact(next(iter(_drafted)))
+    elif rough:
+        _write_exact(rough[0])
     elif _deferred:
         _finish_next()
-    if any(not _editing(n) for n in _g1) or _drafted or _deferred:
+    if any(not _editing(n) for n in _g1) or _still_drafted() or _deferred:
         return 0.0
     _settling[0] = _dragged[0] = False
     _touched.clear()
     _results.clear()
-    return SETTLE if _g1 else None
+    return SETTLE if _g1 or _drafted else None
+
+
+def drafted(obj):
+    """obj shows a coarse mesh (store._coarse_first): the exact one is written once things settle."""
+    _drafted.add(obj.name)
+    store.set_waits(obj, store.W_DRAFT)
+    _last_build[0] = time.monotonic()
+    _settling[0] = False
+    _settle_soon()
+
+
+def _still_drafted():
+    """The objects whose draft mesh is to be written exactly -- also copies made of one meanwhile, or one renamed
+    (the flag on the object says so) -- but not while in Edit Mode: that would be lost when it ends."""
+    for o in bpy.data.objects:
+        # (one showing a preview: its rebuild, put off, writes the mesh)
+        if store.waits(o, store.W_DRAFT) and not store.waits(o, store.W_PREVIEW) and store.is_nurbs(o):
+            _drafted.add(o.name)
+    return [n for n in _drafted if (o := bpy.data.objects.get(n)) is None or o.mode != 'EDIT']
 
 
 def _finish_g1(names, wait):
@@ -450,7 +470,7 @@ def _write_exact(n):
     if store.waits(o, store.W_PREVIEW):
         return                               # (its rebuild, put off, writes it)
     try:
-        store.write_mesh(o, store.get_brep(o))
+        store.write_mesh(o, store.get_brep(o), exact=True)
         _just_built.add(n)                   # (its mesh update must not rebuild what is built from it)
     except Exception as exc:
         print(f"NURBS history: exact mesh of {n} failed: {exc}")
@@ -474,7 +494,7 @@ def settle_now():
             _finished(o)
         for n in g1 & _g1:
             _mark_g1(scene.objects[n], False)     # (one that failed stays as it is; the next edit tries again)
-    for n in list(_drafted):
+    for n in _still_drafted():
         _write_exact(n)
     _settling[0] = _dragged[0] = False
     _touched.clear()

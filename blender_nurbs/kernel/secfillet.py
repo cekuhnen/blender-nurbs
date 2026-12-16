@@ -858,7 +858,7 @@ def build(sm, brep_a, brep_b, side_a, side_b, ra, rb, chord=None, shape="CIRCULA
         info["setback"] = ((min(sa_), max(sa_)), (min(sb_), max(sb_)))
     if soft:
         import softfillet
-        pk = [softfillet.peak_radius(np.asarray(r)[:, :3] / np.asarray(r)[:, 3:]) for _, r in rows]
+        pk = softfillet.peak_radii([np.asarray(r)[:, :3] / np.asarray(r)[:, 3:] for _, r in rows])
         info["min_radius"] = (float(min(pk)), float(np.mean(pk)), float(max(pk)))
         info["smoothing"] = soft[1]
     if len(crossings) > 1:

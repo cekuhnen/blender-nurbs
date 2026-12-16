@@ -168,7 +168,13 @@ def _edge_mid(e):
 
 
 def _same_face(f, g):
-    return f.area() == g.area() and np.allclose(f.bounding_box(), g.bounding_box())
+    """Whether two handles are the same face: equal boxes and areas. (The boxes first: they cost next to
+    nothing, an area is an integral over the face, and nearly all pairs asked about differ.)"""
+    (a0, a1), (b0, b1) = f.bounding_box(), g.bounding_box()
+    for x, y in zip((*a0, *a1), (*b0, *b1)):
+        if abs(x - y) > 1e-8 + 1e-5 * abs(y):
+            return False
+    return f.area() == g.area()
 
 
 def face_layout(face, sm, is_fillet):
@@ -900,7 +906,7 @@ def rebuild_face(face, sm, is_fillet, kind="CIRCULAR", cont=2, tol=1e-4, ang_tol
     rep["exact_sections"] = exact
     if kind == "SOFT":
         import softfillet
-        pk = [softfillet.peak_radius(q[:, :3] / q[:, 3:]) for q in secs]
+        pk = softfillet.peak_radii([q[:, :3] / q[:, 3:] for q in secs])
         rep["min_radius"] = (float(min(pk)), float(max(pk)))
     return {"pieces": [P.reshape(p + 1, nrows, 4) for P in pieces], "degree_u": nrows - 1,
             "degree_v": p, "report": rep, "spline": (C, U, p, nrows)}

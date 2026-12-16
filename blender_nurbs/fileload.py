@@ -40,7 +40,7 @@ def _emptied():
         history._deferred, history._cost, history._touched, history._results, features.REBUILT, history._lived, store.PREVIEWS, cvs._dirty, cvs._modes, cvs._finish,
         cvnudge.cvref.CURRENT, feature_ui._resyncing, workplanes._anims, subd_brep._LAST,
         # caches of the old file's objects
-        store._cache, store._disp_cache, store.QUICK, draw._label_cache, draw._topo_cache, draw._span_cache,
+        store._cache, store._disp_cache, store.QUICK, store._exact_cost, draw._label_cache, draw._topo_cache, draw._span_cache,
         contlabels._cache, contlabels._marks, contlabels._base_cache, loftslide._cache, isocombs._cache,
         sections._cache, sections._breps, sections._kref_cache, anamesh._prep, patch._corner_cache,
         steps._split_cache, diagnostics._comb_cache, diagnostics._zebra_cache, diagnostics._curv_cache,

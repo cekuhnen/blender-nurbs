@@ -276,7 +276,6 @@ def sample_side(obj, ref, m, brep=None, M=None):
     Pw = Pl @ Md[:3, :3].T + Md[:3, 3]
     size = float(np.linalg.norm(np.ptp(Pl, axis=0))) or 1.0
     eps = 1e-3 * size
-    B, N, K, NB, ND2, QF = [], [], [], [], [], []
     own_layout = None
     if features.is_brep_edge_ref(ref):
         natural_dir = brep_iso
@@ -288,39 +287,26 @@ def sample_side(obj, ref, m, brep=None, M=None):
     # half a sample step off (~1 deg on a quarter arc of 48 samples) and turns
     # B at the corners -- rows the patch's knots can't follow
     Tall = np.gradient(Pw, t_norm, axis=0, edge_order=2) if len(Pw) >= 3 else np.gradient(Pw, axis=0)
-    for i, ((u, v), pl) in enumerate(zip(uv, Pl)):
-        su, sv, suu, suv, svv = _second(surf, u, v)
-        Su, Sv, Suu, Suv, Svv = (R @ x for x in (su, sv, suu, suv, svv))
-        n = np.cross(Su, Sv)
-        n /= np.linalg.norm(n) or 1.0
-        T = np.array(Tall[i], float)
-        T /= np.linalg.norm(T) or 1.0
-        b = np.cross(n, T)
-        b /= np.linalg.norm(b) or 1.0
-        bl = np.linalg.solve(Md[:3, :3], b)
-        bl /= np.linalg.norm(bl) or 1.0
+    unit = lambda x: x / np.where((ln := np.linalg.norm(x, axis=1, keepdims=True)) > 0, ln, 1.0)
+    Su, Sv, Suu, Suv, Svv = (np.array(x) @ R.T for x in zip(*[_second(surf, u, v) for u, v in uv]))
+    N = unit(np.cross(Su, Sv))
+    B = unit(np.cross(N, unit(np.asarray(Tall, float))))
+    for i, (pl, bl) in enumerate(zip(Pl, unit(np.linalg.solve(Md[:3, :3], B.T).T))):
         dp = face.closest_point(tuple(pl + eps * bl))[1]
         dm = face.closest_point(tuple(pl - eps * bl))[1]
         if dm > dp:          # +b goes back onto the face: outward is -b
-            b = -b
-        # normal curvature of the neighbour in direction b
-        a_b = np.linalg.lstsq(np.array([Su, Sv]).T, b, rcond=None)[0]
-        a, c = a_b
-        k = (a * a * (Suu @ n) + 2 * a * c * (Suv @ n) + c * c * (Svv @ n)) / max(b @ b, 1e-30)
-        # second fundamental form as a 3x3 form on the tangent plane: II(w, w) = w Q w
-        J = np.array([Su, Sv]).T
-        Jp = np.linalg.pinv(J)
-        H = np.array([[Suu @ n, Suv @ n], [Suv @ n, Svv @ n]])
-        QF.append(Jp.T @ H @ Jp)
-        B.append(b)
-        N.append(n)
-        K.append(k)
-        if natural_dir is not None:     # the neighbour's own transverse derivatives
-            d1 = Su if natural_dir == "u" else Sv
-            d2 = Suu if natural_dir == "u" else Svv
-            sgn = 1.0 if d1 @ b > 0 else -1.0
-            NB.append(sgn * d1)
-            ND2.append(d2)
+            B[i] = -B[i]
+    # second fundamental form as a 3x3 form on the tangent plane: II(w, w) = w Q w
+    Jp = np.linalg.pinv(np.stack([Su, Sv], axis=2))
+    dot = lambda x, y: np.sum(x * y, axis=1)
+    H = np.array([[dot(Suu, N), dot(Suv, N)], [dot(Suv, N), dot(Svv, N)]]).transpose(2, 0, 1)
+    QF = Jp.transpose(0, 2, 1) @ H @ Jp
+    # normal curvature of the neighbour in direction b
+    ab = np.einsum("kij,kj->ki", Jp, B)
+    K = np.einsum("ki,kij,kj->k", ab, H, ab) / np.maximum(dot(B, B), 1e-30)
+    if natural_dir is not None:     # the neighbour's own transverse derivatives
+        d1, ND2 = (Su, Suu) if natural_dir == "u" else (Sv, Svv)
+        NB = np.where(dot(d1, B) > 0, 1.0, -1.0)[:, None] * d1
     try:
         Nout = []
         for (u, v) in uv:
@@ -348,17 +334,17 @@ def sample_side(obj, ref, m, brep=None, M=None):
         full = float(kv[-1] - kv[0]) or 1.0
         if abs(a1 - a0) < 0.95 * full:
             kn, deg = None, None
-        sd_ = Side(Pw, np.array(NB) * lam, np.array(N), np.array(K), t_norm, np.array(ND2) * lam * lam, kn, deg)
+        sd_ = Side(Pw, NB * lam, N, K, t_norm, ND2 * lam * lam, kn, deg)
         sd_.Nout = Nout
-        sd_.Q = np.array(QF)
+        sd_.Q = QF
         sd_._c_src = (surf, list(uv), R)
         return sd_
     if own_layout is not None:
-        sd_ = Side(Pw, np.array(B), np.array(N), np.array(K), t_norm, None, own_layout[1], own_layout[0])
+        sd_ = Side(Pw, B, N, K, t_norm, None, own_layout[1], own_layout[0])
     else:
-        sd_ = Side(Pw, np.array(B), np.array(N), np.array(K), t_norm)
+        sd_ = Side(Pw, B, N, K, t_norm)
     sd_.Nout = Nout
-    sd_.Q = np.array(QF)
+    sd_.Q = QF
     sd_._c_src = (surf, list(uv), R)
     return sd_
 
@@ -1104,13 +1090,22 @@ def _end_stencil(U, p, at_end):
     return d1, d2
 
 
+def _reduce(M, v):
+    """(R, c, rest): |M y - v|^2 = |R y - c|^2 + rest for every y. R upper triangular, v one or more columns
+    (QR of M with v beside it: Q itself is never formed, that was half the work)."""
+    v = v.reshape(len(v), -1)
+    n = M.shape[1]
+    T = np.linalg.qr(np.hstack([M, v]), mode="r")
+    return T[:n, :n], T[:n, n:], float(np.sum(T[n:, n:] ** 2))
+
+
 def _lsq_full_rank(M, v):
-    """Least squares min |M y - v| for a full-column-rank M: QR + solve, about
-    twice as fast as lstsq's SVD. _ls_solve's systems always have full rank
+    """Least squares min |M y - v| for a full-column-rank M: QR + solve, several
+    times faster than lstsq's SVD. _ls_solve's systems always have full rank
     (every CV has a W_FILL row); lstsq stays the fallback."""
     try:
-        Q, R = np.linalg.qr(M)
-        return np.linalg.solve(R, Q.T @ v)
+        R, c, _ = _reduce(M, v)
+        return np.linalg.solve(R, c)[:, 0]
     except np.linalg.LinAlgError:
         return np.linalg.lstsq(M, v, rcond=None)[0]
 
@@ -1119,20 +1114,20 @@ def _ls_solve(X0, sides, ks, weights, prefs, Uu, p, Uv, q, size):
     """Least-squares CV net: G0 (position), G1 (cross tangent in the neighbour's
     tangent plane) and G2 (normal curvature across the edge) as weighted
     equations along every side, soft preferences for the cross derivatives'
-    tangential parts, and a weak pull to the boolean-sum net X0."""
-    nu, nv = X0.shape[:2]
-    nvar = nu * nv * 3
-    var = lambda i, j, c: (i * nv + j) * 3 + c
-    rows, rhs = [], []
-    g0_rows, g0_rhs = [], []
-    g2_meta = []      # (row index, weight, normal curvature target, cross-derivative stencil)
+    tangential parts, and a weak pull to the boolean-sum net X0.
 
-    def add(coefs, value, w, g0=False):
-        r = np.zeros(nvar)
-        for k, a in coefs:
-            r[k] += a
-        (g0_rows if g0 else rows).append(w * r)
-        (g0_rhs if g0 else rhs).append(w * value)
+    Most equations are the same one for x, y and z: one row over the nu * nv
+    CVs with three right sides (the plain rows below). Only those along a
+    normal join the three (row (S kron n): S over the CVs, n the normal). The
+    plain ones are therefore solved a third the size, and what is left of them
+    (a triangle) goes with the joined rows."""
+    nu, nv = X0.shape[:2]
+    ncv = nu * nv
+    X0v = X0.reshape(ncv, 3)
+    g0, g0_to = [], []                    # positions: rows over the CVs, points
+    plain, plain_to = [], []
+    joined, joined_n, joined_to = [], [], []
+    nl_S, nl_A, nl_n, nl_to, nl_w, nl_Q = [], [], [], [], [], []     # G2 rows against a neighbour's curvature form
 
     # lines: (boundary line index, step inward, along-knots, along-degree, at_end, transposed)
     geo = [(0, 1, Uu, p, Uv, q, False, False),        # bottom: v = 0, lines are rows j
@@ -1145,137 +1140,140 @@ def _ls_solve(X0, sides, ks, weights, prefs, Uu, p, Uv, q, size):
         n_al = len(Ua) - pa - 1
         A = geom.interp_matrix(sd.t, Ua, pa, n_al)                 # (m, n_along)
         d1, d2 = _end_stencil(Uc, pc, at_end)
-        cv = (lambda a, l: (l, a)) if transp else (lambda a, l: (a, l))
+        along = np.arange(n_al)
         lines = [line0 + step * r for r in range(3)]
-        lines = [l for l in lines if 0 <= l < (nu if transp else nv)]
+        lines = [l * nv + along if transp else along * nv + l for l in lines if 0 <= l < (nu if transp else nv)]
+
+        def stencil(d, n_lines):
+            """The rows over all CVs of sum over the lines of d[r] times that line's curve, one per sample."""
+            M = np.zeros((len(sd.t), ncv))
+            for r in range(n_lines):
+                M[:, lines[r]] += d[r] * A
+            return M
+        g0.append(stencil((1.0,), 1))                               # G0 (solved first)
+        g0_to.append(sd.P)
+        if not sd.has_surface or k == 0:
+            continue
         if isinstance(pref, tuple):
             al = (1 - sd.t) * pref[0] + sd.t * pref[1]
         else:
             al = np.full(len(sd.t), float(pref))
         al = (w * al)[:, None]
-        has = sd.has_surface
-        D1 = al * sd.B if has else None
-        D2 = (al ** 2) * sd.D2 if has else None
-        if has and PREF_NATURAL:
+        S1 = stencil(d1, 2)
+        S2 = stencil(d2, 3) if len(lines) >= 3 else None
+        D1 = al * sd.B
+        D2 = (al ** 2) * sd.D2
+        if PREF_NATURAL:
             # tangential preference = the patch's natural cross direction (the
             # boolean-sum net's cross derivative) projected into the neighbour's
             # tangent plane; the neighbour's own cross direction can be oblique
             # to the patch (short trimmed pieces) and shears the CV net
-            d1x = np.array([sum(A[m_][a] * sum(d1[r] * X0[cv(a, lines[r])] for r in range(2))
-                                for a in np.nonzero(np.abs(A[m_]) > 1e-14)[0]) for m_ in range(len(sd.t))])
             nn = sd.N / (np.linalg.norm(sd.N, axis=1, keepdims=True) + 1e-30)
-            d1x = d1x - np.sum(d1x * nn, axis=1, keepdims=True) * nn
-            D1 = d1x
+            D1 = S1 @ X0v
+            D1 = D1 - np.sum(D1 * nn, axis=1, keepdims=True) * nn
             # second derivative: keep the normal target; tangential part from the net
-            d2x = np.array([sum(A[m_][a] * sum(d2[r] * X0[cv(a, lines[r])] for r in range(3))
-                                for a in np.nonzero(np.abs(A[m_]) > 1e-14)[0]) for m_ in range(len(sd.t))]) \
-                if len(lines) >= 3 else np.zeros_like(d1x)
+            d2x = S2 @ X0v if S2 is not None else np.zeros_like(D1)
             d2n = np.sum(D2 * nn, axis=1, keepdims=True) * nn
             D2 = d2x - np.sum(d2x * nn, axis=1, keepdims=True) * nn + d2n
-        s1 = float(np.mean(np.linalg.norm(D1, axis=1))) if has else 1.0
-        s1 = s1 or 1.0
-        for m_ in range(len(sd.t)):
-            Arow = A[m_]
-            nz = np.nonzero(np.abs(Arow) > 1e-14)[0]
-            for c in range(3):                                      # G0 (solved first)
-                add([(var(*cv(a, lines[0]), c), Arow[a]) for a in nz], sd.P[m_, c], 1.0, g0=True)
-            if not has or k == 0:
-                continue
-            n = sd.N[m_]
-            f1 = 1.0 if sd.fade1 is None else float(sd.fade1[m_])
-            f2 = 1.0 if sd.fade2 is None else float(sd.fade2[m_])
-            # G1: n . S_cross = 0
-            add([(var(*cv(a, lines[r]), c), Arow[a] * d1[r] * n[c]) for a in nz for r in range(2) for c in range(3)],
-                0.0, f1 * W_G1 / s1)
-            for c in range(3):                                      # tangential preference
-                add([(var(*cv(a, lines[r]), c), Arow[a] * d1[r]) for a in nz for r in range(2)],
-                    D1[m_, c], f1 * W_PREF1 / s1)
-            if k >= 2 and len(lines) >= 3 and pc >= 2 and f2 > 0:
-                s2 = s1 * s1 / size
-                # normal curvature target, kept for the update passes below
-                b1 = float(D1[m_] @ D1[m_]) or 1e-30
-                g2_meta.append((len(rows), f2 * W_G2 / s2, float(n @ D2[m_]) / b1,
-                                [(cv(a, lines[r]), Arow[a] * d1[r]) for a in nz for r in range(2)],
-                                None if sd.Q is None else sd.Q[m_]))
-                add([(var(*cv(a, lines[r]), c), Arow[a] * d2[r] * n[c]) for a in nz for r in range(3) for c in range(3)],
-                    float(n @ D2[m_]), f2 * W_G2 / s2)
-                for c in range(3):
-                    add([(var(*cv(a, lines[r]), c), Arow[a] * d2[r]) for a in nz for r in range(3)],
-                        D2[m_, c], f2 * W_PREF2 / s2)
+        s1 = float(np.mean(np.linalg.norm(D1, axis=1))) or 1.0
+        f1 = np.ones(len(sd.t)) if sd.fade1 is None else np.asarray(sd.fade1, float)
+        f2 = np.ones(len(sd.t)) if sd.fade2 is None else np.asarray(sd.fade2, float)
+        # G1: n . S_cross = 0
+        joined.append((f1 * W_G1 / s1)[:, None] * S1)
+        joined_n.append(sd.N)
+        joined_to.append(np.zeros(len(sd.t)))
+        wp = (f1 * W_PREF1 / s1)[:, None]                           # tangential preference
+        plain.append(wp * S1)
+        plain_to.append(wp * D1)
+        on = f2 > 0
+        if k >= 2 and S2 is not None and pc >= 2 and on.any():
+            s2 = s1 * s1 / size
+            wg = (f2 * W_G2 / s2)[on]
+            to = wg * np.sum(sd.N * D2, axis=1)[on]                 # the normal curvature target
+            if sd.Q is None:
+                joined.append(wg[:, None] * S2[on])
+                joined_n.append(sd.N[on])
+                joined_to.append(to)
+            else:                                                   # ... updated in the passes below
+                nl_S.append(S1[on])
+                nl_A.append(wg[:, None] * S2[on])
+                nl_n.append(sd.N[on])
+                nl_to.append(to)
+                nl_w.append(wg)
+                nl_Q.append(sd.Q[on])
+            wp = (f2 * W_PREF2 / s2)[on][:, None]
+            plain.append(wp * S2[on])
+            plain_to.append(wp * D2[on])
     # extra position conditions inside the patch (Loft with rails), solved with G0
-    for u, v, P in EXTRA_G0:
-        su_ = geom.find_span(nu - 1, p, u, Uu)
-        Nu = geom.basis_funs(su_, u, p, Uu)
-        sv_ = geom.find_span(nv - 1, q, v, Uv)
-        Nv = geom.basis_funs(sv_, v, q, Uv)
-        for c in range(3):
-            add([(var(su_ - p + a, sv_ - q + b, c), Nu[a] * Nv[b]) for a in range(p + 1) for b in range(q + 1)],
-                float(P[c]), 1.0, g0=True)
+    if EXTRA_G0:
+        Au = geom.interp_matrix([e[0] for e in EXTRA_G0], Uu, p, nu)
+        Av = geom.interp_matrix([e[1] for e in EXTRA_G0], Uv, q, nv)
+        g0.append((Au[:, :, None] * Av[:, None, :]).reshape(-1, ncv))
+        g0_to.append(np.array([e[2] for e in EXTRA_G0], float).reshape(-1, 3))
     # net fairness: even CV spacing along every row and column (second
     # differences of the control net). The cross-derivative rows only fix the
     # normal parts; this sets the tangential parts so the inner rows spread
     # evenly instead of shooting across each other.
-    fair_rows = []
+    fair = np.zeros((0, ncv))
     if W_FAIR > 0:
-        wf = W_FAIR / size
-        for i in range(nu):
-            for j in range(nv):
-                for di, dj in ((1, 0), (0, 1)):
-                    if i - di >= 0 and i + di < nu and j - dj >= 0 and j + dj < nv:
-                        ref = (X0[i - di, j - dj] - 2 * X0[i, j] + X0[i + di, j + dj]) * \
-                            (1.0 if FAIR_REF == "x0" else 0.0 if FAIR_REF == "zero" else float(FAIR_REF))
-                        for c in range(3):
-                            fair_rows.append(len(rows))
-                            add([(var(i - di, j - dj, c), 1.0), (var(i, j, c), -2.0), (var(i + di, j + dj, c), 1.0)],
-                                ref[c], wf)
+        at = np.arange(ncv).reshape(nu, nv)
+        mid = np.concatenate([at[1:-1].ravel(), at[:, 1:-1].ravel()])
+        before = np.concatenate([at[:-2].ravel(), at[:, :-2].ravel()])
+        after = np.concatenate([at[2:].ravel(), at[:, 2:].ravel()])
+        fair = np.zeros((len(mid), ncv))
+        r = np.arange(len(mid))
+        fair[r, before], fair[r, mid], fair[r, after] = 1.0, -2.0, 1.0
+        fair *= W_FAIR / size
+    fair_to = (fair @ X0v) * (1.0 if FAIR_REF == "x0" else 0.0 if FAIR_REF == "zero" else float(FAIR_REF))
     # weak pull to the boolean-sum net (exact on polynomial data, fills free CVs)
-    for i in range(nu):
-        for j in range(nv):
-            for c in range(3):
-                add([(var(i, j, c), 1.0)], X0[i, j, c], W_FILL / size)
+    plain.append(np.eye(ncv) * (W_FILL / size))
+    plain_to.append(X0v * (W_FILL / size))
+
     # lexicographic least squares: the boundaries (G0) first, as well as they can
     # be met; G1 / G2 and the shape preferences only use the remaining freedom
-    A0, b0 = np.array(g0_rows), np.array(g0_rhs)
-    A1, b1 = np.array(rows), np.array(rhs)
-    U_, sv, Vt = np.linalg.svd(A0, full_matrices=True)
+    A0, b0 = (np.vstack(g0), np.vstack(g0_to)) if g0 else (np.zeros((1, ncv)), np.zeros((1, 3)))
+    U_, sv, Vt = np.linalg.svd(A0, full_matrices=len(A0) < ncv)
     r = int(np.sum(sv > 1e-10 * sv[0]))
-    x0 = Vt[:r].T @ ((U_[:, :r].T @ b0) / sv[:r])            # min-norm G0 solution
-    Z = Vt[r:].T                                             # free directions (keep G0)
-    if not Z.shape[1]:
+    x0 = Vt[:r].T @ ((U_[:, :r].T @ b0) / sv[:r, None])      # min-norm G0 solution (ncv, 3)
+    Z = Vt[r:].T                                             # free directions (keep G0): the net is x0 + Z y
+    free = Z.shape[1]
+    if not free:
         return x0.reshape(nu, nv, 3)
-    def solve_free(A, rhs_, AZ=None):
-        AZ = A @ Z if AZ is None else AZ
-        return x0 + Z @ _lsq_full_rank(AZ, rhs_ - A @ x0)
 
-    # the G2 rows with a neighbour curvature form, vectorised: row indices,
-    # weights, stencils as a (rows, nu*nv) matrix on the CVs, and the 3x3 forms
-    nl = [m for m in g2_meta if m[4] is not None]
-    if nl:
-        nl_ri = np.array([m[0] for m in nl])
-        nl_w = np.array([m[1] for m in nl])
-        nl_S = np.zeros((len(nl), nu * nv))
-        for k_, m in enumerate(nl):
-            for (i, j), c in m[3]:
-                nl_S[k_, i * nv + j] += c
-        nl_Q = np.array([m[4] for m in nl])
+    def join(S, n):
+        """Rows S kron n on the unknowns y (free, 3) laid out in one line."""
+        return ((S @ Z)[:, :, None] * n[:, None, :]).reshape(len(S), -1)
+    Pl = np.vstack(plain)
+    PlZ, Pl_to = Pl @ Z, np.vstack(plain_to) - Pl @ x0
+    fairZ, fair_to = fair @ Z, fair_to - fair @ x0
+    J = J_to = None
+    if joined:
+        J, Jn = np.vstack(joined), np.vstack(joined_n)
+        J_to = np.concatenate(joined_to) - np.sum((J @ x0) * Jn, axis=1)
+        J = join(J, Jn)
+    if nl_S:
+        nl_S, nl_A, nl_n = np.vstack(nl_S), np.vstack(nl_A), np.vstack(nl_n)
+        nl_to, nl_w, nl_Q = np.concatenate(nl_to), np.concatenate(nl_w), np.concatenate(nl_Q)
+        # the second derivative's rows (w n . S''), and the cross derivative S' (rows, 3), on the unknowns
+        A2, A2_at0 = join(nl_A, nl_n), np.sum((nl_A @ x0) * nl_n, axis=1)
+        S1Z, S1_at0 = nl_S @ Z, nl_S @ x0
 
-    def solve_all(A1, b1):
-        if not nl:
-            return solve_free(A1, b1)
-        # Only the G2 rows (nl_ri) change between the Gauss-Newton steps below.
-        # The other rows are factored once (A Z = Q R): each step then solves
-        # [R; G2 rows] instead of the whole tall system. Same normal equations,
-        # same singular values (so lstsq truncates alike), same answer up to
-        # rounding -- a few times faster (Quad Sided tries up to 24 nets).
-        A1Z = A1 @ Z
-        keep = np.ones(len(b1), bool)
-        keep[nl_ri] = False
-        Qk, Rk = np.linalg.qr(A1Z[keep])
-        ck = Qk.T @ (b1[keep] - A1[keep] @ x0)
+    def solve_all(scale):
+        """The unknowns y, the net's fairness rows scaled."""
+        R, c, rest = _reduce(np.vstack([PlZ, scale * fairZ]), np.vstack([Pl_to, scale * fair_to]))
+        M, v = np.kron(R, np.eye(3)), c.ravel()
+        if J is not None:
+            M, v = np.vstack([M, J]), np.concatenate([v, J_to])
+        if not len(nl_S):
+            return _lsq_full_rank(M, v)
+        # Only the G2 rows change between the Gauss-Newton steps below: the
+        # others are reduced to a triangle once, each step solves [R; G2 rows]
+        R, c, rest2 = _reduce(M, v)
+        c, rest = c[:, 0], rest + rest2
 
-        def solve_g2(A_nl, rhs_nl, AZ_nl):
-            return x0 + Z @ _lsq_full_rank(np.vstack([Rk, AZ_nl]), np.concatenate([ck, rhs_nl - A_nl @ x0]))
-        x = solve_g2(A1[nl_ri], b1[nl_ri], A1Z[nl_ri])
+        def solve_g2(A_nl, to):
+            return _lsq_full_rank(np.vstack([R, A_nl]), np.concatenate([c, to]))
+        y = solve_g2(A2, nl_to - A2_at0)
         # G2 means n.S'' = II_neighbour(S', S') with S' the patch's ACTUAL cross
         # derivative: quadratic in the CVs. Gauss-Newton: linearise the right side
         # around the current solution, II(S',S') ~ 2 II(S'k, S') - II(S'k, S'k),
@@ -1283,37 +1281,39 @@ def _ls_solve(X0, sides, ks, weights, prefs, Uu, p, Uv, q, size):
         # Each step is damped (halved until the true, nonlinear error drops): an
         # undamped step can run away when a neighbour's curvature in the patch's
         # oblique cross direction feeds back into the cross derivative.
-        if nl:
-            base_rows = A1[nl_ri]
 
-            def objective(x_):
-                r = A1 @ x_ - b1
-                d1v = nl_S @ x_.reshape(-1, 3)                          # (rows, 3)
-                quad = np.einsum("ki,kij,kj->k", d1v, nl_Q, d1v)
-                r[nl_ri] = base_rows @ x_ - nl_w * quad
-                return float(r @ r)
-            f = objective(x)
-            for _ in range(G2_PASSES):
-                d1v = nl_S @ x.reshape(-1, 3)
-                g = np.einsum("kij,kj->ki", nl_Q, d1v)                  # (rows, 3)
-                A_nl = base_rows - (2.0 * nl_w)[:, None] * (nl_S[:, :, None] * g[:, None, :]).reshape(len(nl), -1)
-                rhs_nl = -nl_w * np.einsum("ki,ki->k", d1v, g)
-                dx = solve_g2(A_nl, rhs_nl, A_nl @ Z) - x
-                alpha, accepted = 1.0, False
-                while alpha > 1e-3:
-                    f_new = objective(x + alpha * dx)
-                    if f_new < f:
-                        accepted = True
-                        break
-                    alpha *= 0.5
-                if not accepted:
+        def cross(y_):
+            return S1_at0 + S1Z @ y_.reshape(free, 3)
+
+        def objective(y_):
+            d1v = cross(y_)
+            e = R @ y_ - c
+            g = A2_at0 + A2 @ y_ - nl_w * np.einsum("ki,kij,kj->k", d1v, nl_Q, d1v)
+            return float(e @ e) + float(g @ g) + rest
+        f = objective(y)
+        for _ in range(G2_PASSES):
+            d1v = cross(y)
+            g = np.einsum("kij,kj->ki", nl_Q, d1v)                  # (rows, 3)
+            w2 = 2.0 * nl_w
+            A_nl = A2 - (w2[:, None, None] * S1Z[:, :, None] * g[:, None, :]).reshape(len(nl_w), -1)
+            at0 = A2_at0 - w2 * np.sum(S1_at0 * g, axis=1)
+            dy = solve_g2(A_nl, -nl_w * np.sum(d1v * g, axis=1) - at0) - y
+            alpha, accepted = 1.0, False
+            while alpha > 1e-3:
+                f_new = objective(y + alpha * dy)
+                if f_new < f:
+                    accepted = True
                     break
-                x = x + alpha * dx
-                converged = f - f_new < 1e-10 * max(f, 1e-30)
-                f = f_new
-                if converged or np.abs(alpha * dx).max() < 1e-11 * (np.abs(x).max() or 1.0):
-                    break
-        return x
+                alpha *= 0.5
+            if not accepted:
+                break
+            y = y + alpha * dy
+            converged = f - f_new < 1e-10 * max(f, 1e-30)
+            f = f_new
+            if converged or np.abs(alpha * (Z @ dy.reshape(free, 3))).max() < \
+                    1e-11 * (np.abs(x0 + Z @ y.reshape(free, 3)).max() or 1.0):
+                break
+        return y
 
     # Conditions that the layout can't hold all at once (a G2 side whose two
     # ends are pinned by conflicting boundaries, say) are met in a single span
@@ -1321,17 +1321,11 @@ def _ls_solve(X0, sides, ks, weights, prefs, Uu, p, Uv, q, size):
     # raise the fairness until it's clean: a fair patch with a little less G2
     # beats an exact one with a broken net (Auto then adds spans if it helps).
     ext0 = float(np.ptp(np.vstack([sd.P for sd in sides]), axis=0).max()) or 1.0
-    x = None
     for scale in FAIR_STEPS:
-        A_, b_ = A1.copy(), b1.copy()
-        if fair_rows and scale != 1.0:
-            A_[fair_rows] *= scale
-            b_[fair_rows] *= scale
-        x = solve_all(A_, b_)
-        X = x.reshape(nu, nv, 3)
-        if net_folds(X) == 0 and float(np.ptp(x.reshape(-1, 3), axis=0).max()) <= NET_EXT_MAX * ext0:
+        X = (x0 + Z @ solve_all(scale if len(fair) else 1.0).reshape(free, 3)).reshape(nu, nv, 3)
+        if net_folds(X) == 0 and float(np.ptp(X.reshape(-1, 3), axis=0).max()) <= NET_EXT_MAX * ext0:
             break
-    return x.reshape(nu, nv, 3)
+    return X
 
 
 def _build_knots(sides, ks, weights, Uu, p, Uv, q, const_alpha=False):
@@ -1476,9 +1470,56 @@ def build_square(inputs, p):
     return surf
 
 
-def surface_from_sides(raw, p):
+def _same_shape(A, B):
+    """(R, T) with B's sides = A's turned or mirrored by R and moved by T, their neighbours' tangents,
+    curvatures and layouts with them; else None."""
+    for a, b in zip(A, B):
+        if (len(a.P) != len(b.P) or a.has_surface != b.has_surface or a.degree != b.degree or a.free != b.free
+                or (a.knots is None) != (b.knots is None) or np.abs(a.t - b.t).max() > 1e-9):
+            return None
+        if a.knots is not None and (len(a.knots) != len(b.knots)
+                                    or np.abs(np.subtract(a.knots, b.knots)).max(initial=0.0) > 1e-9):
+            return None
+    Pa, Pb = np.vstack([a.P for a in A]), np.vstack([b.P for b in B])
+    ca, cb = Pa.mean(axis=0), Pb.mean(axis=0)
+    size = float(np.linalg.norm(np.ptp(Pb, axis=0))) or 1.0
+    U_, sv, Vt = np.linalg.svd((Pa - ca).T @ (Pb - cb))
+    if sv[2] < 1e-9 * sv[0]:
+        return None                  # flat: which way its normal goes isn't in the points
+    R = (U_ @ Vt).T
+    T = cb - R @ ca
+    if np.abs(Pa @ R.T + T - Pb).max() > 1e-9 * size:
+        return None
+    both = [(a, b) for a, b in zip(A, B) if a.has_surface]
+    d2_tol = 1e-6 * max([1.0 / size] + [float(np.abs(b.D2).max()) for _, b in both])
+    q_tol = 1e-6 * max([1.0 / size] + [float(np.abs(b.Q).max()) for _, b in both if b.Q is not None])
+    for a, b in both:
+        if (a.Q is None) != (b.Q is None) or np.abs(a.B @ R.T - b.B).max() > 1e-8 * np.abs(b.B).max() \
+                or np.abs(a.D2 @ R.T - b.D2).max() > d2_tol:
+            return None
+        Na = a.N @ R.T
+        way = np.where(np.sum(Na * b.N, axis=1) < 0, -1.0, 1.0)     # (a normal and its form may both turn over)
+        if np.abs(Na * way[:, None] - b.N).max() > 1e-8 or np.abs(a.K * way - b.K).max() > q_tol:
+            return None
+        if b.Q is not None and np.abs(R @ a.Q @ R.T * way[:, None, None] - b.Q).max() > q_tol:
+            return None
+    return R, T
+
+
+def _moved(surf, R, T):
+    """The surface turned / mirrored by R and moved by T (CVs)."""
+    _, ext = _k()
+    d = ext.surface_cvs(surf)
+    P = np.array(d["points"], float).reshape(-1, 3) @ R.T + T
+    return ext.surface_from_cvs(d["degree_u"], d["degree_v"], [tuple(map(float, q)) for q in P], list(d["knots_u"]),
+                                list(d["knots_v"]), list(d["weights"]) if d.get("weights") else None)
+
+
+def surface_from_sides(raw, p, known=None):
     """(surface, info): the Square through 3 or 4 sampled sides (any order and
-    direction), settings p as the feature's."""
+    direction), settings p as the feature's. known: a list that keeps what was
+    solved, for several patches in one go: one of the same shape (the eight
+    corners of a box) is that one moved there instead of solved again."""
     m = len(raw[0].P)
     if len(raw) == 3:
         # chain the three, then a degenerate 4th side (a point) closes the loop
@@ -1502,12 +1543,22 @@ def surface_from_sides(raw, p):
     weights = [float(p.get(f"w{i}", 1.0)) for i in idx]
     d_old = int(p.get("square_degree", 0) or 0)          # older files: one degree for both
     deg = (int(p.get("sq_degree_u", d_old) or 0), int(p.get("sq_degree_v", d_old) or 0))
-    surf, info = square_surface(sides, conts, weights, deg,
-                                int(p.get("sq_spans_u", 0)), int(p.get("sq_spans_v", 0)),
-                                match=bool(p.get("sq_match", True)), retrim=bool(p.get("sq_retrim", False)),
-                                max_move=float(p.get("sq_move", 5.0)) / 100.0)
+    settings = dict(spans_u=int(p.get("sq_spans_u", 0)), spans_v=int(p.get("sq_spans_v", 0)),
+                    match=bool(p.get("sq_match", True)), retrim=bool(p.get("sq_retrim", False)),
+                    max_move=float(p.get("sq_move", 5.0)) / 100.0)
+    key = (conts, weights, deg, settings)
+    surf = None
+    for key_, sides_, surf_, info_ in known or []:
+        at = _same_shape(sides_, sides) if key_ == key else None
+        if at is not None:
+            surf, info = _moved(surf_, *at), dict(info_)
+            break
+    if surf is None:
+        surf, info = square_surface(sides, conts, weights, deg, **settings)
+        info["corner_notes"] = list(LAST_NOTES)
+        if known is not None and not settings["retrim"]:       # (re-trim changes the sides)
+            known.append((key, sides, surf, info))
     surf = _orient_like_neighbours(surf, sides)
-    info["corner_notes"] = list(LAST_NOTES)
     return surf, info
 
 
