@@ -7233,6 +7233,38 @@ def _exact_tool_fillets(b, sel, r):
     return x
 
 
+def _rim_fillet(b, sel, r):
+    """(b with its rim sel filleted exactly at radius r, None), where sel is
+    one face's whole outline and free-form patches joined by tangent seams
+    are beside it (a cut through a SubD to BREP body), or (None, why not):
+    None when it is not such a rim, else what keeps the ball from rolling
+    round (rimfillet.NoFit). The kernel fails there on many radii that fit
+    (SM_ERR 1001), and its result is kinked by 5-35 deg."""
+    np = _np()
+    if len(sel) < 2 or any(len(e.faces()) != 2 for e in sel):
+        return None, None
+
+    def free_form(f):
+        s = f.surface()
+        if s.is_planar():
+            return False
+        w = ext.surface_cvs(s).get("weights")
+        return not w or max(w) - min(w) <= 1e-9 * max(w)
+    if not any(free_form(f) for e in sel for f in e.faces()):
+        return None, None                      # (planes, cylinders, ...: the kernel is exact there)
+    import rimfillet
+    lo, hi = (np.array(v, float) for v in b.bounding_box())
+    size = float(np.linalg.norm(hi - lo)) or 1.0
+    try:
+        return rimfillet.build(sys.modules[__name__], b, sel, float(r), size)[0], None
+    except rimfillet.NotARim:
+        return None, None
+    except rimfillet.NoFit as exc:
+        return None, str(exc)
+    except Exception:
+        return None, None
+
+
 def _edge_fillet_out(job, b_ring, r, n_edges, exact=False):
     """job_edge_fillet's result for a finished fillet r (saved)."""
     new_faces = []
@@ -7240,7 +7272,10 @@ def _edge_fillet_out(job, b_ring, r, n_edges, exact=False):
         on_in = _input_test(b_ring)
         for f in r.faces():
             if not on_in(f):
-                q = f.interior_point()
+                try:
+                    q = f.interior_point()
+                except Exception:             # (a sliver)
+                    continue
                 new_faces.append([float(q.x), float(q.y), float(q.z)] if hasattr(q, "x") else [float(x) for x in q])
     except Exception:
         new_faces = []
@@ -8004,10 +8039,13 @@ def _edge_fillet_job(job):
                                              continuity=int(job.get("continuity", 1)))
         return sm.fillet_edges(bb, ss, radius=r0, xsect_type=xsect, continuity=int(job.get("continuity", 1)),
                                thumbweight=float(job.get("thumbweight", 1.0)))
-    sel_mids = [_edge_mid(e) for e in sel]
+    sel_mids, no_fit = [_edge_mid(e) for e in sel], None
     if (xsect == 1 and (r1 is None or abs(float(r1) - r0) <= 1e-12) and chord_info is None
             and not job.get("class_a") and job.get("exact", True)):
         x = _exact_tool_fillets(b, sel, r0)       # edges of one curved face: exact rolling-ball fillets
+        if x is not None:
+            return _edge_fillet_out(job, b_ring, x, len(sel), exact=True)
+        x, no_fit = _rim_fillet(b, sel, r0)       # a whole rim across tangent seams (a cut SubD body)
         if x is not None:
             return _edge_fillet_out(job, b_ring, x, len(sel), exact=True)
     first = None
@@ -8049,6 +8087,8 @@ def _edge_fillet_job(job):
             x = _seam_chain_fillet(bs, _edges_at_mids(bs, sel_mids, 1e-6 * size), r0)
             if x is not None:
                 r = x
+        if no_fit and (r is None or r.face_count() == 0):
+            raise RuntimeError(f"no fillet of this radius on the rim: {no_fit}. Try a smaller radius")
         if r is None and first is not None:
             raise first
     if r is None or r.face_count() == 0:

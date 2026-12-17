@@ -239,6 +239,9 @@ jobs:
           "$BLENDER" -b --factory-startup --python tests/test_fillet_exact.py 2>&1 | tee filletexact.log
           grep -E "^FAIL" filletexact.log || true
           grep -q "^ALL OK" filletexact.log
+          "$BLENDER" -b --factory-startup --python tests/test_fillet_cut_subd.py 2>&1 | tee filletcut.log
+          grep -E "^FAIL" filletcut.log || true
+          grep -q "^ALL OK" filletcut.log
           "$BLENDER" -b --factory-startup --python tests/test_shell.py 2>&1 | tee shell.log
           grep -E "^FAIL" shell.log || true
           grep -q "^ALL OK" shell.log
