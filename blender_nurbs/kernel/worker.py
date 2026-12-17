@@ -75,6 +75,15 @@ def world_brep(job, key):
     return to_world(load(job["breps"][key]), job.get("xforms", {}).get(key))
 
 
+def _world_copy(job, key):
+    """world_brep, read from its file once per job: the caller's own copy (it may be cut, moved or consumed)."""
+    kept = job.setdefault("_loaded", {})
+    at = (job["breps"][key], json.dumps(job.get("xforms", {}).get(key)))
+    if at not in kept:
+        kept[at] = world_brep(job, key)
+    return kept[at].copy()
+
+
 def curve(d):
     return ext.curve_from_cvs(d["degree"], [tuple(p) for p in d["points"]], d["knots"],
                               d["weights"] or None)
@@ -241,7 +250,7 @@ class SurfaceCutter:
         self.N = arr["normals"].astype(float)
 
     def _brep(self):
-        return self.brep.copy() if self.brep is not None else world_brep(self.job, self.key)
+        return self.brep.copy() if self.brep is not None else _world_copy(self.job, self.key)
 
     def split(self, b, ref):
         return sm.boolean_with_options(b, self._brep(), operation=sm.BooleanOp.UNION,
@@ -256,22 +265,140 @@ class SurfaceCutter:
         return bool(np.dot(p - self.P[i], self.N[i]) < 0)
 
 
+class _OnEdges:
+    """Is a point within tol of one of these edges, each taken as a polyline of n points? Only edges whose
+    box the point is in are looked at, and an edge is sampled only when the two samples round the point's
+    foot on it do not already settle it (a body with hundreds of edges asks about thousands of points)."""
+
+    def __init__(self, edges, n, tol):
+        np = _np()
+        self.n, self.tol = n, tol
+        self.edges, self.polys = [], []       # polys: None until sampled
+        lo, hi = [], []
+        for e in edges:
+            P = None
+            try:
+                a, z = e.bounding_box()
+            except Exception:
+                P = _edge_poly(e, n)
+                if len(P) < 2:
+                    continue
+                a, z = np.min(P, axis=0), np.max(P, axis=0)
+            self.edges.append(e)
+            self.polys.append(None if P is None else np.asarray(P, float))
+            lo.append(a)
+            hi.append(z)
+        pad = 1.001 * tol
+        self.lo = np.array(lo, float).reshape(-1, 3) - pad
+        self.hi = np.array(hi, float).reshape(-1, 3) + pad
+        self._twins = None
+
+    def _chord(self, i, t, pt):
+        """Is pt within tol of the polyline's segment round parameter t of edge i?"""
+        e, m = self.edges[i], self.n - 1
+        try:
+            t0, t1 = e.parameter_range()
+            if not t1 > t0:
+                return False
+            k = min(max(int((t - t0) / (t1 - t0) * m), 0), m - 1)
+            ax, ay, az = e.point_at(t0 + (t1 - t0) * k / m)
+            bx, by, bz = e.point_at(t0 + (t1 - t0) * (k + 1) / m)
+        except Exception:                     # (left to the sampled polyline)
+            return False
+        dx, dy, dz = bx - ax, by - ay, bz - az
+        rx, ry, rz = pt[0] - ax, pt[1] - ay, pt[2] - az
+        f = min(max((rx * dx + ry * dy + rz * dz) / max(dx * dx + dy * dy + dz * dz, 1e-30), 0.0), 1.0)
+        rx, ry, rz = rx - f * dx, ry - f * dy, rz - f * dz
+        return rx * rx + ry * ry + rz * rz <= self.tol * self.tol
+
+    def __call__(self, pt):
+        np = _np()
+        pt = np.asarray(pt, float)
+        near = np.nonzero(((self.lo <= pt) & (pt <= self.hi)).all(axis=1))[0].tolist()
+        q = tuple(pt.tolist())
+        for i in near:
+            if self.polys[i] is None:
+                try:
+                    _, t, d = self.edges[i].closest_point(q)
+                    if d <= self.tol and self._chord(i, t, q):
+                        return True
+                except Exception:
+                    pass
+        for i in near:
+            P = self.polys[i]
+            if P is None:
+                P = self.polys[i] = np.asarray(_edge_poly(self.edges[i], self.n), float).reshape(-1, 3)
+            if len(P) > 1 and _poly_dist(pt, P) <= self.tol:
+                return True
+        return False
+
+    def _twin(self, e):
+        """The index of the edge that e is an untouched copy of (None: none found)."""
+        def key(x):
+            t0, t1 = x.parameter_range()
+            return (t0, t1) + tuple(round(v / self.tol) for v in x.point_at(0.5 * (t0 + t1)))
+        try:
+            if self._twins is None:
+                self._twins = {key(x): i for i, x in enumerate(self.edges)}
+            return self._twins.get(key(e))
+        except Exception:
+            return None
+
+    def along(self, e, n, also=None):
+        """Are all of e's n sample points but the two ends on these edges (or also(point))? False without any."""
+        pts = _edge_poly(e, n)[1:-1]
+        if not pts:
+            return False
+        i = self._twin(e)
+        t0, t1 = e.parameter_range() if i is not None else (0.0, 0.0)
+        for k, p in enumerate(pts, 1):
+            if i is not None and self._chord(i, t0 + (t1 - t0) * k / (n - 1), p):
+                continue
+            if not (self(p) or (also is not None and also(p))):
+                return False
+        return True
+
+
+class _Nearest:
+    """The face (or edge) nearest to a point, as min() over every one's closest_point gives it (the first of
+    equals): they are asked in the order of their boxes' distance, up to the one whose box is farther than
+    the nearest found."""
+
+    def __init__(self, faces):
+        np = _np()
+        self.faces = faces
+        box = np.array([f.bounding_box() for f in faces], float).reshape(-1, 2, 3)
+        self.lo, self.hi = box[:, 0], box[:, 1]
+        self.slack = 1e-9 * (float(np.abs(box).max()) if len(box) else 0.0)
+
+    def __call__(self, p):
+        """(index, distance)"""
+        np = _np()
+        q = np.asarray(p, float)
+        gap = np.linalg.norm(np.maximum(np.maximum(self.lo - q, q - self.hi), 0.0), axis=1) - self.slack
+        q = tuple(q.tolist())
+        best = None
+        for i in np.argsort(gap, kind="stable").tolist():
+            if best is not None and gap[i] > best[0]:
+                break
+            d = self.faces[i].closest_point(q)[-1]
+            if best is None or (d, i) < best:
+                best = (d, i)
+        return best[1], best[0]
+
+
 def _regions(job, cutters):
     """Fresh split target + face groups (faces joined across ORIGINAL edges such
     as the seam of a revolve), the picked group and each group's side vector."""
     np = _np()
     ref = tuple(job["ref_point"])
-    original = world_brep(job, "target")
-    orig_polys = [np.array(p) for p in (_edge_poly(e, 48) for e in original.edges()) if len(p)]
+    original = _world_copy(job, "target")
     bb = original.bounding_box()
     size = float(np.linalg.norm(np.array(bb[1]) - np.array(bb[0]))) or 1.0
     tol = 1e-5 * size
-    # every segment of them in one array: start, direction, squared length
-    seg0 = np.vstack([P[:-1] for P in orig_polys]) if orig_polys else np.zeros((0, 3))
-    segd = np.vstack([P[1:] - P[:-1] for P in orig_polys]) if orig_polys else seg0
-    seg2 = np.maximum((segd * segd).sum(axis=1), 1e-30)
+    on_original = _OnEdges(original.edges(), 48, 10 * tol)
 
-    b = world_brep(job, "target")
+    b = _world_copy(job, "target")
     for c in cutters:
         b = c.split(b, ref)
         if b is None or b.face_count() == 0:
@@ -284,14 +411,6 @@ def _regions(job, cutters):
             parent[i] = parent[parent[i]]
             i = parent[i]
         return i
-
-    def on_original(pt):
-        if not len(seg0):
-            return False
-        r = pt - seg0
-        t = np.clip((r * segd).sum(axis=1) / seg2, 0, 1)
-        r -= segd * t[:, None]
-        return float((r * r).sum(axis=1).min()) <= (tol * 10) ** 2
 
     # faces sharing an edge that runs ALONG an original edge (e.g. the seam of a
     # revolve) belong to the same region; a cut edge that merely crosses an
@@ -308,8 +427,7 @@ def _regions(job, cutters):
     for k, (e, fs) in shared.items():
         if len(fs) < 2:
             continue
-        pts = _edge_poly(e, 9)[1:-1]
-        if pts and all(on_original(np.array(p)) for p in pts):
+        if on_original.along(e, 9):
             fs = sorted(fs)
             for j in fs[1:]:
                 parent[find(j)] = find(fs[0])
@@ -317,7 +435,7 @@ def _regions(job, cutters):
     for i in range(len(faces)):
         groups.setdefault(find(i), []).append(i)
     groups = list(groups.values())
-    picked_face = min(range(len(faces)), key=lambda i: faces[i].closest_point(ref)[1])
+    picked_face = _Nearest(faces)(ref)[0]
     picked = next(gi for gi, g in enumerate(groups) if picked_face in g)
     sides = []
     for g in groups:
@@ -332,7 +450,9 @@ def _near_edges(brep, tol, skip=()):
     out)? Sampled finely: a 48-point polyline sags off a curved edge by more
     than tol."""
     skip = set(skip)
-    return _near_polys([p for p in (_edge_poly(e, 400) for e in brep.edges() if e not in skip) if len(p)], tol)
+    on = _OnEdges([e for e in brep.edges() if e not in skip], 400, tol)
+    on.brep = brep                # (sampled when asked: the body must last, and stay where it is)
+    return on
 
 
 def _near_polys(polys, tol):
@@ -351,25 +471,26 @@ def _near_polys(polys, tol):
     return on
 
 
-def _rejoin_runs(lp, segs, original, tol):
+def _rejoin_runs(lp, segs, original, tol, known):
     """The loop lp (indices into segs: (edge, forward, start, end)) with runs
     of consecutive pieces of ONE original edge -- split where a cut crossed
     it, at a point that is no vertex of the original -- given back as that
     edge's own curve over their range (a curve in place of the indices).
-    Plain indices for everything else. Open original edges only."""
+    Plain indices for everything else. Open original edges only. known: an
+    empty dict, the same one for every loop on this original."""
     np = _np()
-    oedges = original.edges()
-    overts = [np.array(e.point_at(t), float) for e in oedges for t in e.parameter_range()]
+    if not known:
+        known["edges"] = original.edges()
+        known["ends"] = np.array([e.point_at(t) for e in known["edges"] for t in e.parameter_range()], float)
+    oedges, overts = known["edges"], known["ends"]
 
     def owner(j):
         e = segs[j][0]
         t0, t1 = e.parameter_range()
         best = None
         for f in (0.25, 0.5, 0.75):
-            q = tuple(map(float, e.point_at(t0 + f * (t1 - t0))))
-            ds = [oe.closest_point(q)[2] for oe in oedges]
-            k = int(np.argmin(ds))
-            if ds[k] > 10 * tol or (best is not None and k != best):
+            k, d = known["nearest"](e.point_at(t0 + f * (t1 - t0)))
+            if d > 10 * tol or (best is not None and k != best):
                 return None
             best = k
         oe = oedges[best]
@@ -379,9 +500,11 @@ def _rejoin_runs(lp, segs, original, tol):
         return best
 
     def joint(p):
-        return not any(np.linalg.norm(p - v) <= 10 * tol for v in overts)
+        return not (len(overts) and np.min(np.linalg.norm(overts - p, axis=1)) <= 10 * tol)
 
     try:
+        if "nearest" not in known:
+            known["nearest"] = _Nearest(oedges)
         own = [owner(j) for j in lp]
     except Exception:
         return list(lp)
@@ -447,38 +570,39 @@ def heal_cut_seams(b, original, skip_edges=(), keep=None):
     from trimext import brep_tol
     btol = brep_tol(1e-5, size)      # not the kernel's 0.01: stitched below, short edges stay apart
     on_original = _near_edges(original, 10 * tol, skip_edges)
-    if keep is not None:          # cut edges that stay (Imprint): they count as original
-        on_old, on_keep = on_original, _near_polys(keep, 10 * tol)
-        on_original = lambda pt: on_old(pt) or on_keep(pt)  # noqa: E731
+    on_keep = _near_polys(keep, 10 * tol) if keep is not None else None    # cut edges that stay (Imprint)
 
     def key(e):
         m = _edge_mid(e)
         return None if m is None else tuple(round(float(v) / tol) for v in m)
 
     faces = b.faces()
-    skeys = []
-    for f in faces:
-        try:
-            skeys.append(_surface_key(f.surface()))
-        except Exception:
-            skeys.append(None)
+    skeys = {}
+
+    def skey(i):
+        if i not in skeys:
+            try:
+                skeys[i] = _surface_key(faces[i].surface())
+            except Exception:
+                skeys[i] = None
+        return skeys[i]
     ofaces = original.faces()
-    okeys = {}
+    nearest, okeys = [], {}
 
     def origin(i):
         """Index of the original face piece i lies on (None: none clearly)."""
         if i not in okeys:
             try:
-                p = tuple(map(float, _inner_point(faces[i])))
-                ds = [of.closest_point(p)[1] for of in ofaces]
-                j = int(np.argmin(ds))
-                okeys[i] = j if ds[j] <= 10 * tol else None
+                if not nearest:
+                    nearest.append(_Nearest(ofaces))
+                j, d = nearest[0](_inner_point(faces[i]))
+                okeys[i] = j if d <= 10 * tol else None
             except Exception:
                 okeys[i] = None
         return okeys[i]
 
     def same_surface(i, j):
-        if skeys[i] is not None and skeys[i] == skeys[j]:
+        if skey(i) is not None and skey(i) == skey(j):
             return True
         return origin(i) is not None and origin(i) == origin(j)
 
@@ -501,11 +625,12 @@ def heal_cut_seams(b, original, skip_edges=(), keep=None):
             i = parent[i]
         return i
     for k, us in uses.items():
-        if len(us) != 2 or us[0][1] == us[1][1] or not same_surface(us[0][0], us[1][0]):
+        if len(us) != 2 or us[0][1] == us[1][1]:
             continue
-        pts = _edge_poly(edge_of[k], 7)[1:-1]
-        if pts and all(on_original(np.array(p)) for p in pts):
+        if on_original.along(edge_of[k], 7, on_keep):
             continue                               # an original edge: the seam of a revolve
+        if not same_surface(us[0][0], us[1][0]):   # (last: the costly test, left to the few cut edges)
+            continue
         seams.add(k)
         parent[find(us[0][0])] = find(us[1][0])
     if not seams:
@@ -513,7 +638,7 @@ def heal_cut_seams(b, original, skip_edges=(), keep=None):
     clusters = {}
     for i in range(len(faces)):
         clusters.setdefault(find(i), []).append(i)
-    merged, drop = [], []
+    merged, drop, known = [], [], {}
     for members in clusters.values():
         if not any(k in seams for k, us in uses.items() if us[0][0] in members):
             continue
@@ -586,7 +711,7 @@ def heal_cut_seams(b, original, skip_edges=(), keep=None):
                 curves, sizes = [], []
                 for lp in loops_try:
                     n0 = len(curves)
-                    for item in _rejoin_runs(lp, segs, original, tol):
+                    for item in _rejoin_runs(lp, segs, original, tol, known):
                         if not isinstance(item, int):    # a piece of an original edge, rejoined
                             curves.append(item)
                             continue
@@ -599,7 +724,7 @@ def heal_cut_seams(b, original, skip_edges=(), keep=None):
                             Pc, Wt = Pc[::-1], (list(Wt)[::-1] if Wt else None)
                         curves.append(ext.curve_from_cvs(d["degree"], Pc, U, list(Wt) if Wt else None))
                     sizes.append(len(curves) - n0)
-                one = len({skeys[i] for i in members}) == 1 and skeys[members[0]] is not None
+                one = len({skey(i) for i in members}) == 1 and skey(members[0]) is not None
                 carrier = faces[members[0]].surface() if one else ofaces[origin(members[0])].surface()
                 sd = ext.surface_cvs(carrier)
                 surf = ext.surface_from_cvs(sd["degree_u"], sd["degree_v"], list(sd["points"]), list(sd["knots_u"]),
@@ -675,6 +800,7 @@ def job_trim(job):
         side rule of the clicked one."""
         np = _np()
         owner = {i: gi for gi, g in enumerate(groups) for i in g}
+        nearest = _Nearest(faces)
         label, by_side = {}, {}
         none = tuple(None for _ in sides[picked])
         for mk in marks:
@@ -682,9 +808,7 @@ def job_trim(job):
             side = tuple(mk[2]) if len(mk) > 2 and mk[2] is not None else None
             if side is not None and side != none:
                 by_side[side] = by_side.get(side, False) or keep
-            q = tuple(float(x) for x in pt)
-            fi = min(range(len(faces)), key=lambda i: faces[i].closest_point(q)[1])
-            gi = owner[fi]
+            gi = owner[nearest(pt)[0]]
             if side is not None and sides[gi] != side:
                 continue           # the cut changed (Cut flipped): that point now lies in another kind of region
             label.setdefault(gi, keep)
@@ -721,7 +845,7 @@ def job_trim(job):
             drop = [f for i, f in enumerate(faces) if not any(i in groups[gi] for gi in out_g)]
             if drop:
                 ext.delete_faces(b, drop)
-            results[act] = heal_cut_seams(b, world_brep(job, "target"))
+            results[act] = heal_cut_seams(b, _world_copy(job, "target"))
             continue
         sel = chosen(groups, picked, sides)
         info["selected"] = len(sel)
@@ -738,7 +862,7 @@ def job_trim(job):
                 raise RuntimeError("that would remove the whole surface")
         if drop:
             ext.delete_faces(b, drop)
-        results[act] = heal_cut_seams(b, world_brep(job, "target"))
+        results[act] = heal_cut_seams(b, _world_copy(job, "target"))
     out = {"info": info, "extended": job.get("extended", [])}
     for act, b in results.items():
         save(to_local(b, job.get("xforms", {}).get("target")), job["out"][act])
@@ -1236,15 +1360,17 @@ def _poly_dist(q, P):
     return float(np.min(np.linalg.norm(P[:-1] + seg * t[:, None] - q, axis=1)))
 
 
-def _free_ends(target, cutter, edge_polys, tol):
+def _free_ends(target, cutter, edge_polys, tol, curves=None):
     """End points of the intersection curves of target and cutter that lie
     inside the target (not on one of its edges): where the cut stops short
-    and the cutter has to go on. None when they do not intersect at all."""
+    and the cutter has to go on. None when they do not intersect at all.
+    curves: their intersection curves, when known."""
     np = _np()
-    try:
-        curves = sm.intersect_breps(target, cutter)[0]
-    except Exception:
-        return None
+    if curves is None:
+        try:
+            curves = sm.intersect_breps(target, cutter)[0]
+        except Exception:
+            return None
     if not curves:
         return None
     tips = []
@@ -1290,15 +1416,16 @@ def _target_size(target):
     return float(np.linalg.norm(hi - lo)) or 1.0
 
 
-def extended_surface_cutter(target, cutter):
+def extended_surface_cutter(target, cutter, met=None):
     """The cutting surface, extended at the boundaries where its cut stops
     inside the target until the cut reaches the target's edges (or the
     longest extension tried). A cutter that already cuts across, or that is
-    not a single surface, comes back as it is. Returns (brep, edges extended)."""
+    not a single surface, comes back as it is. met: the intersection curves
+    of the two, when known. Returns (brep, edges extended)."""
     size = _target_size(target)
     tol = 1e-3 * size
     polys = _edge_polys(target)
-    ends = _free_ends(target, cutter, polys, tol)
+    ends = _free_ends(target, cutter, polys, tol, met)
     if not ends or cutter.face_count() != 1:
         return cutter, []
     s0 = cutter.faces()[0].surface()      # a trimmed cutter: its whole surface first
@@ -1522,7 +1649,7 @@ def build_cutters(job, strict):
     across (job['extended'] lists what was). strict: a cutting surface that
     misses the target is an error (Trim), else it is left out (Split)."""
     extend = job.get("extend", False)
-    target = world_brep(job, "target")
+    target = _world_copy(job, "target")
     cutters, extended = [], []
     for i, c in enumerate(job.get("curves", [])):
         if _pulled(target, c):
@@ -1545,8 +1672,9 @@ def build_cutters(job, strict):
                 extended.append({"curve": i, "ends": ends})
         cutters.append(CurveCutter(c, direction, job.get("reach", "BOTH")))
     for key in job.get("cutter_breps", []):
-        cut = world_brep(job, key)
-        if not sm.intersect_breps(target, cut)[0]:
+        cut = _world_copy(job, key)
+        met = sm.intersect_breps(target, cut)[0]
+        if not met:
             if strict:
                 raise RuntimeError("cutter surface does not intersect the target")
             continue
@@ -1558,7 +1686,7 @@ def build_cutters(job, strict):
             else:
                 brep = None
         elif extend:
-            brep, edges = extended_surface_cutter(target, cut)
+            brep, edges = extended_surface_cutter(target, cut, met)
             if edges:
                 extended.append({"surface": key, "edges": edges})
             else:
@@ -1578,17 +1706,19 @@ def _inner_point(f, n=13):
         surf = f.surface()
         E = [np.array(p) for p in (_edge_poly(e, 64) for e in f.edges()) if len(p)]
         E = np.vstack(E) if E else None
-        best, best_d = None, -1.0
-        for u in np.linspace(u0, u1, n + 2)[1:-1]:
-            for v in np.linspace(v0, v1, n + 2)[1:-1]:
-                if f.classify_uv(float(u), float(v)) != "inside":
-                    continue
-                p = np.array(surf.evaluate(float(u), float(v)))
-                d = float(np.min(np.linalg.norm(E - p, axis=1))) if E is not None else 0.0
-                if d > best_d:
-                    best, best_d = p, d
-        if best is not None:
-            return best
+        at = [(float(u), float(v)) for u in np.linspace(u0, u1, n + 2)[1:-1] for v in np.linspace(v0, v1, n + 2)[1:-1]]
+        if E is None:
+            at = [uv for uv in at if f.classify_uv(*uv) == "inside"]
+            if at:
+                return np.array(surf.evaluate(*at[0]))
+        else:
+            # every point's distance first, then the trim test from the farthest on: it is asked a few times
+            P = np.array([surf.evaluate(*uv) for uv in at], float)
+            d = np.concatenate([np.min(np.linalg.norm(E[None] - p[:, None], axis=2), axis=1)
+                                for p in np.array_split(P, max(1, len(P) * len(E) // 200000))])
+            for i in np.argsort(-d, kind="stable").tolist():
+                if f.classify_uv(*at[i]) == "inside":
+                    return P[i]
     except Exception:
         pass
     return np.array(f.interior_point())
