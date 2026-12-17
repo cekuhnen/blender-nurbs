@@ -255,7 +255,9 @@ def store_rims(obj, mids_local, info, Mi=None, text=None):
     panel: its faces (a point inside each, local, and the key of the surface
     under it from the step's result `text`: highlighted while the step is
     open), what became of its rims (closed edges), and whether every face of
-    the fillet is a rim (then the Class-A settings have nothing to do)."""
+    the fillet is a rim (then the Class-A settings have nothing to do).
+    Also "rims": the whole smooth rims among the picks (kernel/rimpick.py), by
+    which a rebuild finds them again; a rebuild that followed them keeps them."""
     try:
         d = json.loads(obj.get(PROP_RIMS, "{}"))
     except ValueError:
@@ -264,6 +266,11 @@ def store_rims(obj, mids_local, info, Mi=None, text=None):
     if Mi is None:
         Mi = _world(obj).inverted()
     entry = {}
+    if info.get("rims") is not None:
+        entry["rims"] = [{"picks": r["picks"], "pts": [[float(x) for x in (Mi @ Vector(q))] for q in r["pts"]]}
+                         for r in info["rims"]]
+    elif (d.get(key) or {}).get("rims") is not None:
+        entry["rims"] = d[key]["rims"]
     if info.get("rings"):
         entry.update(rings=info["rings"], only=bool(info.get("rims_only")))
     if info.get("new_faces"):
@@ -457,6 +464,8 @@ def move_rims(obj, old_mids, pt):
             continue
         if entry.get("faces"):
             entry["faces"] = [pt(q) for q in entry["faces"]]
+        for r in entry.get("rims") or []:
+            r["pts"] = [pt(q) for q in r["pts"]]
         out[_mids_key([pt(m) for m in mids])] = entry
     if out:
         obj[PROP_RIMS] = json.dumps(out)
@@ -617,10 +626,29 @@ def soft_corners(obj, text, info, p):
     return text
 
 
+def picked_rims(obj, mids_local):
+    """[{"picks", "pts" (local)}]: the whole smooth rims among a fillet step's
+    picks, kept by store_rims. A step from before they were kept: told from
+    the fillet faces it left on the body, if they close a ring."""
+    info = rims_of(obj, mids_local) or {}
+    if info.get("rims") is not None:
+        return info["rims"]
+    if not info.get("faces") or store.PROP_BREP not in obj:
+        return []
+    try:
+        from .kernel import rimpick
+        return rimpick.rims_in_result(store.get_brep(obj), info["faces"], mids_local)
+    except Exception as exc:
+        print("NURBS fillet rims:", exc)
+        return []
+
+
 def apply_edge_fillet(obj, text, inputs, p):
     M = _world(obj)
+    rims = [{"picks": r["picks"], "pts": [list(M @ Vector(q)) for q in r["pts"]]}
+            for r in picked_rims(obj, p["mids_local"])]
     mids = [list(M @ Vector(m)) for m in p["mids_local"]]
-    info, breps = jobs.run("edge_fillet", {"target": (text, jobs.xform(obj))}, ["result"], edge_mids=mids,
+    info, breps = jobs.run("edge_fillet", {"target": (text, jobs.xform(obj))}, ["result"], edge_mids=mids, rims=rims,
                         shape=p.get("shape", "CIRCULAR"), radius=p["radius"], end_radius=p.get("end_radius"),
                         chord=p["radius"] if (p.get("chord") and p.get("shape") != "SOFT") else None,
                         continuity=int(p.get("continuity", 1)), thumbweight=p.get("thumbweight", 1.0), loose=True,
@@ -633,6 +661,8 @@ def apply_edge_fillet(obj, text, inputs, p):
         obj["nproto_class_a"] = json.dumps(info["class_a"])
     elif "nproto_class_a" in obj:
         del obj["nproto_class_a"]
+    if rims:                              # (told from an older step's faces: kept from now on)
+        info["rims"] = rims
     store_rims(obj, p["mids_local"], info, M.inverted(), breps["result"])
     note_picks(info)
     return breps["result"]

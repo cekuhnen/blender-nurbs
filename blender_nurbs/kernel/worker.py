@@ -8008,6 +8008,8 @@ def job_edge_fillet(job):
     out = _edge_fillet_job(job)
     if job.get("_skipped_tangent") and isinstance(out, dict):
         out["skipped_tangent"] = job["_skipped_tangent"]
+    if job.get("_rims") is not None and isinstance(out, dict):
+        out["rims"] = job["_rims"]            # whole rims among the picks, world (steps.store_rims)
     return out
 
 
@@ -8066,6 +8068,24 @@ class _EdgeMatch:
         return i, di, (min(rest) if rest else float("inf"))
 
 
+def _follow_rims(job, b, edges, took, size):
+    """The edges the picks mean, from those their points took (one each): the
+    picks that were a whole smooth rim (job["rims"]) take the whole rim it has
+    become, wherever seams cross it by now (rimpick). With none kept yet and
+    the picks on their edges, job["_rims"] are the rims among them, for the
+    step to keep."""
+    import rimpick
+    far = job.get("_pick_far")
+    try:
+        if job.get("rims"):
+            return rimpick.follow(sm, b, edges, job["rims"], took, far, size)
+        if far is None or all(d <= 1e-4 for d, _ in far):
+            job["_rims"] = rimpick.rims_among(b, edges, took)
+    except Exception as exc:
+        print("rims:", exc, file=sys.stderr)
+    return list(dict.fromkeys(took))
+
+
 def _edge_fillet_job(job):
     np = _np()
     b = world_brep(job, "target")
@@ -8081,9 +8101,9 @@ def _edge_fillet_job(job):
     # history rebuilds: upstream edits move the edges, so match more loosely
     tol = (0.08 if job.get("loose") else 1e-3) * (float(np.linalg.norm(hi - lo)) or 1.0)
     shared_idx = [i for i, e in enumerate(edges) if len(e.faces()) == 2]
-    picked = []
     size = float(np.linalg.norm(hi - lo)) or 1.0
     match = _EdgeMatch(edges, mids, shared_idx, size) if job.get("loose") and shared_idx else None
+    took = []                                 # the edge each point took
     for m in job["edge_mids"]:
         d = np.linalg.norm(mids - np.array(m), axis=1)
         if match is not None:     # history rebuild: the edge that CAN be filleted nearest the point
@@ -8097,8 +8117,8 @@ def _edge_fillet_job(job):
             raise RuntimeError("an edge could not be found again (did the object change?)")
         if len(edges[i].faces()) != 2:
             raise RuntimeError("only edges shared by two faces can be filleted -- Join the surfaces first")
-        if i not in picked:
-            picked.append(i)
+        took.append(i)
+    picked = _follow_rims(job, b, edges, took, size)
     sel = [edges[i] for i in picked]
     # an edge where the faces meet tangent (a fillet's or blend's seam) has no
     # corner to round off: the kernel only says SM_ERR_INVALID_INPUT there

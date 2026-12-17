@@ -116,9 +116,11 @@ def _dist_poly(P, q):
     return subsel._dist_poly(P, q) if P is not None and len(P) > 1 else np.inf
 
 
-def resolve(temp, e):
+def resolve(temp, e, rims=()):
     """What step e's stored picks take in temp's geometry (the body before the
-    step), as the rebuild finds them: [(index or None, nearest, next) / size]."""
+    step), as the rebuild finds them: [(index or None, nearest, next) / size].
+    rims: an edge fillet's whole rims (steps.picked_rims); their edges may be
+    more or fewer than the picks."""
     op, p = e["op"], e["params"]
     pts = stored_points(op, p)
     b = store.get_brep(temp)
@@ -143,6 +145,13 @@ def resolve(temp, e):
                 i = min(near, key=lambda k: float(np.linalg.norm(mids[k] - q)))
             rest = [v for k, v in ds.items() if k != i]
             out.append((i, ds[i] / size, (min(rest) if rest else np.inf) / size))
+        if rims and out and all(i is not None for i, _, _ in out):
+            from .kernel import rimpick
+            took, far = [i for i, _, _ in out], [[d1, d2] for _, d1, d2 in out]
+            ids = rimpick.follow(store._k()[0], b, b.edges(), rims, took, far, size)
+            off = {i: far[n] for n, i in enumerate(took)}
+            of_rim = next((far[n] for r in rims for n in r["picks"] if n < len(far)), [0.0, np.inf])
+            out = [(i, *off.get(i, of_rim)) for i in ids]
         return out
     faces = b.faces()
     normals = p.get("normals_local") or ([p["normal_local"]] if p.get("normal_local") else None)
@@ -291,7 +300,8 @@ def start(context, obj, k):
     for m in getattr(obj.data, "materials", []):
         me.materials.append(m)
     temp[PROP_OF] = obj.name
-    found = resolve(temp, e)
+    rims = steps.picked_rims(obj, e["params"]["mids_local"]) if e["op"] == "edge_fillet" else ()
+    found = resolve(temp, e, rims)
     v = _view()
     SESSION.clear()
     SESSION.update(obj=obj.name, temp=temp.name, index=k, kind=kind, op=e["op"], hidden=obj.hide_get(),
