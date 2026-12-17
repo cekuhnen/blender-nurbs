@@ -25,7 +25,8 @@ samples.
 Each Newton step is the least move (identity plus second differences of the
 moves, per face grid) meeting the linearised conditions, from one sparse
 factorisation of the KKT system (kernel.KKTFactor), reused for a few cheap
-steps after it. Star points stay on the SubD's limit points, crease and border
+steps after it; the next Newton step keeps its ordering and analysis (the
+pattern stays). Star points stay on the SubD's limit points, crease and border
 curves are the SubD's own (exact cubics), the CV strips by faces that stay
 bicubic are the SubD's, so those faces join exactly too."""
 import math
@@ -664,6 +665,13 @@ def build(sb, conv, g2=True, kernel=None, opts=None):
     Mr, Mc = np.concatenate(Mr_l).astype(np.int64), np.concatenate(Mc_l).astype(np.int64)
     Mv = np.concatenate(Mv_l)
 
+    # the KKT factorisation, kept from step to step, and from the last solve of this cage when the same faces are
+    # solved again (a vertex being dragged): its ordering and analysis depend only on which cells meet which
+    how = (opts.get("delta", 1e-13), bool(opts.get("eigen_only", False)))
+    factor = (prev.pop("factor", None) or {}) if inc is not None else {}
+    if factor and not (factor["how"] == how and all(np.array_equal(a, b) for a, b in zip(factor["M"], (Mr, Mc, Mv)))):
+        factor = {}
+
     def apply(Pc, dx):
         Pn = Pc.copy()
         Pn[free] += dx.reshape(-1, 3)
@@ -678,8 +686,16 @@ def build(sb, conv, g2=True, kernel=None, opts=None):
         sel = live[r_]
         rr = mapr[r_[sel]]
         sq = np.sqrt(nrm[live])
-        K = kernel.KKTFactor(Mr, Mc, Mv, 3 * n, rr.astype(np.int64), c_[sel].astype(np.int64), v_[sel] / sq[rr],
-                             int(live.sum()), opts.get("delta", 1e-13), bool(opts.get("eigen_only", False)))
+        cr, cc, cv, mc = rr.astype(np.int64), c_[sel].astype(np.int64), v_[sel] / sq[rr], int(live.sum())
+        K = factor.get("K")
+        # the same conditions on the same cells as the last time: only the numbers are factorised again (refactor
+        # compares the pattern, which changes with live, and says False when it is another one)
+        if K is None or not K.refactor(cr, cc, cv, mc):
+            factor.clear()
+            K = None                                               # (a factorisation is large: freed before the next)
+            K = kernel.KKTFactor(Mr, Mc, Mv, 3 * n, cr, cc, cv, mc, *how)
+            if hasattr(K, "refactor"):                             # (an older kernel lacks it: made anew each step)
+                factor.update(K=K, M=(Mr, Mc, Mv), how=how)
         return K, live, sq
 
     def solve_with(K, live, sq, res, Pc, anchored, refine):
@@ -702,6 +718,7 @@ def build(sb, conv, g2=True, kernel=None, opts=None):
         for it in range(steps):
             if not len(res) or hist[-1] < tol:
                 break
+            K = None
             K, live, sq = factor_at(res, J)
             cur = hist[-1]
             # (from the G1 start with the star points' rings held one anchored step is enough: they keep it near)
@@ -758,7 +775,8 @@ def build(sb, conv, g2=True, kernel=None, opts=None):
             "seconds": time.perf_counter() - T0, "degree": p,
             "local": None if inc is None else {"fallback": False, "faces": len(inc), "of": len(faces_i),
                                                "moved": len(moved)},
-            "state": {"keys": uniq, "P": P_fit, "Pc": Pc.copy(), "V": np.array(V, float), "g2": g2, "p": p}}
+            "state": {"keys": uniq, "P": P_fit, "Pc": Pc.copy(), "V": np.array(V, float), "g2": g2, "p": p,
+                      "factor": factor}}
 
     nets, knots = [], []
     for f in range(m):
