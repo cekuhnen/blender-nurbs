@@ -918,7 +918,7 @@ def split_info(inputs, p, notes=None):
     "S<i>" and surface edges), in the worker's region order: {"texts": local
     brep texts, "points": a world point inside each, "areas", "sides"}. With
     p["solids"] a closed solid comes apart into closed solids ("solid": True,
-    their "volumes" and whether each "closed"). With
+    and whether each "closed"). With
     p["extend"] (the default) a cutter whose cut stops inside the body is
     extended until it reaches across; `notes` (a list) receives what was."""
     import hashlib
@@ -943,7 +943,7 @@ def split_info(inputs, p, notes=None):
     n = info["regions"]
     out = {"texts": [breps[f"region{i}"] for i in range(n)], "points": info.get("points", []),
            "areas": info.get("areas", []), "sides": info.get("sides", []), "solid": bool(info.get("solid")),
-           "volumes": info.get("volumes", []), "closed": info.get("closed", [])}
+           "closed": info.get("closed", [])}
     if len(_split_cache) > 16:
         _split_cache.clear()
     _split_cache[key] = (out, said)

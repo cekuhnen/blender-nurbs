@@ -164,6 +164,7 @@ def gui():
         # an undo step made while the coarse mesh shows
         with over():
             bpy.ops.ed.undo_push(message="a")
+            store._meshes.clear()               # (a remembered exact mesh would show at once)
             features.rebuild(obj("Box"), ctx, force=True)
             first = waits("Box")
             bpy.ops.ed.undo_push(message="rebuilt")
@@ -184,6 +185,7 @@ def gui():
             return _wk(o, b, c, a, e, m, draft)
         store._write_kernel_mesh = spy2
         for k in range(5):
+            store._meshes.clear()
             with over():
                 features.rebuild(obj("Box"), ctx, force=True)
             yield 0.15

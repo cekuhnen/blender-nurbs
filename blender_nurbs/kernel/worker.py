@@ -321,7 +321,7 @@ def _regions(job, cutters):
     picked = next(gi for gi, g in enumerate(groups) if picked_face in g)
     sides = []
     for g in groups:
-        f = max((faces[i] for i in g), key=lambda fc: fc.area(1e-3))
+        f = _largest((faces[i] for i in g), 1e-3)
         p = _inner_point(f)          # not on an edge, where the side is ambiguous
         sides.append(tuple(c.inside(p) for c in cutters))
     return b, faces, groups, picked, sides
@@ -1842,6 +1842,27 @@ def _solid_cells(b, caps, size):
     return result
 
 
+ROUGH_ACC = 0.1          # a few per cent off at most, where 1e-3 took up to 100 times as long
+ROUGH_SHARE = 0.85       # rough areas nearer than this to the largest are measured again properly
+
+
+def _largest(faces, *acc):
+    """The face of the largest area(*acc). Most are ruled out by a rough area."""
+    faces = list(faces)
+    if len(faces) > 1:
+        rough = [f.area(ROUGH_ACC) for f in faces]
+        top = max(rough)
+        faces = [f for f, a in zip(faces, rough) if a >= ROUGH_SHARE * top]
+    return faces[0] if len(faces) == 1 else max(faces, key=lambda f: f.area(*acc))
+
+
+def _areas_to_sort(parts):
+    """The parts' areas, good enough to sort them by: rough, those near another's measured again properly."""
+    rough = [p.area(ROUGH_ACC) for p in parts]
+    return [p.area() if any(j != i and min(a, o) >= ROUGH_SHARE * max(a, o) for j, o in enumerate(rough)) else a
+            for i, (p, a) in enumerate(zip(parts, rough))]
+
+
 def _cell_brep(b, caps, cell, tol):
     """One piece of a split solid: its faces of b and of the caps stitched
     into a closed body."""
@@ -1861,15 +1882,17 @@ def _cell_brep(b, caps, cell, tol):
     res = sm.stitch_advanced(part, tol, squeeze_small_edges=False, making_manifold_solid=True)
     out = res[0]
     try:
-        sm.unify_normals(out, max(out.faces(), key=lambda f: f.area()), 100)
+        sm.unify_normals(out, _largest(out.faces()), 100)
     except Exception:
         pass
     try:
         h = sm.heal_brep(out)
-        if h is not None and h.is_manifold_solid() and abs(h.volume(SIGN_ACC)) > 0:
-            out = h
+        # (before the save in any case: volume() also gives edges the trim curves the kernel left out)
+        if h is not None and h.is_manifold_solid() and abs(h.volume(ROUGH_ACC)) > 0:
+            return h
     except Exception:
         pass
+    _volume(out, ROUGH_ACC)
     return out
 
 
@@ -1912,22 +1935,17 @@ def _job_split_solid(job, cutters, solid):
         save(to_local(part, x), job["out"]["KEEP"] if "KEEP" in job.get("out", {})
              else os.path.join(job["out_dir"], "out_KEEP.sm"))
         return {"regions": len(cells), "solid": True, "closed": bool(part.is_manifold_solid())}
-    areas, points, closed, volumes = [], [], [], []
+    parts, points, closed = [], [], []
     for gi, cell in enumerate(cells):
         part = _cell_brep(b, caps, cell, tol)
-        f = max(part.faces(), key=lambda fc: fc.area(1e-3))
-        points.append([float(v) for v in _inner_point(f)])
-        ok = bool(part.is_manifold_solid())
-        closed.append(ok)
-        try:
-            volumes.append(abs(float(part.volume(REPORT_ACC))) if ok else 0.0)
-        except Exception:
-            volumes.append(0.0)
-        areas.append(part.area())
+        points.append([float(v) for v in _inner_point(_largest(part.faces(), 1e-3))])
+        closed.append(bool(part.is_manifold_solid()))
+        parts.append(part)
+    areas = _areas_to_sort(parts)
+    for gi, part in enumerate(parts):
         save(to_local(part, x), os.path.join(job["out_dir"], f"out_region{gi}.sm"))
     return {"regions": len(cells), "areas": areas, "extended": job.get("extended", []), "points": points,
-            "sides": [[None] * len(cutters) for _ in cells], "picked": 0, "solid": True, "closed": closed,
-            "volumes": volumes}
+            "sides": [[None] * len(cutters) for _ in cells], "picked": 0, "solid": True, "closed": closed}
 
 
 def job_split(job):
@@ -1957,7 +1975,7 @@ def job_split(job):
     x = job.get("xforms", {}).get("target")
     areas, points = [], []
     for g in groups:   # a point inside each region (world), the one its side is judged at
-        f = max((faces[i] for i in g), key=lambda fc: fc.area(1e-3))
+        f = _largest((faces[i] for i in g), 1e-3)
         points.append([float(v) for v in _inner_point(f)])
     for gi, g in enumerate(groups):
         part = b.copy()

@@ -124,12 +124,15 @@ SmBSplineCurve* as_bspline_curve(SmCurve* c)
 
 // The quasi-definite system K = [[M, C^T], [C, -delta s I]] (s: M's mean diagonal), factorised once and
 // solved many times; each solve refines against delta = 0. Supernodal LDL^T from Accelerate on macOS,
-// Eigen's simplicial LDL^T elsewhere (or on request).
+// Eigen's simplicial LDL^T elsewhere (or on request). refactor() takes new values of C on the same
+// triplets and keeps the ordering and the symbolic analysis.
 class KKTFactor
 {
 public:
-    KKTFactor(const SpMat& M, const SpMat& C, double delta, bool eigen_only)
-        : n_(M.rows()), m_(C.rows())
+    // cr, cc: C's triplets, as C was made from them (kept for refactor)
+    KKTFactor(const SpMat& M, const SpMat& C, double delta, bool eigen_only,
+              std::vector<std::int64_t> cr = {}, std::vector<std::int64_t> cc = {})
+        : n_(M.rows()), m_(C.rows()), cr_(std::move(cr)), cc_(std::move(cc))
     {
         using clock = std::chrono::steady_clock;
         auto t0 = clock::now();
@@ -174,14 +177,7 @@ public:
                     }
                 cs_[k + 1] = static_cast<long>(ri_.size());
             }
-            SparseMatrixStructure st{};
-            st.rowCount = static_cast<int>(N);
-            st.columnCount = static_cast<int>(N);
-            st.columnStarts = cs_.data();
-            st.rowIndices = ri_.data();
-            st.attributes.kind = SparseSymmetric;
-            st.attributes.triangle = SparseLowerTriangle;
-            st.blockSize = 1;
+            SparseMatrixStructure st = structure();
             SparseSymbolicFactorOptions so{};
             so.control = SparseDefaultControl;
             so.orderMethod = SparseOrderDefault;
@@ -198,7 +194,7 @@ public:
                 SparseCleanup(sym_);
                 throw std::runtime_error("KKT factorisation failed");
             }
-            accelerate_ = true;
+            accelerate_ = ok_ = true;
             auto t3 = clock::now();
             times_ = {sec(t1 - t0), sec(t2 - t1), sec(t3 - t2)};
             return;
@@ -210,6 +206,7 @@ public:
         ldlt_->factorize(K);
         if (ldlt_->info() != Eigen::Success)
             throw std::runtime_error("KKT factorisation failed");
+        ok_ = true;
         auto t3 = clock::now();
         times_ = {sec(t1 - t0), sec(t2 - t1), sec(t3 - t2)};
     }
@@ -226,9 +223,56 @@ public:
     KKTFactor(const KKTFactor&) = delete;
     KKTFactor& operator=(const KKTFactor&) = delete;
 
+    // Is C's pattern this one, triplet by triplet (so M and the sizes are the only things taken on trust)?
+    bool same_pattern(const std::int64_t* cr, const std::int64_t* cc, size_t nnz, std::int64_t m) const
+    {
+        return ok_ && m == m_ && nnz == cr_.size() && std::equal(cr_.begin(), cr_.end(), cr)
+            && std::equal(cc_.begin(), cc_.end(), cc);
+    }
+
+    // Factorise again with C's new values (same_pattern must hold; M and delta as they were).
+    void refactor(const double* cv)
+    {
+        using clock = std::chrono::steady_clock;
+        auto t0 = clock::now();
+        if (slot_lo_.size() != cr_.size())
+            find_slots();
+        double* k = K_.valuePtr();
+        for (size_t i = 0; i < cr_.size(); ++i)
+            k[slot_lo_[i]] = 0.0;
+        for (size_t i = 0; i < cr_.size(); ++i)                    // duplicates add up, in the triplets' order
+            k[slot_lo_[i]] += cv[i];
+        for (size_t i = 0; i < cr_.size(); ++i)
+            k[slot_up_[i]] = k[slot_lo_[i]];
+        ok_ = false;                                               // (until the numeric part is done)
+#ifdef __APPLE__
+        if (accelerate_)
+        {
+            const std::int64_t* outer = K_.outerIndexPtr();
+            for (std::int64_t c = 0; c < n_ + m_; ++c)             // the lower triangle: each column's last entries
+                std::copy(k + outer[c + 1] - (cs_[c + 1] - cs_[c]), k + outer[c + 1], va_.data() + cs_[c]);
+            auto t1 = clock::now();
+            SparseRefactor(SparseMatrix_Double{structure(), va_.data()}, &fac_);
+            if (fac_.status != SparseStatusOK)
+                throw std::runtime_error("KKT factorisation failed");
+            times_ = {sec(t1 - t0), 0.0, sec(clock::now() - t1)};
+            ok_ = true;
+            return;
+        }
+#endif
+        auto t1 = clock::now();
+        ldlt_->factorize(K_);
+        if (ldlt_->info() != Eigen::Success)
+            throw std::runtime_error("KKT factorisation failed");
+        times_ = {sec(t1 - t0), 0.0, sec(clock::now() - t1)};
+        ok_ = true;
+    }
+
     // [x; y] for the right side [rx; ry], with a few refinement steps against the delta = 0 system
     Eigen::VectorXd solve(const Eigen::VectorXd& b, int refine = 3) const
     {
+        if (!ok_)
+            throw std::runtime_error("the last KKT refactorisation failed");
         Eigen::VectorXd s = raw(b);
         for (int it = 0; it < refine; ++it)
         {
@@ -258,7 +302,40 @@ private:
 #endif
         return ldlt_->solve(b);
     }
+    // Where each triplet of C lies in K: in C's block below M, and in its transpose
+    void find_slots()
+    {
+        const std::int64_t* outer = K_.outerIndexPtr();
+        const std::int64_t* inner = K_.innerIndexPtr();
+        auto at = [&](std::int64_t row, std::int64_t col) {
+            return std::lower_bound(inner + outer[col], inner + outer[col + 1], row) - inner;
+        };
+        slot_lo_.resize(cr_.size());
+        slot_up_.resize(cr_.size());
+        for (size_t i = 0; i < cr_.size(); ++i)
+        {
+            slot_lo_[i] = at(n_ + cr_[i], cc_[i]);
+            slot_up_[i] = at(cc_[i], n_ + cr_[i]);
+        }
+    }
+#ifdef __APPLE__
+    SparseMatrixStructure structure()
+    {
+        SparseMatrixStructure st{};
+        st.rowCount = static_cast<int>(n_ + m_);
+        st.columnCount = static_cast<int>(n_ + m_);
+        st.columnStarts = cs_.data();
+        st.rowIndices = ri_.data();
+        st.attributes.kind = SparseSymmetric;
+        st.attributes.triangle = SparseLowerTriangle;
+        st.blockSize = 1;
+        return st;
+    }
+#endif
     std::int64_t n_, m_;
+    std::vector<std::int64_t> cr_, cc_;                            // C's triplets
+    std::vector<std::int64_t> slot_lo_, slot_up_;                  // ... and their places in K (made on first use)
+    bool ok_ = false;                                              // factorised: solve() may be called
     SpMat K_;
     double reg_ = 0.0;
     std::unique_ptr<Eigen::SimplicialLDLT<SpMat>> ldlt_;
@@ -750,12 +827,27 @@ void bind_usd(py::module_& m)
                          const I64& cr, const I64& cc, const F64& cv, std::int64_t m, double delta, bool eigen_only) {
                  SpMat M = sparse_from(mr, mc, mv, n, n);
                  SpMat C = sparse_from(cr, cc, cv, m, n);
+                 std::vector<std::int64_t> r(cr.data(), cr.data() + cr.size()), c(cc.data(), cc.data() + cc.size());
                  py::gil_scoped_release nogil;
-                 return std::make_unique<KKTFactor>(M, C, delta, eigen_only);
+                 return std::make_unique<KKTFactor>(M, C, delta, eigen_only, std::move(r), std::move(c));
              }),
              py::arg("mr"), py::arg("mc"), py::arg("mv"), py::arg("n"),
              py::arg("cr"), py::arg("cc"), py::arg("cv"), py::arg("m"),
              py::arg("delta") = 1e-12, py::arg("eigen_only") = false)
+        .def("refactor",
+             [](KKTFactor& k, const I64& cr, const I64& cc, const F64& cv, std::int64_t m) {
+                 if (cr.size() != cv.size() || cc.size() != cv.size())
+                     throw std::invalid_argument("cr, cc and cv differ in length");
+                 if (!k.same_pattern(cr.data(), cc.data(), static_cast<size_t>(cr.size()), m))
+                     return false;
+                 py::gil_scoped_release nogil;
+                 k.refactor(cv.data());
+                 return true;
+             },
+             py::arg("cr"), py::arg("cc"), py::arg("cv"), py::arg("m"),
+             "Factorise again with new values of C, keeping M, delta and the symbolic analysis. Returns False and "
+             "changes nothing when C's triplets (rows, columns, their order) are not those it was made with. After "
+             "a failed factorisation (RuntimeError) the object cannot be used any more.")
         .def("solve",
              [](const KKTFactor& k, const F64& rx, const F64& ry, int refine) {
                  if (rx.size() != k.n() || ry.size() != k.m())
