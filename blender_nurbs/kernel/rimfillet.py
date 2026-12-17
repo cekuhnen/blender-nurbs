@@ -18,6 +18,7 @@ own edges, patches wholly above the contact line go.
 
 Pure numpy + the kernel module (no bpy): imported by worker.py."""
 
+import copy
 import math
 
 import numpy as np
@@ -41,6 +42,44 @@ def _unit(x):
     return x / (np.linalg.norm(x) or 1.0)
 
 
+# Single points and vectors: plain numbers. A kernel evaluation takes 0.2-0.4 us, np.cross alone 7 us.
+
+def _cross3(a, b):
+    ax, ay, az = a
+    bx, by, bz = b
+    return ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx
+
+
+def _dot3(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _zero(f, a, b, fa, fb, xtol, ftol=0.0):
+    """Where f, of different signs at a and b (values fa, fb), changes its sign between them: to xtol, or
+    |f| <= ftol. Chandrupatla's method: inverse quadratic steps where they are safe, else halving."""
+    c, fc, t = a, fa, 0.5
+    for _ in range(100):
+        x = a + t * (b - a)
+        fx = f(x)
+        if (fx > 0) == (fa > 0):
+            c, fc = a, fa
+        else:
+            c, b, fc, fb = b, a, fb, fa
+        a, fa = x, fx
+        m, fm = (a, fa) if abs(fa) < abs(fb) else (b, fb)
+        w = abs(b - a)
+        if abs(fm) <= ftol or w <= xtol:
+            return m
+        tl = 0.5 * xtol / w
+        xi, ph = (a - b) / (c - b), (fa - fb) / (fc - fb)
+        if ph * ph < xi and (1.0 - ph) ** 2 < 1.0 - xi:
+            t = fa / (fb - fa) * fc / (fb - fc) + (c - a) / (b - a) * fa / (fc - fa) * fb / (fc - fb)
+        else:
+            t = 0.5
+        t = min(max(t, tl), 1.0 - tl)
+    return m
+
+
 class _Wall:
     """One patch: its point and unit normal on the ball's side at (u, v)."""
 
@@ -53,22 +92,38 @@ class _Wall:
     def clamp(self, uv):
         return np.array([min(max(uv[0], self.du[0]), self.du[1]), min(max(uv[1], self.dv[0]), self.dv[1])])
 
+    def raw(self, u, v):
+        """(point, d/du, d/dv, unit normal) as plain numbers"""
+        p, su, sv = self.S.derivatives(u, v)
+        x, y, z = _cross3(su, sv)
+        k = self.sign / (math.sqrt(x * x + y * y + z * z) or 1.0)
+        return p, su, sv, (x * k, y * k, z * k)
+
     def frame(self, uv):
-        p, su, sv = (np.array(x, float) for x in self.S.derivatives(float(uv[0]), float(uv[1])))
-        return p, su, sv, _unit(np.cross(su, sv)) * self.sign
+        p, su, sv, n = self.raw(float(uv[0]), float(uv[1]))
+        return np.array(p), np.array(su), np.array(sv), np.array(n)
 
     def foot(self, q):
-        _, uvs, _ = self.sm.surface_closest_point(self.S, tuple(map(float, q)))
+        x, y, z = q = tuple(map(float, q))
+        _, uvs, _ = self.sm.surface_closest_point(self.S, q)
+        (u0, u1), (v0, v1) = self.du, self.dv
         uv = uvs[0]
-        uv = self.clamp((uv.x, uv.y) if hasattr(uv, "x") else (uv[0], uv[1]))
+        u, v = (uv.x, uv.y) if hasattr(uv, "x") else (uv[0], uv[1])
+        u, v = min(max(u, u0), u1), min(max(v, v0), v1)
+        tiny = 1e-14 * max(u1 - u0, v1 - v0)
         for _ in range(4):                     # polished: the kernel's foot is ~1e-4 exact in uv
-            p, su, sv, _n = self.frame(uv)
-            J = np.stack([su, sv], 1)
-            d = np.linalg.lstsq(J, np.asarray(q, float) - p, rcond=None)[0]
-            uv = self.clamp(uv + d)
-            if np.abs(d).max() < 1e-14 * max(self.du[1] - self.du[0], self.dv[1] - self.dv[0]):
+            p, su, sv = self.S.derivatives(u, v)
+            d = x - p[0], y - p[1], z - p[2]
+            e, f, g, a, b = _dot3(su, su), _dot3(su, sv), _dot3(sv, sv), _dot3(su, d), _dot3(sv, d)
+            det = e * g - f * f
+            if det > 1e-10 * e * g:
+                a, b = (g * a - f * b) / det, (e * b - f * a) / det
+            else:                              # (d/du, d/dv all but parallel)
+                a, b = map(float, np.linalg.lstsq(np.stack([su, sv], 1), np.array(d), rcond=None)[0])
+            u, v = min(max(u + a, u0), u1), min(max(v + b, v0), v1)
+            if max(abs(a), abs(b)) < tiny:
                 break
-        return uv
+        return np.array([u, v])
 
 
 class _Eased(_Wall):
@@ -78,14 +133,17 @@ class _Eased(_Wall):
 
     def __init__(self, w, ua, da, ub, db):
         self.__dict__.update(w.__dict__)
-        self.ua, self.da, self.db = np.array(ua, float), da, db
-        d = np.array(ub, float) - self.ua
-        self.way = d / max(float(d @ d), 1e-300)
+        d = np.array(ub, float) - np.array(ua, float)
+        self.ua, self.da, self.db = [[float(x) for x in q] for q in (ua, da, db)]
+        self.way = [float(x) for x in d / max(float(d @ d), 1e-300)]
 
-    def frame(self, uv):
-        p, su, sv, n = _Wall.frame(self, uv)
-        f = min(max(float((uv - self.ua) @ self.way), -0.5), 1.5)
-        return p, su, sv, _unit(n + (1.0 - f) * self.da + f * self.db)
+    def raw(self, u, v):
+        p, su, sv, n = _Wall.raw(self, u, v)
+        f = min(max((u - self.ua[0]) * self.way[0] + (v - self.ua[1]) * self.way[1], -0.5), 1.5)
+        g = 1.0 - f
+        x, y, z = (n[k] + g * self.da[k] + f * self.db[k] for k in range(3))
+        k = 1.0 / (math.sqrt(x * x + y * y + z * z) or 1.0)
+        return p, su, sv, (x * k, y * k, z * k)
 
 
 class Cross:
@@ -121,8 +179,10 @@ class Rim:
         if self.flat:
             p, _, _, n = self.A.frame((0.5 * sum(self.A.du), 0.5 * sum(self.A.dv)))
             self.a0, self.an = p, n
+            self.plane = [float(x) for x in (*n, n @ p)]
         self.walls = {}
         self.edges = {}             # _edge id -> (edge, [face indices])
+        self.found = {}             # (face index, radius) -> its crossings
 
     def idx(self, f):
         return self._keys.index(self.W._face_key(f))
@@ -159,8 +219,11 @@ class Rim:
         return float((c - q) @ na) - r, c, na
 
     def value(self, w, uv, r):
-        p, su, sv, n = w.frame(uv)
-        return self.gap(p, n, r)[0]
+        p, _, _, n = w.raw(float(uv[0]), float(uv[1]))
+        if self.flat:
+            a = self.plane
+            return (p[0] + r * n[0]) * a[0] + (p[1] + r * n[1]) * a[1] + (p[2] + r * n[2]) * a[2] - a[3] - r
+        return self.gap(np.array(p), np.array(n), r)[0]
 
     def grad(self, w, uv, r):
         h = np.array([1e-6 * (w.du[1] - w.du[0]), 1e-6 * (w.dv[1] - w.dv[0])])
@@ -202,7 +265,12 @@ class Rim:
         return x / ln, d / ln
 
     def crossings(self, i, r):
-        """The contact line's crossings with face i's edges: [Cross]."""
+        """The contact line's crossings with face i's edges: [Cross] (the caller's own: share moves them)."""
+        if (i, r) not in self.found:
+            self.found[i, r] = self._crossings(i, r)
+        return [copy.copy(x) for x in self.found[i, r]]
+
+    def _crossings(self, i, r):
         w = self.wall(i)
         out = []
         for e in self.faces[i].edges():
@@ -221,21 +289,10 @@ class Rim:
             for k in range(len(T) - 1):
                 if (val[k] > 0) == (val[k + 1] > 0):
                     continue
-                lo, hi, flo, fhi = T[k], T[k + 1], val[k], val[k + 1]
-                for _ in range(60):
-                    # regula falsi with a bisection safeguard
-                    m = lo - flo * (hi - lo) / (fhi - flo)
-                    if not lo + 0.01 * (hi - lo) < m < hi - 0.01 * (hi - lo) or _ % 3 == 2:
-                        m = 0.5 * (lo + hi)
-                    x = w.foot(_pt(e, m))
-                    p, _, _, n = w.frame(x)
-                    fm = self.gap(p, n, r)[0]
-                    if (fm > 0) == (flo > 0):
-                        lo, flo = m, fm
-                    else:
-                        hi, fhi = m, fm
-                    if abs(fm) <= 1e-13 * self.size or hi - lo <= 1e-14 * (T[-1] - T[0]):
-                        break
+                m = _zero(lambda t: self.value(w, w.foot(_pt(e, t)), r), float(T[k]), float(T[k + 1]), val[k], val[k + 1],
+                          1e-14 * (T[-1] - T[0]), 1e-13 * self.size)
+                x = w.foot(_pt(e, m))
+                p, _, _, n = w.frame(x)
                 out.append(Cross(e, float(m), p, n))
                 out[-1].uv = x
         return out
@@ -385,24 +442,38 @@ def _skinned(sm, ext, nodes, between, r, tol):
     """(surface, nodes) through the sections nodes [(key, row)]; between(key a, key b) -> (key, row) is
     added halfway wherever the surface misses that section."""
     import secfillet
-    known = {}
+    known, was = {}, {}                        # (gap -> the section halfway; gap -> its angle before it was halved)
     for _round in range(20):
         try:
             S = secfillet.skin(ext, None, [x[1][0] for x in nodes], 2, False)
         except (ValueError, RuntimeError):     # sections nearly half round (a grazing cut), too far apart
             S = None
         add, turned = [], _turned(S, nodes, 10.0 * tol) if S is not None else ()
+        if S is not None:
+            (u0, u1), t = S.u_domain(), _node_params(nodes)
+            us = (u0 + (u1 - u0) * t / t[-1]).tolist()
+            at = lambda k: (0.5 * (us[k] + us[k + 1]), us[k], us[k + 1])
         for k in sorted(turned) or range(len(nodes) - 1):       # (those first: they spoil their neighbours)
             key = (id(nodes[k][1]), id(nodes[k + 1][1]))
             if key not in known:
                 known[key] = between(nodes[k][0], nodes[k + 1][0])
-            if S is None or k in turned or not _holds(sm, S, *known[key][1], r, tol):
+            if S is None or k in turned:
                 add.append((k + 1, known[key]))
+                continue
+            off, turn = _miss(sm, S, *known[key][1], r, tol, at=at(k))
+            if max(off, turn) <= 1.0:
+                continue
+            if off <= 0.2:
+                if turn > 0.5 * was.get(key, 1e300):
+                    continue                   # on the surface, and halving the gap did not turn it: at a mitre's
+                new = id(known[key][1])        # edge, where the ball's path all but stands still, nothing does
+                was[key[0], new] = was[new, key[1]] = turn
+            add.append((k + 1, known[key]))
         if not add or len(nodes) + len(add) > 120:
             break
         for k, x in reversed(add):
             nodes.insert(k, x)
-    if S is None or add and not all(_holds(sm, S, *x[1], r, tol, 10.0, (0.0,)) for _k, x in add):
+    if S is None or add and not all(_holds(sm, S, *x[1], r, tol, 10.0, (0.0,), at(k - 1)) for k, x in add):
         raise NoFit("the fillet's sections could not be joined")
     return S, nodes
 
@@ -447,26 +518,63 @@ def _strip(rim, i, a, b, uvs, r, tol):
     return s
 
 
-def _holds(sm, S, H, n, r, tol, slack=1.0, vs=(0.0, 0.5, 1.0)):
-    """The surface S holds the section H (its ends and middle, and the ball's normal there)."""
+def _foot_near(S, q, u, v, lo, hi):
+    """(distance, d/du, d/dv) at the foot of q on S next to (u, v), u kept in lo .. hi."""
+    v0, v1 = S.v_domain()
+    for k in range(9):
+        p, su, sv = S.derivatives(u, v)
+        d = q[0] - p[0], q[1] - p[1], q[2] - p[2]
+        e, f, g, a, b = _dot3(su, su), _dot3(su, sv), _dot3(sv, sv), _dot3(su, d), _dot3(sv, d)
+        det = e * g - f * f
+        if k == 8 or det <= 1e-12 * e * g:
+            break
+        x, y = min(max(u + (g * a - f * b) / det, lo), hi), min(max(v + (e * b - f * a) / det, v0), v1)
+        if abs(x - u) <= 1e-10 * (hi - lo) and abs(y - v) <= 1e-10 * (v1 - v0):
+            break
+        u, v = x, y
+    return math.sqrt(_dot3(d, d)), su, sv
+
+
+def _miss(sm, S, H, n, r, tol, slack=1.0, vs=(0.0, 0.5, 1.0), at=None):
+    """(how far the section H lies off the surface S, over tol; the angle to the ball's normal there, over
+    the angle allowed): the worst of its ends and middle. at = (u, from, to): where along S the section
+    belongs. It is looked for there first: by a fold another layer of S lies within the tolerance, and the
+    kernel's nearest point on all of S may be on that one, turned against the section (more sections never
+    mend that)."""
     import secfillet
-    c = H[0, :3] / H[0, 3] + r * n
-    pace = None
+    H = [[float(x) for x in h] for h in H]
+    P0 = [x / H[0][3] for x in H[0][:3]]
+    c = [P0[k] + r * float(n[k]) for k in range(3)]
+    pace, off, turn = None, 0.0, 0.0
+    v0, v1 = S.v_domain()
     for v in vs:
-        q = (secfillet._bern(2, v)[:, None] * H).sum(axis=0)
-        q = q[:3] / q[3]
-        _, uvs, dist = sm.surface_closest_point(S, tuple(map(float, q)))
-        if dist > slack * tol:
-            return False
-        _, su, sv = (np.array(x, float) for x in S.derivatives(*secfillet._uv(S, uvs[0])))
+        w = secfillet._bern(2, v).tolist()
+        h = [w[0] * H[0][k] + w[1] * H[1][k] + w[2] * H[2][k] for k in range(4)]
+        q = h[0] / h[3], h[1] / h[3], h[2] / h[3]
+
+        def miss(dist, su, sv):
+            if pace is not None and math.sqrt(_dot3(su, su)) < 0.2 * pace:
+                return dist / tol, 0.0       # near a fold's edge the surface has no normal to compare
+            x, d = _cross3(su, sv), (q[0] - c[0], q[1] - c[1], q[2] - c[2])
+            k = math.sqrt(_dot3(x, x) * _dot3(d, d)) or 1.0
+            return dist / tol, math.acos(min(1.0, abs(_dot3(x, d)) / k)) / secfillet.ANGLE_TOL
+        foot = _foot_near(S, q, at[0], v0 + v * (v1 - v0), at[1], at[2]) if at is not None else None
+        m = miss(*foot) if foot is not None else None
+        if m is None or max(m) > slack:
+            _, uvs, dist = sm.surface_closest_point(S, q)
+            far = dist, *S.derivatives(*secfillet._uv(S, uvs[0]))[1:]
+            m2 = miss(*far)
+            if m is None or max(m2) < max(m):
+                foot, m = far, m2
+        off, turn = max(off, m[0]), max(turn, m[1])
         if pace is None:
-            pace = float(np.linalg.norm(su))
-        elif float(np.linalg.norm(su)) < 0.2 * pace:
-            continue                     # near a fold's edge the surface has no normal to compare
-        x = _unit(np.cross(su, sv))
-        if math.acos(min(1.0, abs(float(x @ _unit(q - c))))) > slack * secfillet.ANGLE_TOL:
-            return False
-    return True
+            pace = math.sqrt(_dot3(foot[1], foot[1]))
+    return off, turn
+
+
+def _holds(sm, S, H, n, r, tol, slack=1.0, vs=(0.0, 0.5, 1.0), at=None):
+    """The surface S holds the section H (its ends and middle, and the ball's normal there)."""
+    return max(_miss(sm, S, H, n, r, tol, slack, vs, at)) <= slack
 
 
 class Fold:
@@ -512,18 +620,32 @@ class _Band:
         b = _unit(np.cross(mid - p0, p1 - p0))        # square to the section's plane
         return float(d @ b) / (float(d0 @ b) or 1e-300)
 
+    def arc(self, u):
+        """(ball centre, unit normal of the section's plane, the same way all along, start, end) at u, as
+        plain numbers: of the circle through the section's ends and middle (the surface's normal would be
+        0.03 deg off, many tolerances at the centre)."""
+        k = int(math.floor(u))
+        (a, b), S = self.dom[k % self.n], self.strips[k % self.n].S
+        t = a + (u - k) * (b - a)
+        p, m, q = S.evaluate(t, 0.0), S.evaluate(t, 0.5), S.evaluate(t, 1.0)
+        x, y = (q[0] - p[0], q[1] - p[1], q[2] - p[2]), (m[0] - p[0], m[1] - p[1], m[2] - p[2])
+        z = _cross3(y, x)
+        zz, xx, yy = _dot3(z, z), _dot3(x, x), _dot3(y, y)
+        w = _cross3(z, (xx * y[0] - yy * x[0], xx * y[1] - yy * x[1], xx * y[2] - yy * x[2]))
+        h, g = 0.5 / max(zz, 1e-300), 1.0 / (math.sqrt(zz) or 1.0)
+        return (p[0] + h * w[0], p[1] + h * w[1], p[2] + h * w[2]), (z[0] * g, z[1] * g, z[2] * g), p, q
+
     def centre(self, u):
-        """The ball's centre at u: of the circle through the section's ends and middle (the surface's
-        normal would be 0.03 deg off, many tolerances at the centre)."""
-        p, q, m = self.at(u, 0.0)[0], self.at(u, 1.0)[0], self.at(u, 0.5)[0]
-        x, y = q - p, m - p
-        z = np.cross(x, y)
-        return p + np.cross((x @ x) * y - (y @ y) * x, z) / (2.0 * max(float(z @ z), 1e-300))
+        return np.array(self.arc(u)[0])
+
+    def side(self, P, u):
+        """How far P (plain numbers) lies before the section's plane at u."""
+        c, b, _p, _q = self.arc(u)
+        return (P[0] - c[0]) * b[0] + (P[1] - c[1]) * b[1] + (P[2] - c[2]) * b[2]
 
     def _section(self, u):
-        """(ball centre, unit normal of the section's plane, the same way all along)"""
-        p0, p1 = self.at(u, 0.0)[0], self.at(u, 1.0)[0]
-        return self.centre(u), _unit(np.cross(self.at(u, 0.5)[0] - p0, p1 - p0))
+        c, b, _p, _q = self.arc(u)
+        return np.array(c), np.array(b)
 
     def spread(self, P, ua, ub):
         """How far P lies from the sections between ua and ub at most."""
@@ -545,16 +667,10 @@ class _Band:
         ks = np.arange(int(math.floor(ua * m)), int(math.ceil(ub * m)) + 1)
         C, B = self.path[0][ks % (self.n * m)], self.path[1][ks % (self.n * m)]
         a = np.einsum("ij,ij->i", P - C, B)
-        out = []
+        out, at = [], tuple(map(float, P))
         for j in np.nonzero((a[:-1] > 0) != (a[1:] > 0))[0]:
-            lo, hi, pos = ks[j] / m, ks[j + 1] / m, a[j] > 0
-            for _ in range(30):
-                u = 0.5 * (lo + hi)
-                c, b = self._section(u)
-                if (float((P - c) @ b) > 0) == pos:
-                    lo = u
-                else:
-                    hi = u
+            u = float(_zero(lambda t: self.side(at, t), ks[j] / m, ks[j + 1] / m, a[j], a[j + 1], 1e-11))
+            c, b = self._section(u)
             if not ua + 0.02 < u < ub - 0.02 or abs(float((P - c) @ b)) > 1e-3 * self.r:
                 continue                              # (the mitre's own two sides; a jump at a seam)
             x = _unit(self.at(u, 0.0)[0] - c)
@@ -626,6 +742,8 @@ def _folds(band):
     out = [q for k, q in enumerate(out) if not any(abs(p[0] - q[0]) + abs(p[1] - q[1]) < 1e-6 for p in out[:k])]
     out = [q for q in out if not any(p is not q and any(p[0] + t <= q[0] and q[1] <= p[1] + t for t in (-n, 0, n))
                                      for p in out)]
+    if not out:                                       # (each within another one, round the rim)
+        raise NoFit("two folds of the fillet run into each other")
     out.sort()
     for (a, b_), (c, d) in zip(out, out[1:] + [(out[0][0] + band.n, 0)]):
         if c <= b_:
@@ -944,16 +1062,10 @@ def _piece(band, k, lo, hi, top, turn):
             if np.linalg.norm(y[5:] - x[5:]) <= 3.0 * rim.tol:      # all sections between end in one point
                 m[5:] = P
                 return m, _row(rim, *foot(m[c] - turn), r, P)
-            side = lambda u: float((P - band._section(u)[0]) @ band._section(u)[1])
-            up = side(lo) > 0
-            if up != (side(hi) > 0):
-                for _ in range(45):
-                    u = 0.5 * (lo + hi)
-                    if (side(u) > 0) == up:
-                        lo = u
-                    else:
-                        hi = u
-                m[c] = 0.5 * (lo + hi)
+            at = tuple(map(float, P))
+            slo, shi = band.side(at, lo), band.side(at, hi)
+            if (slo > 0) != (shi > 0):
+                m[c] = _zero(lambda u: band.side(at, u), float(lo), float(hi), slo, shi, 1e-14 * (hi - lo))
             off = abs(float(np.linalg.norm(P - band.centre(m[c]))) - r)
             if off > 0.5 * rim.tol:
                 # square to the curve: at a given u the mitre can be ill defined (it may run along a section)
