@@ -260,9 +260,15 @@ class Rim:
             raise NoFit("the ball of this radius does not touch the patches beside the rim")
         _, i, x = start
         x0, out, node = x, [], x
+        # the same crossing seen from the patches either side of its seam: a seam tangent only to
+        # a tenth of a degree moves the ball by r times that, much more where the seam runs nearly
+        # along the contact line (joined Loft Rails walls: 1.1e-5 at r = 0.02, 1.2e-5 of the size;
+        # 3.8e-4 once the front rim is filleted). It only has to be the same crossing: share()
+        # then settles both on one point, or refuses
+        near = max(1e-5 * self.size, 0.05 * r)
         for _ in range(8 * len(self.faces)):
             uvs, y = self.march(i, x, r)
-            if y.edge == x0.edge and abs(y.t - x0.t) <= 1e-6 * abs(np.subtract(*x0.edge.parameter_range())):
+            if y.edge == x0.edge and float(np.linalg.norm(y.p - x0.p)) <= near:
                 node_y = x0              # round: the first crossing again
             else:
                 node_y = y
@@ -274,7 +280,7 @@ class Rim:
             if j is None or j == self.ia:
                 raise NoFit("the ball runs out over the rim")
             z = min(self.crossings(j, r), key=lambda q: np.linalg.norm(q.p - y.p), default=None)
-            if z is None or np.linalg.norm(z.p - y.p) > 1e-5 * self.size or \
+            if z is None or np.linalg.norm(z.p - y.p) > near or \
                     float(np.degrees(np.arccos(np.clip(z.n @ y.n, -1, 1)))) > SMOOTH_DEG:
                 raise NoFit("the ball reaches a sharp edge beside the rim")
             self.share(node_y, y.n, z.n, i, j, r)
@@ -569,6 +575,21 @@ class _Band:
         return out
 
 
+def _periods(w):
+    """(u period, v period) of the patch w's surface: its domain's length where it closes on itself, else 0."""
+    out = []
+    for k, (a, b) in enumerate((w.du, w.dv)):
+        o = w.dv if k == 0 else w.du
+        gap = 0.0
+        for s in np.linspace(o[0], o[1], 5):
+            uv0, uv1 = ((a, s), (b, s)) if k == 0 else ((s, a), (s, b))
+            gap = max(gap, float(np.linalg.norm(np.array(w.S.evaluate(*uv0), float) - np.array(w.S.evaluate(*uv1), float))))
+        size = float(np.linalg.norm(np.ptp(np.array([w.S.evaluate(x, y) for x in np.linspace(*w.du, 5)
+                                                     for y in np.linspace(*w.dv, 5)], float), axis=0))) or 1.0
+        out.append(b - a if gap <= 1e-9 * size else 0.0)
+    return out
+
+
 def _folds(band):
     """[(ua, ub)]: where the top rail crosses itself round a backwards stretch; [] when it never turns back."""
     rim, m = band.rim, 24
@@ -582,6 +603,11 @@ def _folds(band):
         X = np.array([rim.A.foot(q) for q in Q])
     n = len(X)
     D = np.roll(X, -1, axis=0) - X
+    if not rim.flat:                                  # a closed face (a band round the body): no jump at its seam
+        for k, per in enumerate(_periods(rim.A)):
+            if per:
+                D[:, k] -= per * np.round(D[:, k] / per)
+                X[1:, k] = X[0, k] + np.cumsum(D[:-1, k])
     cp = lambda a, b: a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
     hits = []
     for i in range(n):                                # (segment by segment: n is a fixed 24 per strip)
@@ -1163,6 +1189,81 @@ def build(W, b, sel, r, size, rim=None):
     raise last if isinstance(last, NoFit) else NoFit("a fold of the fillet could not be followed")
 
 
+def _seam_outline(rim, loop, tops):
+    """The outline of the one face when it is closed round (a band whose seam
+    runs from the rim to its other rim: the pieces of a joined Loft Rails band
+    merged into one face), in the kernel's seam form, which alone trims a
+    closed surface: the loop as it was, the rim replaced by the rail (tops)
+    cut open where it crosses the seam, the seam cut back to there."""
+    W, size = rim.W, rim.size
+    tol = 1e-5 * size
+    es = [e for e, _ in loop]
+    on = [any(e == x for x in rim.sel) for e in es]
+    n = len(es)
+    seams = [k for k in range(n) if not on[k] and sum(1 for x in es if x == es[k]) == 2]
+    runs = [k for k in range(n) if on[k] and not on[k - 1]]          # where a run along the rim starts
+    if sum(on) != len(rim.sel) or len(runs) != 1 or len(seams) != 2:
+        raise NotARim("the chain is not a whole outline of the face")
+    k0 = runs[0]
+    k1 = next(k for k in range(k0, k0 + n) if not on[k % n]) % n      # the first edge after the run
+    a, c = (k0 - 1) % n, k1                                            # the seam up to the rim, and back
+    if a not in seams or c not in seams:
+        raise NotARim("the rim is not between the two sides of the face's seam")
+    oriented = lambda k: (W._edge_copy(es[k]) if loop[k][1] else W._reversed_curve(W._edge_copy(es[k])))
+    up = oriented(a)                                                   # ends at the rim
+    rail = _rings(W, tops, tol)
+    if len(rail) != 1:
+        raise NoFit("the rail on the face does not close")
+    rail = rail[0]
+    # where the rail crosses the seam: alternating feet from each rail piece's nearest sample
+    # (both curves cross there, nearly square), the piece that meets it best
+    foot = lambda c_, q_: W._p3(W.sm.curve_closest_point(c_, tuple(map(float, q_)))[0])
+    best = None
+    for j, cv in enumerate(rail):
+        q = min((np.array(cv.evaluate(float(t)), float) for t in np.linspace(*cv.parameter_range(), 33)),
+                key=lambda q_: float(np.linalg.norm(foot(up, q_) - q_)))
+        for _ in range(30):
+            s_ = foot(up, q)
+            q2 = foot(cv, s_)
+            if float(np.linalg.norm(q2 - q)) <= 1e-12 * size:
+                break
+            q = q2
+        gap = float(np.linalg.norm(foot(up, q) - q))
+        if best is None or gap < best[0]:
+            best = (gap, j, q, foot(up, q))
+    gap, j, q, s_ = best
+    if gap > tol:
+        raise NoFit("the rail on the face misses its seam")
+    x = 0.5 * (s_ + q)
+    start = np.array(up.start_point(), float)
+    up_piece = W._xf_piece(up, start, x)
+    down_piece = W._reversed_curve(up_piece)
+    # the rail from x round to x, the way the rim ran in the loop
+    cv = rail[j]
+    p0, p1 = np.array(cv.start_point(), float), np.array(cv.end_point(), float)
+    if float(np.linalg.norm(x - p1)) <= tol:          # (it crosses where two pieces meet)
+        ring = rail[j + 1:] + rail[:j + 1]
+    elif float(np.linalg.norm(x - p0)) <= tol:
+        ring = rail[j:] + rail[:j]
+    else:
+        ring = [W._xf_piece(cv, x, p1)] + rail[j + 1:] + rail[:j] + [W._xf_piece(cv, p0, x)]
+
+    def tan(c_):
+        t0, t1 = c_.parameter_range()
+        return np.array(c_.evaluate(float(t0 + 1e-3 * (t1 - t0))), float) - np.array(c_.evaluate(float(t0)), float)
+    if float(tan(oriented(k0)) @ tan(ring[0])) < 0:
+        ring = [W._reversed_curve(c_) for c_ in reversed(ring)]
+    out = [down_piece]                           # (es[c]: from the rail back down the seam)
+    for m in range(1, n):
+        kk = (k1 + m) % n
+        if kk == a:
+            out.append(up_piece)
+            out += ring
+            break
+        out.append(oriented(kk))
+    return out
+
+
 def _assembled(rim, strips, r, folds):
     """(the body with the strips in place of its rim, what was done)"""
     W, b, sm, ext, tol, size = rim.W, rim.b, rim.W.sm, rim.W.ext, rim.tol, rim.size
@@ -1173,9 +1274,11 @@ def _assembled(rim, strips, r, folds):
         es = [e for e, _ in loop]
         on = [any(e == x for x in rim.sel) for e in es]
         if any(on):
+            tops = [x.top for s in strips for x in s.pieces if x.top is not None]
             if not all(on) or len(es) != len(rim.sel):
-                raise NotARim("the chain is not a whole outline of the face")
-            la += _rings(W, [x.top for s in strips for x in s.pieces if x.top is not None], 1e-5 * size)
+                la.append(_seam_outline(rim, loop, tops))
+            else:
+                la += _rings(W, tops, 1e-5 * size)
             found = True
         else:
             la.append([W._edge_copy(e) for e in es])
