@@ -127,6 +127,78 @@ def pull_toward_viewer(W, bias):
     return W + np.asarray(vdir, np.float64) * max(amount, px)
 
 
+_edge_batches = {}      # object session_uid -> (the display data drawn, its line pairs (n, 3) float32, batch)
+EDGE_PULL_MAX = 0.02    # the pull as one matrix: by no more than this share of a point's distance
+
+
+def _edge_pairs(obj, d):
+    """(line pairs (n, 3) float32 in object space, their GPU batch) of obj's edges as its display data d has
+    them: made once per display data, not on every redraw (the edges of a body with a thousand of them took
+    50 ms a redraw as Python lists)."""
+    hit = _edge_batches.get(obj.session_uid)
+    if hit is not None and hit[0] is d:
+        return hit[1], hit[2]
+    segs = []
+    for pl in d.get("edges", []):
+        A = np.asarray(pl, np.float32).reshape(-1, 3)
+        if len(A) > 1:
+            segs.append(np.stack([A[:-1], A[1:]], axis=1).reshape(-1, 3))
+    P = np.ascontiguousarray(np.concatenate(segs), np.float32) if segs else np.zeros((0, 3), np.float32)
+    batch = batch_for_shader(gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR'), 'LINES', {"pos": P}) if len(P) else None
+    if len(_edge_batches) > 4096:           # (objects long gone)
+        _edge_batches.clear()
+    _edge_batches[obj.session_uid] = (d, P, batch)
+    return P, batch
+
+
+def _pull_matrix(obj, bias):
+    """The pull toward the viewer (pull_toward_viewer) as one matrix, or None where no matrix gives it. In an
+    orthographic view it is a shift. In perspective the pixel pull (px times a point's distance) is a scaling
+    about the eye; the chord pull is a fixed length, so only where the pixel pull is the larger one at every
+    point of obj: wherever the eye is at least amount / px from its bounding box."""
+    from mathutils import Matrix
+    eye, vdir, amount, px = bias
+    if eye is None:
+        return Matrix.Translation(Vector(vdir) * max(amount, px))
+    M = obj.matrix_world
+    C = np.array([M @ Vector(c) for c in obj.bound_box], float)
+    gap = np.maximum(np.maximum(C.min(axis=0) - np.array(eye), np.array(eye) - C.max(axis=0)), 0.0)
+    if px > EDGE_PULL_MAX or px * float(np.linalg.norm(gap)) < amount:
+        return None
+    return Matrix.Translation(eye) @ Matrix.Scale(1.0 - px, 4) @ Matrix.Translation(-Vector(eye))
+
+
+def _draw_edges(ctx, obj, d, chord, color, width):
+    """obj's edges (display data d), pulled toward the viewer as _edge_bias says: its batch as it is, placed
+    by one matrix; only seen from close up (the chord pull counts) or clipped by a section each point is
+    moved on its own."""
+    from . import sections as _sx
+    bias = _edge_bias(ctx, obj, chord)
+    planes = _sx.clip_planes(obj)
+    if planes:
+        _draw_lines(_sx.keep_segments(_lines_from_polylines(d.get("edges", []), obj.matrix_world, bias), planes),
+                    color, width)
+        return
+    P, batch = _edge_pairs(obj, d)
+    if batch is None:
+        return
+    T = _pull_matrix(obj, bias) if bias is not None else None
+    if bias is not None and T is None:
+        _draw_lines(_world_biased(P, obj.matrix_world, bias), color, width)
+        return
+    sh = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+    region = bpy.context.region
+    gpu.matrix.push()
+    try:
+        gpu.matrix.multiply_matrix(T @ obj.matrix_world if T is not None else obj.matrix_world)
+        sh.uniform_float("viewportSize", (region.width, region.height))
+        sh.uniform_float("lineWidth", width)
+        sh.uniform_float("color", color)
+        batch.draw(sh)
+    finally:
+        gpu.matrix.pop()
+
+
 def _pos(coords):
     """Vertex positions for batch_for_shader: a numpy array as contiguous
     float32. Blender reads a float64 array's bytes as float32, so its
@@ -572,12 +644,9 @@ def _draw_overlays():
         M = obj.matrix_world
         sel = obj.select_get()
         if show_edges:
-            from . import sections as _sx
             from . import subsel as _ss
             hot = sel and not _ss.get(obj)[1]      # a body with picked faces / edges: only those light up
-            _draw_lines(_sx.keep_segments(_lines_from_polylines(d.get("edges", []), M, _edge_bias(ctx, obj, chord)),
-                                          _sx.clip_planes(obj)),
-                        COL_EDGE_SEL if hot else COL_EDGE, 2.0 if sel else 1.5)
+            _draw_edges(ctx, obj, d, chord, COL_EDGE_SEL if hot else COL_EDGE, 2.0 if sel else 1.5)
         if show_spans and not store.waits(obj, store.W_PREVIEW):
             S = span_lines(obj)
             if len(S):
