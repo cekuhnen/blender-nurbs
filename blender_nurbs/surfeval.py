@@ -117,6 +117,9 @@ def _basis_matrix(U, p, n, t, nd):
     return out
 
 
+GATHER_PER_CELL = 40    # Surf.at: under this many points an occupied knot cell, gather each point's control points
+
+
 class Surf:
     """A kernel B-spline surface in numpy form (raises for anything else)."""
 
@@ -190,6 +193,10 @@ class Surf:
         key = su * (self.nv + 1) + sv
         order = np.argsort(key, kind="stable")
         ks, starts = np.unique(key[order], return_index=True)
+        # (points spread thinly over many cells, a grid over an Emboss base of 67 x 67 CVs: one small
+        # product per cell took 3-4 times as long as the gather under about GATHER_PER_CELL points a cell)
+        if m < GATHER_PER_CELL * len(ks):
+            return self._at_gather(u, v, nd, (su, Nu, sv, Nv))
         ends = np.r_[starts[1:], m]
         A = {kl: np.empty((m, 4)) for kl in orders}
         p1, q1 = self.p + 1, self.q + 1
@@ -203,9 +210,12 @@ class Surf:
                     A[k, l][idx] = np.einsum("mb,mbc->mc", Nv[idx, l], R)
         return self._divide(A, nd)
 
-    def _at_gather(self, u, v, nd):
-        su, Nu = basis_ders(self.U, self.p, self.nu, u, nd)
-        sv, Nv = basis_ders(self.V, self.q, self.nv, v, nd)
+    def _at_gather(self, u, v, nd, basis=None):
+        if basis is not None:
+            su, Nu, sv, Nv = basis
+        else:
+            su, Nu = basis_ders(self.U, self.p, self.nu, u, nd)
+            sv, Nv = basis_ders(self.V, self.q, self.nv, v, nd)
         iu = su[:, None] - self.p + np.arange(self.p + 1)[None, :]           # (m, p+1)
         iv = sv[:, None] - self.q + np.arange(self.q + 1)[None, :]           # (m, q+1)
         C = self.Pw[iu[:, :, None], iv[:, None, :]]                         # (m, p+1, q+1, 4)
@@ -232,8 +242,15 @@ class Surf:
             u, v = np.array(seed[:, 0], float), np.array(seed[:, 1], float)
         else:
             gu, gv = np.linspace(u0, u1, g), np.linspace(v0, v1, g)
-            flat = self.grid(gu, gv, 0)[0, 0].reshape(-1, 3)
-            k = store.nearest_rows(flat, Q)
+            seeds = self.__dict__.setdefault("_seeds", {})          # (asked hundreds of times an Emboss)
+            hit = seeds.get(g)
+            if hit is None:
+                flat = self.grid(gu, gv, 0)[0, 0].reshape(-1, 3)
+                c = flat.mean(axis=0)
+                hit = seeds[g] = (c, np.ascontiguousarray(flat - c, np.float32))
+            # the seed only has to be a grid point near the foot, so about its centre in single precision
+            # (the grid is 1e-3 of its size apart at the least, far above 1e-7): half the time of the table
+            k = store.nearest_rows(hit[1], np.asarray(Q - hit[0], np.float32), dtype=np.float32)
             u, v = gu[k // g].copy(), gv[k % g].copy()
         pu, pv = self.periodic() if per is None else per
         for _ in range(iters):
