@@ -8086,6 +8086,71 @@ def _follow_rims(job, b, edges, took, size):
     return list(dict.fromkeys(took))
 
 
+def _rim_fillet_merged(b, sel, r):
+    """_rim_fillet after the tangent seams that meet the rim's vertices are
+    removed where their faces are pieces of one surface (an exact merge: the
+    shape stays). A joined Loft Rails body has its band split wherever a wall
+    seam meets it, so at every joint of the rim between band and walls two
+    tangent seams cross at once: no one face runs along the rim, and the
+    kernel fails from a radius of about 0.02 (SM_ERR 1001) and kinks its
+    corners by up to 13 deg where it gets through (Test_fillet_ClassA-
+    ProtoNurbs.blend, 0.8 m wide). Merged, the band is one face round the
+    body and the ball rolls round it. (None, None) when no seam can go or it
+    is still no such rim, else as _rim_fillet."""
+    np = _np()
+    import mergefaces
+    lo, hi = (np.array(v, float) for v in b.bounding_box())
+    size = float(np.linalg.norm(hi - lo)) or 1.0
+    verts = []
+    for e in sel:
+        t0, t1 = e.parameter_range()
+        verts += [np.array(e.point_at(t0), float), np.array(e.point_at(t1), float)]
+    verts = np.array(verts)
+    seams = []
+    for e in b.edges():
+        if any(e == x for x in sel) or len(e.faces()) != 2:
+            continue
+        t0, t1 = e.parameter_range()
+        if min(float(np.linalg.norm(verts - np.array(e.point_at(t), float), axis=1).min())
+               for t in (t0, t1)) > 1e-5 * size or _edge_max_bend(e) >= TANGENT_DEG:
+            continue
+        m = _edge_mid(e)
+        if m is not None:
+            seams.append([float(c) for c in m])
+    if not seams:
+        return None, None
+    try:
+        merged, _ = mergefaces.merge(sm, b.copy(), picked=seams, vertices=False)
+        if merged is not None:
+            try:                                     # (rimfillet copies edges by their CVs: no lines)
+                for e in merged.edges():
+                    ext.curve_cvs(e.curve())
+            except ValueError:
+                merged = sm.turn_to_nurbs(merged)
+    except Exception:
+        return None, None
+    if merged is None:
+        return None, None
+    # the rim on the merged body: the edges that lie along the picked ones
+    # (a fixed number of points per edge, distances point by point)
+    segs = []
+    for e in sel:
+        P = np.array(_edge_poly(e, 200), float)
+        segs.append((P[:-1], P[1:] - P[:-1]))
+
+    def off(p):
+        best = np.inf
+        for A, D in segs:
+            t = np.clip(np.einsum("ij,ij->i", p - A, D) / np.maximum(np.einsum("ij,ij->i", D, D), 1e-300), 0.0, 1.0)
+            best = min(best, float(np.linalg.norm(A + D * t[:, None] - p, axis=1).min()))
+        return best
+    chain = [e for e in merged.edges()
+             if len(e.faces()) == 2 and all(off(np.array(p, float)) <= 1e-4 * size for p in _edge_poly(e, 7)[1:-1])]
+    if len(chain) < 2:
+        return None, None
+    return _rim_fillet(merged, chain, r)
+
+
 def _edge_fillet_job(job):
     np = _np()
     b = world_brep(job, "target")
@@ -8214,6 +8279,8 @@ def _edge_fillet_job(job):
         if x is not None:
             return _edge_fillet_out(job, b_ring, x, len(sel), exact=True)
         x, no_fit = _rim_fillet(b, sel, r0)       # a whole rim across tangent seams (a cut SubD body)
+        if x is None and no_fit is None:          # ... seams on both sides (a joined Loft Rails band)
+            x, no_fit = _rim_fillet_merged(b, sel, r0)
         if x is not None:
             return _edge_fillet_out(job, b_ring, x, len(sel), exact=True)
     first = None
