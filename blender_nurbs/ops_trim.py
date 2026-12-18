@@ -2255,6 +2255,33 @@ def tangent_chain(cand, cands, max_deg=10.0):
     return chain
 
 
+def partial_picks(inputs, max_deg=10.0):
+    """Are the picked edges (an Edge Fillet's inputs JSON) of some object only part of a
+    tangent chain: does an edge not picked carry a picked run on tangentially?"""
+    try:
+        picks = json.loads(inputs or "[]")
+    except ValueError:
+        return False
+    by_obj = {}
+    for name, ref in picks:
+        if ref.startswith("E") and name in bpy.data.objects:
+            by_obj.setdefault(name, set()).add(ref)
+    for name, refs in by_obj.items():
+        obj = bpy.data.objects[name]
+        try:
+            polys = store.display(obj).get("edges", [])
+            shared = set(store.shared_edges(obj))
+        except Exception:
+            continue
+        M = geom.world_matrix(obj)
+        cands = [(obj, f"E{i}", [tuple(M @ Vector(p)) for p in polys[i]]) for i in sorted(shared)
+                 if i < len(polys) and len(polys[i]) > 1]
+        for c in cands:
+            if c[1] in refs and any(x[1] not in refs for x in tangent_chain(c, cands, max_deg)):
+                return True
+    return False
+
+
 def _v3(x):
     return np.array([x.x, x.y, x.z] if hasattr(x, "x") else list(x), float)
 
@@ -2663,6 +2690,19 @@ class NPROTO_OT_edge_fillet(ValueDrag, AskValue, PickMixin, bpy.types.Operator):
                                 description="Picking an edge also picks the edges that continue it tangentially")
     chain_angle: FloatProperty(name="Chain Angle", default=10.0, min=0.5, max=45.0,
                                description="Max change of direction between chained edges (degrees)")
+    ends: EnumProperty(name="Ends", items=[
+        ("CAP", "Cap", "The fillet runs to the end of the picked edges; a flat cap in the plane square to the "
+                       "edge there closes the notch between it and the sharp edge carrying on"),
+        ("RUNOUT", "Run-out", "The radius tapers to nothing over the last picked edge (a variable radius, "
+                              "eased in where it starts): the fillet fades into the sharp edge"),
+        ("SETBACK", "Set Back", "The fillet keeps its radius up to Set Back short of the end, and a light "
+                                "bridge (G2 to the fillet) takes it down to the sharp edge at the end"),
+    ], default="CAP",
+        description="Where the picked edges are only part of a tangent chain: how the fillet ends where the "
+                    "edge carries on sharp")
+    end_setback: FloatProperty(name="Set Back", default=3.0, min=0.5, soft_max=20.0,
+                               description="Ends Set Back: how far short of the end the full radius stops, "
+                                           "in radii (shortened to fit the picked edges)")
     class_a: BoolProperty(name="Class-A Patches", default=False,
                           description="Rebuild the kernel's dense fillet faces (along curved edges) as the fewest "
                                       "single-span patches inside the tolerance, G1 / G2 to the next fillet")
@@ -2766,6 +2806,16 @@ class NPROTO_OT_edge_fillet(ValueDrag, AskValue, PickMixin, bpy.types.Operator):
 
     def _soft_cont(self):
         return 3 if self.continuity == "3" else 2
+
+    def _ends_apply(self):
+        """Ends applies: a circular rolling-ball fillet of one radius, picked on only part
+        of a tangent chain."""
+        if self.shape != "CIRCULAR" or self.rail_type != "RADIUS" or self._variable() or self.class_a:
+            return False
+        key = (self.inputs, round(float(self.chain_angle), 6))
+        if getattr(self, "_partial_key", None) != key:
+            self._partial_key, self._partial = key, partial_picks(self.inputs, self.chain_angle)
+        return self._partial
 
     def _label(self, name):
         if self.shape == "SOFT":
@@ -2918,6 +2968,8 @@ class NPROTO_OT_edge_fillet(ValueDrag, AskValue, PickMixin, bpy.types.Operator):
         elif ch == "f" and self._two():
             self.flip_distances = not self.flip_distances
             self._afirst = None
+        elif ch == "e" and self._ends_apply():
+            self.ends = {"CAP": "RUNOUT", "RUNOUT": "SETBACK"}.get(self.ends, "CAP")
         else:
             return False
         return True
@@ -2946,7 +2998,12 @@ class NPROTO_OT_edge_fillet(ValueDrag, AskValue, PickMixin, bpy.types.Operator):
                 row.append(hints.toggle("F", "flip A / B", self.flip_distances))
         if not self._two():
             row.append(hints.toggle("V", "variable", self.variable))
-        return [("Shape", row)]
+        rows = [("Shape", row)]
+        if self._ends_apply():
+            rows.append(("Ends", [hints.cycle("E", ["cap", "run-out", "set back"],
+                                              {"RUNOUT": "run-out", "SETBACK": "set back"}.get(self.ends, "cap"),
+                                              "ends")]))
+        return rows
 
     def drag_state(self):
         n = len(self._ef)
@@ -2992,6 +3049,10 @@ class NPROTO_OT_edge_fillet(ValueDrag, AskValue, PickMixin, bpy.types.Operator):
         # from the edge (older steps without it: the ball's radius)
         two = {"distance_b": self.distance_b if self._two() else None, "flip": bool(self.flip_distances)}
         cont = self._soft_cont() if soft else int(self.continuity)
+        ends = {}                     # part of a tangent chain picked: how the fillet ends (Ends)
+        if self._ends_apply():
+            ends = {"ends": self.ends, "ends_setback": float(self.end_setback) * float(self.radius),
+                    "chain_angle": float(self.chain_angle)}
         done = []
         for name, idxs in by_obj.items():
             obj = bpy.data.objects[name]
@@ -3002,7 +3063,7 @@ class NPROTO_OT_edge_fillet(ValueDrag, AskValue, PickMixin, bpy.types.Operator):
                                        end_radius=self.end_radius if variable else None,
                                        chord=chord, smoothing=float(self.smoothing),
                                        continuity=cont, thumbweight=self.thumbweight, setback=True, **two,
-                                       **steps.class_a_params(self._ca_params()))
+                                       **ends, **steps.class_a_params(self._ca_params()))
                 breps["result"] = steps.soft_corners(obj, breps["result"], info,
                                                      {"shape": self.shape, "fill_corners": self.fill_corners})
             except (jobs.JobError, IndexError) as exc:
@@ -3024,13 +3085,19 @@ class NPROTO_OT_edge_fillet(ValueDrag, AskValue, PickMixin, bpy.types.Operator):
                     "mids_local": [list(Mi @ Vector(m)) for m in mids], "shape": self.shape, "radius": self.radius,
                     "end_radius": self.end_radius if variable else None, "chord": chord,
                     "continuity": cont, "thumbweight": self.thumbweight, "smoothing": float(self.smoothing),
-                    "fill_corners": bool(self.fill_corners), "setback": True, **two,
+                    "fill_corners": bool(self.fill_corners), "setback": True, **two, **ends,
                     **self._ca_params()}, base_text=pre)
             done.append(obj)
             from . import subsel
             subsel.set_picks(obj, "EDGE", [])     # the picked edges are gone: no pick moves onto a rail
             msg = f"{name}: {info['edges']} edge(s) filleted" + (" (solid)" if info.get("solid") else "")
-            if info.get("exact"):
+            if info.get("partial"):
+                pi = info["partial"]
+                word = {"CAP": "capped", "RUNOUT": "run out", "SETBACK": "set back"}.get(pi["ends"][0], "")
+                msg += f" · part of a tangent chain: ends {word}"
+                if pi["ends"][0] == "SETBACK":
+                    msg += f" (bridges {pi['taper'][0]:.4g} m)"
+            elif info.get("exact"):
                 msg += " · exact rolling-ball fillets (the face is curved)"
             if info.get("distances"):
                 da_, db_ = info["distances"]
@@ -3116,6 +3183,11 @@ class NPROTO_OT_edge_fillet(ValueDrag, AskValue, PickMixin, bpy.types.Operator):
             row = lay.row(align=True)
             row.prop(self, "continuity", expand=True)
             lay.prop(self, "thumbweight")
+        if self._ends_apply():          # part of a tangent chain picked
+            col = lay.column(align=True)
+            col.row(align=True).prop(self, "ends", expand=True)
+            if self.ends == "SETBACK":
+                col.prop(self, "end_setback", text="Set Back (radii)")
         box = lay.box().column(align=True)
         box.prop(self, "class_a")
         if self.class_a:
