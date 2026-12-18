@@ -582,12 +582,13 @@ def _mesh_topology(T, n):
 NEAREST_CELLS = 8_000_000     # numbers in one batch's distance table of nearest_rows (64 MB)
 
 
-def nearest_rows(flat, Q, batch=4096):
+def nearest_rows(flat, Q, batch=4096, dtype=float):
     """Index of the row of flat nearest to each point of Q: |q|^2 - 2 q.f + |f|^2
     as one matrix product per batch (an (m, k, 3) difference array per batch
-    was most of the cost of finding thousands of (u, v) feet)."""
-    flat = np.asarray(flat, float)
-    Q = np.asarray(Q, float).reshape(-1, 3)
+    was most of the cost of finding thousands of (u, v) feet). dtype: float32
+    where the rows are far apart next to their size (seeds on a grid)."""
+    flat = np.asarray(flat, dtype)
+    Q = np.asarray(Q, dtype).reshape(-1, 3)
     f2 = np.einsum("ij,ij->i", flat, flat)
     out = np.empty(len(Q), np.int64)
     # a batch times len(flat) table of at most NEAREST_CELLS numbers: 4096 rows against the 385 000 edge

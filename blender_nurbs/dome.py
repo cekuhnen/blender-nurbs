@@ -497,9 +497,10 @@ def draped_dome(obj, ref, polar, n=12, p=5, margin=1.12):
     Gv = (basis(ku, p, ru)[:, :, None] * basis(ku, p, rv, 1)[:, None, :]).reshape(NV, nn)
     w1 = 20.0 * G * G / NV / 20.0
     for Gm in (Gu, Gv):
-        for k in range(NV):
-            g = np.concatenate([Nw[k, d] * Gm[k] for d in range(3)])
-            Mbig += w1 * np.outer(g, g)
+        # rows g_k = (Nw[k, 0] Gm[k], Nw[k, 1] Gm[k], Nw[k, 2] Gm[k]); the sum of their outer products
+        # as one product (an outer product per row was a sixth of a dome's time)
+        g = (Nw[:, :, None] * Gm[:, None, :]).reshape(NV, 3 * nn)
+        Mbig += w1 * (g.T @ g)
     # fairing: second differences of the net both ways (keeps the corners, which
     # only the trim takes away, from swinging out)
     rows = []
