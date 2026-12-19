@@ -156,8 +156,8 @@ def _stretches(S, C, U, p, V, q, tu, tv):
     D = S.grid(tu, tv, 1)
     Bu = surfeval._basis_matrix(np.asarray(U, float), p, len(U) - p - 1, tu, 1)
     Bv = surfeval._basis_matrix(np.asarray(V, float), q, len(V) - q - 1, tv, 1)
-    Fu = np.einsum("ia,abd,jb->ijd", Bu[1], C, Bv[0])
-    Fv = np.einsum("ia,abd,jb->ijd", Bu[0], C, Bv[1])
+    Fu = surfmap.tensor(Bu[1], C, Bv[0])
+    Fv = surfmap.tensor(Bu[0], C, Bv[1])
     Gs = np.stack([np.stack([_dot(D[1, 0], D[1, 0]), _dot(D[1, 0], D[0, 1])], -1),
                    np.stack([_dot(D[1, 0], D[0, 1]), _dot(D[0, 1], D[0, 1])], -1)], -2)
     Gf = np.stack([np.stack([_dot(Fu, Fu), _dot(Fu, Fv)], -1),
@@ -350,7 +350,7 @@ def relax_map(P, F, tu, tv, U, p, V, q, size, solves=60):
     C, Ud, Vd, _ = surfmap.fit_grid(tu[iu], tv[iv], Dc, U, p, V, q, 1e-4 * size,
                                     min_u=2.0 * float(np.diff(tu[iu]).max()),
                                     min_v=2.0 * float(np.diff(tv[iv]).max()))
-    return F + np.einsum("ia,abd,jb->ijd", surfmap.basis(Ud, p, tu), C, surfmap.basis(Vd, q, tv))
+    return F + surfmap.tensor(surfmap.basis(Ud, p, tu), C, surfmap.basis(Vd, q, tv))
 
 
 # --------------------------------------------------------------------------
