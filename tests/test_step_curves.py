@@ -13,6 +13,7 @@ import blender_nurbs
 blender_nurbs.register()
 from blender_nurbs import geom, primitives, step_export
 from blender_nurbs.step_import import Ref, StepFile, Typed
+from blender_nurbs import step_import as si
 
 ok = True
 def check(name, cond, extra=""):
@@ -154,16 +155,30 @@ for analytic in (True, False):
           sorted(names) == sorted(objs) and stats["solids"] == 1 and stats["wires"] == len(objs)
           and stats["curves"] == 8 and not stats["failed"] and not stats.get("open_loops"),
           f"{sorted(names)} {stats['solids']} {stats['wires']} {stats['curves']} {stats['failed']}")
-    main = sf.of_type("SHAPE_REPRESENTATION")
-    linked = {sf.args(r)[3] for r in sf.of_type("SHAPE_REPRESENTATION_RELATIONSHIP")}
-    check(f"[analytic {analytic}] wireframes hang under the product's shape", len(main) == 1
-          and all(r in linked for r in reps))
+    # several objects are an assembly: each wireframe is a part in its object's frame, placed once
+    up = {}                                     # child rep -> [(parent rep, child -> parent in metres)]
+    for r in sf.of_type("REPRESENTATION_RELATIONSHIP"):
+        e = sf[r]
+        if isinstance(e, dict) and e.get("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION"):
+            rr, idt = e["REPRESENTATION_RELATIONSHIP"], sf.args(e["REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION"][0])
+            T = si.placement_matrix(sf, idt[3], 1 / scale) @ np.linalg.inv(si.placement_matrix(sf, idt[2], 1 / scale))
+            up.setdefault(rr[2], []).append((rr[3], T))
+
+    def to_world(rep):
+        M = np.eye(4)
+        while rep in up:
+            (rep, T), = up[rep]                 # exactly one parent: no part is read twice
+            M = T @ M
+        return M
+    check(f"[analytic {analytic}] wireframes placed once each in the assembly",
+          all(len(up.get(r, [])) == 1 for r in reps) and not [r for r in sf.of_type("SHAPE_REPRESENTATION_RELATIONSHIP") if not isinstance(sf[r], dict)])
     kinds = {}
     for name, r in names.items():
         gcs = sf.args(r)[1][0]
         check(f"[analytic {analytic}] {name}: a GEOMETRIC_CURVE_SET of the object's name",
               sf.type(gcs) == "GEOMETRIC_CURVE_SET" and sf.args(gcs)[0] == name)
-        fc = file_curves(sf, gcs)
+        Mp = to_world(r)
+        fc = [(k, Q @ Mp[:3, :3].T + Mp[:3, 3]) for k, Q in file_curves(sf, gcs)]
         kinds[name] = [k for k, _ in fc]
         X = blender_points(objs[name])
         size = float(np.linalg.norm(np.ptp(X, axis=0)))
