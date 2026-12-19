@@ -207,6 +207,143 @@ check("P on a circle with D: a Diameter dimension Ø 1.4", p is not None and T(p
 check("P on anything else: not a dimension", an.from_measure(ctx, Op(), (pn.point_ref([0, 0, 0]), None),
                                                              {"kind": "point"}, False) is None)
 
+# --- ordinate: pure, then on a box ---------------------------------------------------------------------------
+ax, w = an.ordinate_axis(A, [0.3, 2.0, 0], X, Y)
+check("Ordinate: up from the point -> its X (leader along Y)", np.allclose(ax, X) and np.allclose(w, Y))
+ax, w = an.ordinate_axis(A, [2.0, -0.3, 0], X, Y)
+check("... sideways -> its Y", np.allclose(ax, Y) and np.allclose(w, X))
+g = an.ordinate_geom([3, 4, 0], [1, 1, 0], X, Y, 1.5)
+check("ordinate value 2, a straight leader to the label", close(g["value"], 2.0) and len(g["lines"][0]) == 2
+      and np.allclose(g["at"], [3, 5.5, 0]), g["lines"])
+g = an.ordinate_geom([3, 4, 0], [1, 1, 0], X, Y, 1.5, 0.8)
+check("shifted along the axis: the leader jogs (4 points), value unchanged", len(g["lines"][0]) == 4
+      and np.allclose(g["at"], [3.8, 5.5, 0]) and close(g["value"], 2.0), g["lines"][0])
+
+bpy.ops.nproto.add_primitive(kind="BOX", width=2, depth=1.5, height=1); Bo = ctx.active_object
+Bo.location = (30.0, 0.0, 0.0); ctx.view_layer.update()
+bo = np.array([list(v) for v in Bo.bound_box]); blo, bhi = bo.min(0), bo.max(0)
+o0 = np.array([blo[0], blo[1], bhi[2]]) + Bo.location
+o1 = np.array([bhi[0], bhi[1], bhi[2]]) + Bo.location
+ofr = {"obj": Bo.name, "x": [1.0, 0, 0], "y": [0, 1.0, 0]}
+p = an.add(ctx.scene, {"kind": "ordinate", "a": pn.point_ref(o1, Bo), "b": pn.point_ref(o0, Bo), "frame": ofr,
+                       "mode": "h", "off": 0.5, "shift": 0.0})
+DO1 = p.label
+p = an.add(ctx.scene, {"kind": "ordinate", "a": pn.point_ref(o1, Bo), "b": pn.point_ref(o0, Bo), "frame": ofr,
+                       "mode": "v", "off": 0.5, "shift": 0.0})
+DO2 = p.label
+p = an.add(ctx.scene, {"kind": "ordinate", "a": pn.point_ref(o0, Bo), "b": pn.point_ref(o1, Bo), "frame": ofr,
+                       "mode": "h", "off": -0.5, "shift": 0.0})
+DO3 = p.label
+check("Ordinate X of the far corner from the near one: 2", T(DO1) == ("2 m", False), T(DO1))
+check("... its Y: 1.5", T(DO2) == ("1.5 m", False), T(DO2))
+check("... the other way round: -2 (signed)", T(DO3)[0] in ("-2 m", "−2 m"), T(DO3))
+check("a field reads the ordinate", close(V(DO1), 2.0))
+Bo.rotation_euler = (0.0, 0.0, math.radians(90)); ctx.view_layer.update()
+check("the box turned 90°: still X 2 / Y 1.5 in its own frame", T(DO1)[0] == "2 m" and T(DO2)[0] == "1.5 m",
+      (T(DO1), T(DO2)))
+Bo.rotation_euler = (0.0, 0.0, 0.0); ctx.view_layer.update()
+
+# --- deviation: pure -------------------------------------------------------------------------------------------
+j, dmax, davg, dpos, dneg = an.deviation_stats([0.1, -0.3, 0.2])
+check("deviation stats: largest |d| 0.3 at 1, mean 0.2, +0.2 / -0.3", j == 1 and close(dmax, 0.3) and close(davg, 0.2)
+      and close(dpos, 0.2) and close(dneg, 0.3))
+Pd = np.array([[0, 0, 0], [1, 0, 0.0]]); Qd = np.array([[0, 0, 0.1], [1, 0, 0.3]])
+Td = an.deviation_tips(Pd, Qd, [0.1, 0.3], 1.0, 5.0)
+check("needles: the longest is size / 5, toward the closest point", np.allclose(Td[1], [1, 0, 1.0])
+      and np.allclose(Td[0], [0, 0, 1.0 / 3]), Td)
+
+# --- deviation: curve to curve ----------------------------------------------------------------------------------
+def poly(name, pts):
+    cu = bpy.data.curves.new(name, 'CURVE'); cu.dimensions = '3D'
+    sp = cu.splines.new('POLY'); sp.points.add(len(pts) - 1)
+    for k, q in enumerate(pts):
+        sp.points[k].co = (*q, 1)
+    o = bpy.data.objects.new(name, cu); ctx.collection.objects.link(o); ctx.view_layer.update()
+    return o, sp
+
+Ca, _ = poly("DevA", [(0, 20, 0), (4, 20, 0)])
+Cb, spb = poly("DevB", [(0, 20, 0.25), (4, 20, 0.25)])
+ra = pn.element_ref(("S", Ca.name, "S0"), at=np.array([2, 20, 0]))
+rb = pn.element_ref(("S", Cb.name, "S0"), at=np.array([2, 20, 0.25]))
+p = an.add(ctx.scene, {"kind": "deviation", "a": ra, "b": rb, "lead": [0, 0, 0.5]})
+DV1 = p.label
+check("Deviation between two parallel lines: 0.25 everywhere", T(DV1) == ("Δ max 0.25 m · avg 0.25 m", False), T(DV1))
+check("its samples: the pin's 200, in order (a curve)", len(an.evaluate_pin(p)["dev"]["P"]) == 200
+      and an.evaluate_pin(p)["dev"]["ordered"])
+spb.points.add(1)
+spb.points[0].co, spb.points[1].co, spb.points[2].co = (0, 20, 0.25, 1), (2, 20, 0.75, 1), (4, 20, 0.25, 1)
+ctx.view_layer.update()
+xs = np.linspace(0.0, 4.0, 200)
+segs = [((0, 0.25), (2, 0.75)), ((2, 0.75), (4, 0.25))]
+def segd(x):
+    best = 1e9
+    for (x0, z0), (x1, z1) in segs:
+        a_, b_ = np.array([x0, z0]), np.array([x1, z1]); q = np.array([x, 0.0])
+        t = np.clip((q - a_) @ (b_ - a_) / ((b_ - a_) @ (b_ - a_)), 0, 1)
+        best = min(best, float(np.linalg.norm(a_ + t * (b_ - a_) - q)))
+    return best
+want = max(segd(x) for x in xs)
+check("the second curve bent up: the largest gap follows it (exact closest points)",
+      not T(DV1)[1] and close(V(DV1), want, 1e-7), (V(DV1), want))
+ev = an.evaluate_pin(p)
+check("the largest is marked in the middle, its label leads from there",
+      abs(ev["marks"][0][0] - 2.0) < 0.03 and np.allclose(ev["at"], ev["marks"][0] + [0, 0, 0.5]), ev["marks"])
+p.comb_samples = 50
+check("Samples 50: re-sampled", len(an.evaluate_pin(p)["dev"]["P"]) == 50)
+
+# --- deviation: face to face (signed) -----------------------------------------------------------------------------
+bpy.ops.nproto.add_primitive(kind="CYLINDER", radius=0.5, height=1.0, caps=True); Ci = ctx.active_object
+bpy.ops.nproto.add_primitive(kind="CYLINDER", radius=0.52, height=1.0, caps=True); Co = ctx.active_object
+for o in (Ci, Co):
+    o.location = (40.0, 0.0, 0.0)
+ctx.view_layer.update()
+from blender_nurbs import measurepair as mp
+zc = float(np.mean([v[2] for v in Ci.bound_box]))
+def side(o, r):
+    fs = mp.world_brep(o).faces()
+    return min(range(len(fs)), key=lambda k: fs[k].closest_point((40.0 + r, 0.0, zc))[1])
+fi, fo = side(Ci, 0.5), side(Co, 0.52)
+ri = pn.element_ref(("F", Ci.name, fi), at=np.array([40.5, 0, zc]))
+ro = pn.element_ref(("F", Co.name, fo), at=np.array([40.52, 0, zc]))
+p = an.add(ctx.scene, {"kind": "deviation", "a": ri, "b": ro, "lead": [0, 0, 0.5]})
+DV2 = p.label
+ev = an.evaluate_pin(p)
+check("inner cylinder face to outer: 0.02, inside it (signed -)", close(V(DV2), 0.02, 1e-7)
+      and ev["dev"]["signed"] and float(ev["dev"]["d"].max()) < 0, (T(DV2), ev["dev"]["d"][:3]))
+check("... about 200 samples on the face grid", 150 <= len(ev["dev"]["P"]) <= 225, len(ev["dev"]["P"]))
+p = an.add(ctx.scene, {"kind": "deviation", "a": ro, "b": ri, "lead": [0, 0, 0.5]})
+DV3 = p.label
+ev = an.evaluate_pin(p)
+check("outer to inner: 0.02 outside it (signed +)", close(V(DV3), 0.02, 1e-7) and float(ev["dev"]["d"].min()) > 0,
+      T(DV3))
+
+# --- deviation: a scan (mesh) against a face, and a face against the scan ------------------------------------------
+fs = store.get_brep(Bo).faces()
+top = min(range(len(fs)), key=lambda k: fs[k].closest_point((0.0, 0.0, float(bhi[2])))[1])
+rt = pn.element_ref(("F", Bo.name, top), at=np.array([30.0, 0, bhi[2]]))
+bpy.ops.mesh.primitive_grid_add(x_subdivisions=8, y_subdivisions=8, size=1.0, location=(30.0, 0.0, float(bhi[2]) + 0.1))
+Sm = ctx.active_object
+p = an.add(ctx.scene, {"kind": "deviation", "a": an.obj_ref(Sm), "b": rt, "lead": [0, 0, 0.5]})
+DV4 = p.label
+ev = an.evaluate_pin(p)
+check("a scan 0.1 above the box's top face: 0.1, outside (+)", close(V(DV4), 0.1, 1e-6)
+      and float(ev["dev"]["d"].min()) > 0, T(DV4))
+Sm.data.vertices[len(Sm.data.vertices) // 2].co.z += 0.3
+Sm.data.update(); ctx.view_layer.update()
+ev = an.evaluate_pin(p)
+check("one scan point lifted 0.3: the largest is 0.4 there", close(V(DV4), 0.4, 1e-6)
+      and np.allclose(ev["marks"][0], np.array(Sm.matrix_world) [:3, :3] @ np.array(Sm.data.vertices[len(Sm.data.vertices) // 2].co)
+                      + np.array(Sm.matrix_world)[:3, 3], atol=1e-6), (T(DV4), ev["marks"]))
+bpy.ops.mesh.primitive_grid_add(x_subdivisions=8, y_subdivisions=8, size=6.0, location=(30.0, 0.0, float(bhi[2]) + 0.1))
+Sb = ctx.active_object
+p = an.add(ctx.scene, {"kind": "deviation", "a": rt, "b": an.obj_ref(Sb), "lead": [0, 0, 0.5]})
+DV5 = p.label
+ev = an.evaluate_pin(p)
+check("the top face against a wide scan above it: 0.1, below the scan (-)", close(V(DV5), 0.1, 1e-6)
+      and float(ev["dev"]["d"].max()) < 0, T(DV5))
+bpy.data.objects.remove(Sb); ctx.view_layer.update()
+check("the scan deleted: stale", T(DV5)[1], T(DV5))
+
 # --- saved with the file -------------------------------------------------------------------------------------
 path = os.path.join(tempfile.mkdtemp(), "annot.blend")
 bpy.ops.wm.save_as_mainfile(filepath=path)

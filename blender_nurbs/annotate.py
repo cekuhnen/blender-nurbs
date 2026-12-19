@@ -17,6 +17,13 @@ Kinds (Annotate in Analyze, or its menu):
   Length      a curve's, edge's or trim's whole length
   Area        a NURBS face's area
   Volume      a solid's volume, from its centre of mass
+  Ordinate    a point's X or Y from a datum (Rhino's Ordinate, Solid Edge's
+              coordinate dimensions): click the datum once, then points; the
+              mouse moving up or down from a point gives its X, sideways its Y
+  Deviation   how far a curve, edge, face or mesh (a scan) lies from another
+              curve, edge, face or mesh (Alias's Deviation locator): needles
+              from samples on the first to the second, scaled like a comb,
+              the largest marked; a tolerance colours needles beyond it
   Note        text with a leader to a point, edge or face
   Name        a label at a point (Rhino's Dot): constant size, facing you
 
@@ -44,9 +51,12 @@ import uuid
 
 import numpy as np
 
-KIND_SET = {"linear", "radius", "angle", "length", "area", "volume", "note", "dot"}
-DIM_KINDS = {"linear", "radius", "angle", "length", "area", "volume"}
+KIND_SET = {"linear", "radius", "angle", "length", "area", "volume", "ordinate", "deviation", "note", "dot"}
+DIM_KINDS = {"linear", "radius", "angle", "length", "area", "volume", "ordinate", "deviation"}
+DEV_SAMPLES = 200           # samples on a deviation's first element (a pin's Samples)
 COL = (0.55, 0.85, 1.0, 1.0)
+COL_OVER = (1.0, 0.55, 0.2, 1.0)
+COL_WITHIN = (0.45, 0.9, 0.5, 1.0)
 COL_STALE = (1.0, 0.45, 0.4, 1.0)
 COL_DRAFT = (1.0, 0.85, 0.2, 1.0)
 DEFAULT_STYLE = {"text_size": 12.0, "color": COL, "arrow": "ARROW", "arrow_size": 9.0, "precision": -1,
@@ -54,6 +64,8 @@ DEFAULT_STYLE = {"text_size": 12.0, "color": COL, "arrow": "ARROW", "arrow_size"
 _cache = {}                 # pin id -> (key, evaluation or None)
 _last = {}                  # pin id -> the last good evaluation (drawn while stale)
 HITS = {}                   # pin id -> (region pointer, x0, y0, x1, y1): its label on screen
+_dev = {}                   # (refs, samples, objects' state) -> a deviation's samples and closest points
+_bvh = {}                   # mesh object name -> (key, BVHTree in world space)
 
 
 def _unit(v):
@@ -196,6 +208,50 @@ def reach(V, d, A, B):
     return max(0.0, float((np.asarray(A, float) - V) @ d), float((np.asarray(B, float) - V) @ d))
 
 
+def ordinate_axis(A, M, h, v):
+    """Rhino's Ordinate: (the measured axis, the leader's direction) from where
+    the mouse point M lies against the point A: up or down from A runs the
+    leader along v and measures along h (an X ordinate), sideways the other way."""
+    r = np.asarray(M, float) - np.asarray(A, float)
+    h, v = np.asarray(h, float), np.asarray(v, float)
+    return (h, v) if abs(float(r @ v)) >= abs(float(r @ h)) else (v, h)
+
+
+def ordinate_geom(A, O, ax, w, off, shift=0.0):
+    """An ordinate dimension: A's coordinate along ax from the datum O (signed);
+    the label off along w from A and shift along ax, the leader jogging over
+    to it when shifted."""
+    A, O, ax, w = (np.asarray(x, float) for x in (A, O, ax, w))
+    L = A + off * w + shift * ax
+    if abs(shift) > 1e-12 * max(abs(off), 1e-300):
+        pl = [A, A + 0.6 * off * w, A + 0.8 * off * w + shift * ax, L]
+    else:
+        pl = [A, L]
+    return {"value": float((A - O) @ ax), "unit": 1, "lines": [np.array(pl)], "ext": [], "arrows": [],
+            "marks": [], "at": L, "ax": ax, "w": w}
+
+
+def deviation_stats(d):
+    """(index of the largest |d|, max |d|, mean |d|, largest d above 0, largest -d below 0)."""
+    d = np.asarray(d, float)
+    a = np.abs(d)
+    j = int(np.argmax(a))
+    return j, float(a[j]), float(a.mean()), float(max(d.max(), 0.0)), float(max(-d.min(), 0.0))
+
+
+def deviation_tips(P, Q, d, scale, size):
+    """Needle tips: from each sample P toward its closest point Q, as long as
+    |d| scaled so the longest is scale * size / 5 (a comb's length)."""
+    P, Q, d = np.asarray(P, float), np.asarray(Q, float), np.abs(np.asarray(d, float))
+    dmax = float(d.max()) if len(d) else 0.0
+    if dmax <= 1e-300:
+        return P.copy()
+    u = Q - P
+    n = np.linalg.norm(u, axis=1)
+    u = np.where(n[:, None] > 1e-300, u / np.maximum(n, 1e-300)[:, None], 0.0)
+    return P + u * (d * (scale * 0.2 * size / dmax))[:, None]
+
+
 # --------------------------------------------------------------------------
 # Text
 # --------------------------------------------------------------------------
@@ -225,6 +281,14 @@ def fmt_value(context, x, unit, prec=-1):
 def value_text(context, ev, prec=-1, kind=None):
     if ev is None or ev.get("value") is None:
         return ""
+    if ev.get("dev") is not None:
+        f = lambda x: fmt_value(context, x, 1, prec)        # noqa: E731
+        dv = ev["dev"]
+        if dv["signed"] and dv["dpos"] > 0.0 and dv["dneg"] > 0.0:
+            head = f"Δ +{f(dv['dpos'])} / −{f(dv['dneg'])}"
+        else:
+            head = f"Δ max {f(ev['value'])}"
+        return head + f" · avg {f(dv['davg'])}"
     sym = ev.get("sym") or SYMS.get(kind, "")
     return sym + fmt_value(context, ev["value"], ev["unit"], prec)
 
@@ -327,12 +391,199 @@ def _frame(d):
     return np.cross(h, v), h, v
 
 
-def evaluate(d):
+# -- deviation: samples on one thing, closest points on another ----------------
+
+def _is_mesh(obj):
+    return obj is not None and obj.type == 'MESH' and not store().is_nurbs(obj)
+
+
+def _mesh_world(obj):
+    """The world vertices (n, 3) of a mesh object."""
+    me = obj.data
+    n = len(me.vertices)
+    co = np.empty(n * 3)
+    me.vertices.foreach_get("co", co)
+    M = np.array(obj.matrix_world, float)
+    W = co.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]
+    return W
+
+
+def okey(obj):
+    """What an annotation depends on in obj: its geometry and transform."""
+    from . import measurepin
+    if obj is None:
+        return None
+    if _is_mesh(obj):
+        me = obj.data
+        co = np.empty(len(me.vertices) * 3)
+        me.vertices.foreach_get("co", co)
+        return ("M", len(me.vertices), len(me.polygons), hash(co.tobytes()),
+                tuple(np.round(np.array(obj.matrix_world, float), 12).ravel()))
+    return measurepin._okey(obj)
+
+
+def _mesh_tree(obj):
+    """A BVH tree of the mesh object in world space (cached on its state)."""
+    from mathutils.bvhtree import BVHTree
+    k = okey(obj)
+    hit = _bvh.get(obj.name)
+    if hit is not None and hit[0] == k:
+        return hit[1]
+    W = _mesh_world(obj)
+    polys = [tuple(p.vertices) for p in obj.data.polygons]
+    t = BVHTree.FromPolygons([tuple(x) for x in W], polys) if polys else None
+    _bvh[obj.name] = (k, t)
+    return t
+
+
+def _kcurve(ref):
+    from . import linesolve, measurepin
+    kc = measurepin.resolve_curve(ref)
+    return None if kc is None else linesolve.kernel_curve(kc, store()._k()[0])
+
+
+def _world_face(ref):
+    from . import measurepair
+    o, i = _face_index(ref)
+    return None if i is None else measurepair.world_brep(o).faces()[i]
+
+
+def dev_samples(ref, n):
+    """(world points (k, 3), in order along a curve) on what ref means now --
+    a curve or edge: n points evenly by length; a face: a grid of about n
+    points inside its trims; a mesh object: n of its vertices -- or None."""
+    t = (ref or {}).get("t")
+    if t == "L":
+        c = _kcurve(ref)
+        if c is None:
+            return None
+        s = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(c.W, axis=0), axis=1))]
+        if s[-1] <= 0.0:
+            return None
+        ts = np.interp(np.linspace(0.0, s[-1], max(2, n)), s, c.ts)
+        return np.array([c.at(float(x))[1] for x in ts], float), True
+    if t == "F":
+        F = _world_face(ref)
+        if F is None:
+            return None
+        (u0, v0), (u1, v1) = F.uv_domain()
+        k = max(3, int(round(math.sqrt(n))))
+        g = (np.arange(k) + 0.5) / k
+        S = [F.point_at_uv(float(u), float(v)) for u in u0 + g * (u1 - u0) for v in v0 + g * (v1 - v0)
+             if F.classify_uv(float(u), float(v)) != "outside"]
+        if not S:
+            S = [F.closest_point(tuple(float(x) for x in F.centroid()))[0]]
+        return np.array(S, float).reshape(-1, 3), False
+    if t == "obj":
+        obj = _obj(ref)
+        if not _is_mesh(obj) or not len(obj.data.vertices):
+            return None
+        W = _mesh_world(obj)
+        if len(W) > n:
+            W = W[np.linspace(0, len(W) - 1, n).round().astype(int)]
+        return W, False
+    return None
+
+
+def dev_closest(ref, P):
+    """(closest points (k, 3), signed distances, signed) from the points P to
+    what ref means now (a face or mesh: + on its outer side), or None."""
+    from . import linesolve
+    t = (ref or {}).get("t")
+    P = np.asarray(P, float)
+    if t == "L":
+        c = _kcurve(ref)
+        if c is None:
+            return None
+        Q = np.array([c.at(linesolve.nearest_t(c, x))[1] for x in P], float)
+        return Q, np.linalg.norm(Q - P, axis=1), False
+    if t == "F":
+        F = _world_face(ref)
+        if F is None:
+            return None
+        sm = store()._k()[0]
+        S = F.surface()
+        Q, D = [], []
+        for x in P:
+            q = np.array(F.closest_point(tuple(float(y) for y in x))[0], float)
+            dist = float(np.linalg.norm(x - q))
+            try:
+                uv = sm.surface_closest_point(S, tuple(float(y) for y in q))[1][0]     # [Vec2]
+                u, v = (uv.x, uv.y) if hasattr(uv, "x") else (uv[0], uv[1])
+                nrm = np.array(tuple(F.outward_normal_at_uv(float(u), float(v))), float)
+                if float((x - q) @ nrm) < 0.0:
+                    dist = -dist
+            except Exception:
+                pass
+            Q.append(q)
+            D.append(dist)
+        return np.array(Q, float).reshape(-1, 3), np.array(D, float), True
+    if t == "obj":
+        obj = _obj(ref)
+        tree = _mesh_tree(obj) if _is_mesh(obj) else None
+        if tree is None:
+            return None
+        Q, D = [], []
+        for x in P:
+            co, nrm, _, dist = tree.find_nearest(tuple(float(y) for y in x))
+            if co is None:
+                return None
+            q = np.array(co, float)
+            Q.append(q)
+            D.append(-dist if float((x - q) @ np.array(nrm, float)) < 0.0 else dist)
+        return np.array(Q, float), np.array(D, float), True
+    return None
+
+
+def deviation(d, n=DEV_SAMPLES):
+    """{"P", "Q", "d", "ordered", "signed", "size"} of a deviation now, or None
+    when either side is gone (cached on the refs and their objects' state)."""
+    import bpy
+    a, b = d.get("a"), d.get("b")
+    key = (json.dumps([a, b], sort_keys=True), int(n)) + \
+        tuple(okey(bpy.data.objects.get(r.get("obj", ""))) for r in (a, b) if r)
+    hit = _dev.get(key[0])
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    out = None
+    sm = dev_samples(a, int(n))
+    if sm is not None and len(sm[0]):
+        cl = dev_closest(b, sm[0])
+        if cl is not None:
+            P = sm[0]
+            size = float(np.ptp(np.vstack([P, cl[0]]), axis=0).max()) or 1.0
+            out = {"P": P, "Q": cl[0], "d": cl[1], "ordered": sm[1], "signed": cl[2], "size": size}
+    if len(_dev) > 64:
+        _dev.clear()
+    _dev[key[0]] = (key, out)
+    return out
+
+
+def evaluate(d, n=DEV_SAMPLES):
     """What an annotation (its data d) shows now: {"value", "unit", "lines",
     "ext", "arrows", "marks", "at", ...} in world space, or None when what it
-    points at is gone."""
+    points at is gone. n: a deviation's samples."""
     from . import measurepin
     kind = d.get("kind")
+    if kind == "ordinate":
+        A, O = anchor(d.get("a")), anchor(d.get("b"))
+        if A is None or O is None:
+            return None
+        n_, h, v = _frame(d)
+        ax, w = (h, v) if d.get("mode", "h") == "h" else (v, h)
+        return ordinate_geom(A[0], O[0], ax, w, float(d.get("off", 0.0)), float(d.get("shift", 0.0)))
+    if kind == "deviation":
+        dv = deviation(d, n)
+        if dv is None:
+            return None
+        j, dmax, davg, dpos, dneg = deviation_stats(dv["d"])
+        Pm, Qm = dv["P"][j], dv["Q"][j]
+        L = Pm + vec_world(_obj(d.get("a")), d.get("lead", [0.0, 0.0, 0.0]))
+        lines = [np.array([L, Pm])]
+        if float(np.linalg.norm(Qm - Pm)) > 0.0:
+            lines.append(np.array([Pm, Qm]))
+        return {"value": dmax, "unit": 1, "lines": lines, "ext": [], "arrows": [], "marks": [Pm], "at": L,
+                "dev": dict(dv, j=j, dmax=dmax, davg=davg, dpos=dpos, dneg=dneg)}
     if kind == "linear":
         A, B = anchor(d.get("a")), anchor(d.get("b"))
         if A is None or B is None:
@@ -431,12 +682,13 @@ def evaluate_pin(p):
     from . import measurepin
     d = measurepin._data(p)
     pid = d.get("id", p.data)
-    key = (p.data,) + tuple(measurepin._okey(bpy.data.objects.get(n)) for n in _objects(d))
+    n = int(p.comb_samples) if d.get("kind") == "deviation" else 0
+    key = (p.data, n) + tuple(okey(bpy.data.objects.get(n_)) for n_ in _objects(d))
     hit = _cache.get(pid)
     if hit is not None and hit[0] == key:
         return hit[1]
     try:
-        ev = evaluate(d)
+        ev = evaluate(d, n or DEV_SAMPLES)
     except Exception as exc:
         print("NURBS annotation:", p.label, exc)
         ev = None
@@ -532,11 +784,12 @@ def set_data(p, d):
 # Drawing
 # --------------------------------------------------------------------------
 
-def draw_shape(region, rv3d, ev, txt, col, st, s, hit=None, dot=False):
+def draw_shape(region, rv3d, ev, txt, col, st, s, hit=None, dot=False, dev=(1.0, 0.0)):
     """Draw one annotation's evaluation (POST_PIXEL): lines with a dark rim,
     extension lines with their gap and overshoot, arrows, centre marks and
     the text on a dark box (a Name: on a box in its colour). hit: the key
-    its label's box is recorded under in HITS."""
+    its label's box is recorded under in HITS. dev: a deviation's needle
+    scale and tolerance (0: none)."""
     import blf
     import gpu
     from bpy_extras.view3d_utils import location_3d_to_region_2d
@@ -590,6 +843,9 @@ def draw_shape(region, rv3d, ev, txt, col, st, s, hit=None, dot=False):
             r = 5.0 * s
             extra += [(c[0] - r, c[1]), (c[0] + r, c[1]), (c[0], c[1] - r), (c[0], c[1] + r)]
     gpu.state.blend_set('ALPHA')
+    dv = ev.get("dev")
+    if dv is not None:
+        _draw_needles(region, q2, line, dv, col, dev[0], dev[1], s)
     allsegs = segs + extra
     if allsegs:
         for c, lw in (((0.0, 0.0, 0.0, 0.5), 3.0 * s), (col, 1.2 * s)):
@@ -625,6 +881,33 @@ def draw_shape(region, rv3d, ev, txt, col, st, s, hit=None, dot=False):
         HITS[hit] = (region.as_pointer(), x0, y0, x1, y1)
 
 
+def _draw_needles(region, q2, line, dv, col, scale, tol, s):
+    """A deviation's needles (beyond the tolerance in orange, within it green;
+    no tolerance: the annotation's colour) and, along a curve, their envelope."""
+    from gpu_extras.batch import batch_for_shader
+    T = deviation_tips(dv["P"], dv["Q"], dv["d"], scale, dv["size"])
+    a = np.abs(np.asarray(dv["d"], float))
+    groups = {}
+    tips = []
+    for P, X, x in zip(dv["P"], T, a):
+        p, t = q2(P), q2(X)
+        tips.append(t)
+        if p is None or t is None:
+            continue
+        c = (COL_OVER if x > tol else COL_WITHIN) if tol > 0.0 else col
+        groups.setdefault(c, []).extend([tuple(p), tuple(t)])
+    if dv["ordered"]:
+        env = [(t0, t1) for t0, t1 in zip(tips[:-1], tips[1:]) if t0 is not None and t1 is not None]
+        groups.setdefault(col, []).extend([tuple(x) for pr in env for x in pr])
+    for c, pts in groups.items():
+        bt = batch_for_shader(line, 'LINES', {"pos": pts})
+        line.bind()
+        line.uniform_float("color", (c[0], c[1], c[2], 0.85))
+        line.uniform_float("lineWidth", 1.0 * s)
+        line.uniform_float("viewportSize", (region.width, region.height))
+        bt.draw(line)
+
+
 def draw_pin(ctx, region, rv3d, p, d, s):
     """A pinned annotation in the 3D view (measurepin.draw_px calls it)."""
     pid = d.get("id", p.data)
@@ -637,8 +920,12 @@ def draw_pin(ctx, region, rv3d, p, d, s):
             return
     st = style_of(ctx.scene, p.style)
     col = COL_STALE if stale else tuple(st["color"])
+    tol = float(getattr(p, "tol", 0.0)) if d.get("kind") == "deviation" else 0.0
+    if not stale and tol > 0.0 and ev.get("value") is not None and ev["value"] > tol:
+        col = COL_OVER
     txt = text_of(ctx, d, p.text, ev, p.label, st) + ("  (stale)" if stale else "")
-    draw_shape(region, rv3d, ev, txt, col, st, s, hit=pid, dot=bool(ev.get("dot")))
+    draw_shape(region, rv3d, ev, txt, col, st, s, hit=pid, dot=bool(ev.get("dot")),
+               dev=(float(p.comb_scale), tol))
 
 
 def hit_at(region, x, y):
@@ -799,6 +1086,8 @@ def from_measure(context, op, refs, m, dia):
 KINDS = [("LINEAR", "Linear", "Horizontal or vertical distance between two points (the mouse picks which)",
           'DRIVER_DISTANCE', 0),
          ("ALIGNED", "Aligned", "The straight distance between two points", 'DRIVER_DISTANCE', 1),
+         ("ORDINATE", "Ordinate", "A point's X or Y from a datum: click the datum once, then points (the mouse "
+          "picks X or Y)", 'ORIENTATION_GLOBAL', 10),
          ("RADIUS", "Radius", "A circle's, arc's, curve's or face's radius", 'MESH_CIRCLE', 2),
          ("DIAMETER", "Diameter", "A circle's, arc's or cylinder's diameter", 'MESH_CIRCLE', 3),
          ("ANGLE", "Angle", "Between two straight edges or lines, or three points (corner first)",
@@ -806,13 +1095,17 @@ KINDS = [("LINEAR", "Linear", "Horizontal or vertical distance between two point
          ("LENGTH", "Length", "A curve's or edge's whole length", 'CURVE_PATH', 5),
          ("AREA", "Area", "A face's area", 'FACESEL', 6),
          ("VOLUME", "Volume", "A solid's volume", 'MESH_CUBE', 7),
+         ("DEVIATION", "Deviation", "How far a curve, edge, face or mesh (a scan) lies from another: needles, "
+          "the largest marked", 'MOD_SHRINKWRAP', 11),
          ("NOTE", "Note", "Text with a leader to a point, edge or face", 'FONT_DATA', 8),
          ("DOT", "Name", "A label at a point, facing the view", 'SMALL_CAPS', 9)]
 ORDER = [k[0] for k in KINDS]
 NEEDS = {"LINEAR": "a point (or a straight edge)", "ALIGNED": "a point (or a straight edge)",
          "RADIUS": "a circle, arc, curve or face", "DIAMETER": "a circle, arc or cylinder face",
          "ANGLE": "a straight edge or line (or the corner point)", "LENGTH": "a curve or edge", "AREA": "a face",
-         "VOLUME": "a solid", "NOTE": "what the note points at", "DOT": "where the name goes"}
+         "VOLUME": "a solid", "NOTE": "what the note points at", "DOT": "where the name goes",
+         "ORDINATE": "a point", "DEVIATION": "a curve, edge, face or mesh (scan)"}
+SINGLE = ("RADIUS", "DIAMETER", "LENGTH", "AREA", "VOLUME", "ORDINATE", "NOTE", "DOT")   # one pick, then place
 MOUSE = [("MOUSE_LMB", "Pick / place"), ("MOUSE_RMB", "Done"), ("EVENT_ESC", "Done")]
 _tool = {"draft": None, "picks": [], "handle": None}
 
@@ -846,9 +1139,10 @@ def _draw_tool():
 
 
 class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
-    """Place names, notes and dimensions (linear, aligned, radius, diameter,
-    angle, length, area, volume) that follow the model. M: the next kind;
-    drag a label to move it, E edits its text, X removes it; Esc ends"""
+    """Place names, notes and dimensions (linear, aligned, ordinate, radius,
+    diameter, angle, length, area, volume, deviation) that follow the model.
+    M: the next kind; drag a label to move it, E edits its text, X removes
+    it; Esc ends"""
     bl_idname = "nproto.annotate"
     bl_label = "Annotate"
     bl_options = {'REGISTER'}
@@ -867,6 +1161,7 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
         self._A = None
         self._curves, self._els = {}, {}
         self._picks = []                # [(ref, world point, measurepair element or None)]
+        self._datum = None              # Ordinate: (ref, world point) of the 0 point, kept between dimensions
         self._draft = None              # the data being placed
         self._stage = "pick"            # pick / place / text
         self._typed = ""
@@ -907,6 +1202,20 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
         """A click on tg while picking: the picks for this kind, or a warning."""
         from . import measurepin
         k = self.kind
+        if k == "DEVIATION":
+            if tg[0] == "M":
+                ref = obj_ref(tg[1])
+            elif tg[0] in ("L", "F"):
+                ref = measurepin.element_ref(tg[1], at=tg[2])
+            else:
+                self.report({'WARNING'}, "Deviation: click a curve, an edge, a face or a mesh")
+                return False
+            same = lambda r: (r["t"], r.get("obj"), r.get("ref"), r.get("i"))      # noqa: E731
+            if self._picks and same(self._picks[0][0]) == same(ref):
+                self.report({'WARNING'}, "Deviation: click a second, different one")
+                return False
+            self._picks.append((ref, np.asarray(tg[2], float), None))
+            return len(self._picks) >= 2
         el = self._element(tg)
         obj = self._obj_of(tg)
         if k in ("LINEAR", "ALIGNED"):
@@ -919,6 +1228,16 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
                 if tg[0] == "point":
                     self.fix_plane(context, P)
             return len(self._picks) >= 2
+        if k == "ORDINATE":
+            P = np.asarray(tg[1] if tg[0] == "point" else tg[2], float)
+            ref = measurepin.point_ref(P, obj if tg[0] == "point" else None) if tg[0] in ("point", "M") \
+                else measurepin.point_ref(P, bpy.data.objects.get(tg[1][1]))
+            if self._datum is None:
+                self._datum = (ref, P)
+                self.fix_plane(context, P)
+                return False
+            self._picks = [(ref, P, None)]
+            return True
         if k == "ANGLE":
             three = self._picks and self._picks[0][2] is None
             if tg[0] == "point" or three:
@@ -960,6 +1279,41 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
         self._picks = [(ref, np.asarray(P, float), el)]
         return True
 
+    def _dev_target(self, context, event, tg):
+        """What a Deviation click means: a point snapped on a curve or edge is
+        that curve; one on a mesh (a scan) that mesh; one on a face that face."""
+        if tg is not None and tg[0] in ("L", "F"):
+            return tg
+        sl = getattr(self, "_snap_line", None) if tg is not None else None
+        if sl is not None:
+            name = sl[0] if isinstance(sl[0], str) else getattr(sl[0], "name", "")
+            so = bpy.data.objects.get(name)
+            if so is not None and (so.type == 'CURVE' or store().is_nurbs(so)):    # not a plain mesh's edge
+                return ("L", ("L", name, sl[1]), tg[1])
+        mh = self._mesh_hit(context, event)
+        if mh is not None:
+            return ("M", mh[0], mh[1])
+        hit = self._ray(context, event)
+        if hit is not None:
+            i = self._face_at(*hit)
+            if i is not None:
+                return ("F", ("F", hit[0].name, i), hit[1])
+        return tg
+
+    def _mesh_hit(self, context, event):
+        """(mesh object, hit point) under the mouse when it is a plain mesh (a scan), else None."""
+        region, rv3d = self._win(context)
+        m = Vector(self._mouse(context, event))
+        o = view3d_utils.region_2d_to_origin_3d(region, rv3d, m)
+        dv = view3d_utils.region_2d_to_vector_3d(region, rv3d, m)
+        try:
+            hit, loc, _, _, obj, _ = context.scene.ray_cast(context.evaluated_depsgraph_get(), o, dv)
+        except Exception:
+            return None
+        if not hit or obj is None or not _is_mesh(obj.original):
+            return None
+        return obj.original, np.array(loc, float)
+
     # -- placing ------------------------------------------------------------------
     def _view_dir(self, context):
         return _view_dir(self, context)
@@ -976,6 +1330,12 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
                                  k == "ALIGNED")
             return {"kind": "linear", "a": refs[0], "b": refs[1], "frame": frame,
                     "mode": "aligned" if k == "ALIGNED" else "h", "off": 0.0}
+        if k == "ORDINATE":
+            frame = linear_frame(self, context, self._datum[1], self._picks[0][1], self._datum[0], refs[0], False)
+            return {"kind": "ordinate", "a": refs[0], "b": self._datum[0], "frame": frame, "mode": "h",
+                    "off": 0.0, "shift": 0.0}
+        if k == "DEVIATION":
+            return {"kind": "deviation", "a": refs[0], "b": refs[1], "lead": [0.0, 0.0, 0.0]}
         if k == "ANGLE":
             if len(refs) == 3:
                 return {"kind": "angle", "a": refs[0], "b": refs[1], "c": refs[2], "off": 0.0}
@@ -1019,6 +1379,31 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
                 ea, eb = anchor(d["a"])[1], anchor(d["b"])[1]
                 d["sides"] = list(angle_sides(V, ea["d"], eb["d"], M))
             d["off"] = max(float(np.linalg.norm(M - V)), 1e-9)
+            return d
+        if kind == "ordinate":
+            A = anchor(d["a"])
+            if A is None:
+                return d
+            A = A[0]
+            n, h, v = _frame(d)
+            M = self._mouse_on(context, event, A, n)
+            if M is None:
+                return d
+            ax, w = ordinate_axis(A, M, h, v)
+            d["mode"] = "h" if float(abs(ax @ h)) > 0.5 else "v"
+            r = M - A
+            d["off"], d["shift"] = float(r @ w), float(r @ ax)
+            if abs(d["shift"]) < 0.25 * abs(d["off"]):
+                d["shift"] = 0.0                        # nearly straight out: no jog
+            return d
+        if kind == "deviation":
+            ev = evaluate(d)
+            if ev is None:
+                return d
+            P = ev["dev"]["P"][ev["dev"]["j"]]
+            M = self._mouse_on(context, event, P, self._view_dir(context))
+            if M is not None:
+                d["lead"] = vec_local(_obj(d["a"]), M - P)
             return d
         if kind == "dot":
             return d
@@ -1090,12 +1475,17 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
             state = ["type the text, Enter: done, Esc: keep the default"]
         elif self._stage == "place":
             state = ["move to place it, click: done"]
+        elif self.kind == "ORDINATE" and self._datum is None:
+            state = ["click the datum (the 0 point)"]
+        elif self.kind == "DEVIATION" and self._picks:
+            state = ["click what it is measured against: a curve, edge, face or mesh"]
         elif self._picks:
             state = ["click the next one: " + ("a point" if self.kind in ("LINEAR", "ALIGNED") or
                                                 self._picks[0][2] is None else "the second edge or line")]
         else:
             state = [f"click {NEEDS[self.kind]}" + "; drag a label to move it"]
-        rows = [("Kind", [hints.key("M", f"next kind ({k})")]),
+        rows = [("Kind", [hints.key("M", f"next kind ({k})")] +
+                 ([hints.key("B", "a new datum")] if self.kind == "ORDINATE" and self._datum is not None else [])),
                 ("Edit", [hints.key("LMB drag", "move a label"), hints.key("E", "edit its text"),
                           hints.key("X", "remove it"), hints.key("Backspace", "drop the last pick"),
                           hints.key("Esc", "done")]),
@@ -1113,7 +1503,8 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
             self._P = P
             from . import draw
             draw.sketch_overlay["snap"] = Vector(P) if P is not None and snap is not None else None
-        _tool["picks"] = [P for _, P, _ in self._picks]
+        _tool["picks"] = [P for _, P, _ in self._picks] + \
+            ([self._datum[1]] if self.kind == "ORDINATE" and self._datum is not None else [])
         self._preview(context)
         self._status(context)
         context.area.tag_redraw()
@@ -1134,6 +1525,8 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
                     self._drag = (pid, measurepin._data(p))
                     return
         tg = self._target(context, event)
+        if self.kind == "DEVIATION":
+            tg = self._dev_target(context, event, tg)
         if tg is None:
             return
         if self._take(context, tg):
@@ -1221,10 +1614,15 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
         elif event.value == 'PRESS' and event.type == 'BACK_SPACE':
             if self._stage == "place":
                 self._stage, self._draft = "pick", None
-                self._picks = self._picks[:-1] if self.kind not in ("RADIUS", "DIAMETER", "LENGTH", "AREA", "VOLUME",
-                                                                     "NOTE", "DOT") else []
+                self._picks = self._picks[:-1] if self.kind not in SINGLE else []
             elif self._picks:
                 self._picks.pop()
+            elif self.kind == "ORDINATE" and self._datum is not None:
+                self._datum = None
+            self._update(context, event)
+        elif event.value == 'PRESS' and event.type == 'B' and self.kind == "ORDINATE" and self._stage == "pick":
+            self._datum = None
+            self._picks = []
             self._update(context, event)
         elif event.value == 'PRESS' and event.type in {'ESC', 'RIGHTMOUSE'}:
             if self._picks or self._stage != "pick":

@@ -217,6 +217,88 @@ def gui():
               or [p.label for p in pins()] == ["D1", "N1"], [p.label for p in pins()])
         key('ESC'); yield 0.3
 
+        # --- Ordinate: the datum once, then points; up from a point -> its X, sideways -> its Y --------------
+        top = float(hi[2])
+        move(wpx(c0))
+        with over():
+            bpy.ops.nproto.annotate('INVOKE_DEFAULT', kind='ORDINATE')
+        yield 0.3
+        click(); yield 0.2
+        check("Ordinate: the first click is the datum, nothing placed yet", len(pins()) == 2
+              and len(an._tool["picks"]) == 1, (len(pins()), an._tool["picks"]))
+        move(wpx(c1)); yield 0.2
+        click(); yield 0.2
+        move(wpx((hi[0], hi[1] + 0.6, top))); yield 0.3
+        click(); yield 0.3
+        q = pins()[-1]; dq = pn._data(q)
+        check("up from the far corner: its X from the datum, 2 m, leader 0.6", len(pins()) == 3
+              and dq.get("kind") == "ordinate" and dq.get("mode") == "h" and pn.text(ctx, q)[0] == "2 m"
+              and abs(dq.get("off", 0) - 0.6) < 0.03 and dq.get("shift") == 0.0, (dq, pn.text(ctx, q)))
+        move(wpx((lo[0], hi[1], top))); yield 0.2
+        click(); yield 0.2
+        move(wpx((lo[0] - 0.7, hi[1] + 0.05, top))); yield 0.3
+        click(); yield 0.3
+        q = pins()[-1]; dq = pn._data(q)
+        check("sideways from the other corner: its Y, 1.5 m, the same datum", len(pins()) == 4
+              and dq.get("mode") == "v" and pn.text(ctx, q)[0] == "1.5 m" and dq.get("shift") == 0.0,
+              (dq, pn.text(ctx, q)))
+        area.tag_redraw(); yield 0.5
+        shot("5_ordinate")
+        key('B'); yield 0.2
+        check("B drops the datum", an._tool["picks"] == [], an._tool["picks"])
+        key('ESC'); yield 0.3
+
+        # --- Deviation: curve to curve, then a scan (mesh) to the box's top face -------------------------------
+        def poly(name, pts):
+            cu = bpy.data.curves.new(name, 'CURVE'); cu.dimensions = '3D'
+            sp = cu.splines.new('POLY'); sp.points.add(len(pts) - 1)
+            for k, q in enumerate(pts):
+                sp.points[k].co = (*q, 1)
+            o = bpy.data.objects.new(name, cu); ctx.collection.objects.link(o)
+            return o
+        poly("DevA", [(-1, -2.2, top), (1, -2.2, top)])
+        poly("DevB", [(-1, -2.5, top), (1, -2.7, top)])
+        ctx.view_layer.update(); yield 0.3
+        move(wpx((0.3, -2.2, top)))
+        with over():
+            bpy.ops.nproto.annotate('INVOKE_DEFAULT', kind='DEVIATION')
+        yield 0.3
+        click(); yield 0.2
+        move(wpx((0.3, -2.63, top))); yield 0.2
+        click(); yield 0.3
+        move(wpx((1.6, -1.6, top))); yield 0.3
+        click(); yield 0.3
+        q = pins()[-1]; dq = pn._data(q)
+        B0, dB = np.array([-1.0, -2.5]), np.array([2.0, -0.2])
+        def dist(x):
+            r = np.array([x, -2.2]) - B0
+            t = np.clip(r @ dB / (dB @ dB), 0, 1)
+            return float(np.linalg.norm(r - t * dB))
+        want = max(dist(x) for x in np.linspace(-1, 1, 200))
+        v = an.pin_value(q)
+        check("Deviation clicked on two curves: the largest gap, 0.4975", dq.get("kind") == "deviation"
+              and dq["a"].get("obj") == "DevA" and dq["b"].get("obj") == "DevB" and v is not None
+              and abs(v - want) < 1e-6, (dq.get("a"), dq.get("b"), v, want))
+        area.tag_redraw(); yield 0.5
+        shot("6_deviation")
+        with over():
+            bpy.ops.mesh.primitive_grid_add(x_subdivisions=8, y_subdivisions=8, size=1.0, location=(-2.6, 0.0, top + 0.1))
+        Sm = ctx.active_object
+        ctx.view_layer.update(); yield 0.3
+        move(wpx((-2.47, 0.07, top + 0.1))); yield 0.2
+        click(); yield 0.2
+        dbg = [running(), [list(np.round(x, 3)) for x in an._tool["picks"]]]
+        move(wpx((0.4, 0.3, top))); yield 0.2
+        click(); yield 0.3
+        dbg += [[list(np.round(x, 3)) for x in an._tool["picks"]], an._tool["draft"] is not None]
+        move(wpx((1.4, 1.6, top))); yield 0.2
+        click(); yield 0.3
+        q = pins()[-1]; dq = pn._data(q)
+        check("a click on a mesh (a scan), then on a face: scan to face", dq.get("kind") == "deviation"
+              and dq["a"] == {"t": "obj", "obj": Sm.name} and dq["b"].get("t") == "F" and an.pin_value(q) is not None,
+              (dq.get("a"), dq.get("b"), dbg))
+        key('ESC'); yield 0.3
+
         # --- more kinds, for the picture: radius, angle, volume, a name; a turned view ---------------------
         with over():
             bpy.ops.nproto.add_primitive(kind="CYLINDER", radius=0.5, height=1.0, caps=True)

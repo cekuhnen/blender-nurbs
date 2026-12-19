@@ -56,6 +56,9 @@ class NPROTO_PG_measure_pin(bpy.types.PropertyGroup):
                               update=lambda s, c: _redraw())
     comb_samples: IntProperty(name="Samples", default=200, min=8, max=2000, description="Hairs along the curve",
                               update=lambda s, c: _redraw())
+    tol: FloatProperty(name="Tolerance", default=0.0, min=0.0, subtype='DISTANCE', unit='LENGTH',
+                       description="A deviation's tolerance: needles beyond it orange, within it green (0: none)",
+                       update=lambda s, c: _redraw())
     text: StringProperty(name="Text", default="<>", update=lambda s, c: _redraw(),
                          description="An annotation's text: <> is its value, {name} its object, {D1} another's value")
     style: StringProperty(name="Style", default="", update=lambda s, c: _redraw(),
@@ -512,11 +515,15 @@ def draw_panel(col, context):
             r.prop(p, "text", text="")
             if len(getattr(sc, "nproto_annot_styles", ())) > 1:
                 r.prop_search(p, "style", sc, "nproto_annot_styles", text="")
-        if is_comb(p) and p.visible:
+        if (is_comb(p) or _data(p).get("kind") == "deviation") and p.visible:
             r = box.row(align=True)
             r.separator(factor=2.0)
             r.prop(p, "comb_scale")
             r.prop(p, "comb_samples")
+            if not is_comb(p):
+                r = box.row(align=True)
+                r.separator(factor=2.0)
+                r.prop(p, "tol")
 
 
 def header(layout, context):
