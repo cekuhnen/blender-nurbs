@@ -8151,6 +8151,39 @@ def _rim_fillet_merged(b, sel, r):
     return _rim_fillet(merged, chain, r)
 
 
+def _partial_fillet(b, sel, r, job, size):
+    """((b with the picked edges sel filleted at radius r, what was done), None) when they are
+    only part of a tangent chain -- the edge carries on sharp past both ends of the pick --
+    with job["ends"] (CAP / RUNOUT / SETBACK, partialfillet.py) at those ends; (None, None)
+    when they are not; (None, why) when the fillet does not fit. The kernel fails on such
+    picks across tangent seams (SM_ERR 1001: a joined Loft Rails body's rims) or carries the
+    fillet on past the vertex and leaves its end open."""
+    import partialfillet
+    try:
+        partialfillet.Layout(sys.modules[__name__], b, sel, size,
+                             float(job.get("chain_angle") or partialfillet.CHAIN_DEG))
+    except partialfillet.NotPartial:
+        return None, None
+    W = sys.modules[__name__]
+    ends = (job["ends"], job["ends"])
+    sb = job.get("ends_setback")
+    try:
+        bm, chain = partialfillet.merged_body(W, b, sel, size)
+        tries = [(bm, chain)] + ([(b, sel)] if bm is not b else [])
+        last = None
+        for body, es in tries:
+            try:
+                L = partialfillet.Layout(W, body, es, size, float(job.get("chain_angle") or partialfillet.CHAIN_DEG))
+                return partialfillet.assemble(partialfillet.Build(W, L, r, ends, float(sb) if sb else None)), None
+            except partialfillet.NotPartial:
+                continue
+            except (partialfillet.NoFit, RuntimeError, ValueError) as exc:
+                last = exc
+        return None, (str(last) if last is not None else None)
+    except Exception as exc:
+        return None, str(exc)
+
+
 def _edge_fillet_job(job):
     np = _np()
     b = world_brep(job, "target")
@@ -8266,6 +8299,20 @@ def _edge_fillet_job(job):
         rs = c / (2.0 * np.sin(0.5 * th))
         r0, r1 = float(np.mean(rs)), None
         chord_info = True             # measured on the kernel's fillet below
+    partial_note = None
+    if (job.get("ends") in ("CAP", "RUNOUT", "SETBACK") and xsect == 1 and chord_info is None
+            and (r1 is None or abs(float(r1) - r0) <= 1e-12) and not job.get("class_a")):
+        # part of a tangent chain: the fillet's ends where the edge carries on sharp
+        x, partial_note = _partial_fillet(b, sel, r0, job, size)
+        if x is not None:
+            out, info = x
+            res = _edge_fillet_out(job, b_ring, out, len(sel), exact=True)
+            res["partial"] = info
+            return res
+        if partial_note:
+            # the kernel would carry the fillet on past the ends (open) or fail 1001: its
+            # result ignores the ends asked for, so the refusal stands
+            raise RuntimeError(f"no fillet of this radius on these edges: {partial_note}. Try a smaller radius")
     def call(bb, ss):
         if r1 is not None and abs(float(r1) - r0) > 1e-12:
             return sm.variable_radius_fillet(bb, ss, start_radius=r0, end_radius=float(r1), xsect_type=xsect,

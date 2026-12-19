@@ -655,6 +655,7 @@ def apply_edge_fillet(obj, text, inputs, p):
                         smoothing=float(p.get("smoothing", 0.6)), setback=bool(p.get("setback")),
                         distance_b=p.get("distance_b"), flip=bool(p.get("flip")),
                         shrink_planes=bool(p.get("shrink_planes")),
+                        ends=p.get("ends"), ends_setback=p.get("ends_setback"), chain_angle=p.get("chain_angle"),
                         **class_a_params(p))
     breps["result"] = soft_corners(obj, breps["result"], info, p)
     if "class_a" in info:
@@ -896,7 +897,8 @@ LABEL = {
                                 else "r") + f" {length_text(p.get('radius', 0))}"
                              + (f" / {length_text(p['distance_b'])}" if p.get("distance_b") is not None
                                 and p.get("shape") == "CHAMFER" and p.get("setback") and not p.get("chord") else "")
-                             + (" · Class-A" if p.get("class_a") else ""),
+                             + (" · Class-A" if p.get("class_a") else "")
+                             + {"CAP": " · cap", "RUNOUT": " · run-out", "SETBACK": " · set back"}.get(p.get("ends"), ""),
     "fillet_trim": lambda p: ("Fillet trim" if p.get("trim", True) else "Fillet extend"),
     "flip_normal": lambda p: "Flip Normal",
     "untrim_region": lambda p: "Untrim Region",

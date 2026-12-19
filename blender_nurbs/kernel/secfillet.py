@@ -771,7 +771,7 @@ def radius_law(cr, radii, start=None):
 
 
 def build(sm, brep_a, brep_b, side_a, side_b, ra, rb, chord=None, shape="CIRCULAR", tolerance=1e-4,
-          curves=None, on_faces=None, smoothing=0.6, radii=None, start=None, setback=False):
+          curves=None, on_faces=None, smoothing=0.6, radii=None, start=None, setback=False, law=None):
     """(fillet brep, info) between two world-space breps. side_a / side_b: +1
     for the fillet on that surface's outward-normal side, -1 the other.
     curves: the crossing to follow (an edge fillet's edges) instead of the
@@ -784,7 +784,9 @@ def build(sm, brep_a, brep_b, side_a, side_b, ra, rb, chord=None, shape="CIRCULA
     from r0 at the crossing's end nearer the point start to r1 at the other;
     a 0 end closes the rails on the crossing there. setback: ra / rb (and
     radii) are the rails' distances from the crossing, on A and on B (a
-    chamfer's one or two distances), not the ball's radii."""
+    chamfer's one or two distances), not the ball's radii. law: s -> ball
+    radius (s = 0..1 by arc length from the crossing's start), any shape of
+    variable radius (a partial edge fillet's run-out), in place of radii."""
     ext = sm.blender_ext
     if shape not in SHAPES:
         raise ValueError(f"unknown section {shape}")
@@ -808,8 +810,9 @@ def build(sm, brep_a, brep_b, side_a, side_b, ra, rb, chord=None, shape="CIRCULA
     if not crossings:
         raise RuntimeError("the surfaces do not cross")
     cr = max(crossings, key=lambda c: c.length)
-    law = None
-    if radii is not None and chord is None and soft is None:
+    if law is not None and (chord is not None or soft is not None):
+        law = None
+    if law is None and radii is not None and chord is None and soft is None:
         law = radius_law(cr, radii, start)
     if side_a is None or side_b is None:
         side_a, side_b = _sides_on(sm, brep_a, brep_b, cr, ra, rb, chord, size, on_faces, soft,
