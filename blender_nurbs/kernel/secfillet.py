@@ -31,6 +31,7 @@ by more than the tolerance there.
 
 Pure numpy + the kernel module (no bpy): imported by worker.py."""
 
+import bisect
 import math
 
 import numpy as np
@@ -46,26 +47,28 @@ ANGLE_TOL = math.radians(0.02)       # surface normal vs a surface's along a rai
 
 def _basis(U, p, t):
     """All degree-p B-spline basis values at t on knot vector U (len(U) - p - 1)."""
-    U = np.asarray(U, float)
+    U = [float(x) for x in U]
     m = len(U) - 1
-    N = np.zeros(m)
     if t >= U[-1]:
         k = max(i for i in range(m) if U[i] < U[i + 1])
     else:
-        k = int(np.searchsorted(U, t, side="right") - 1)
-    N[k] = 1.0
+        k = bisect.bisect_right(U, t) - 1
+    N = {k: 1.0}                                  # (only those of the spans round t are not zero)
     for d in range(1, p + 1):
-        M = np.zeros(m - d)
-        for i in range(m - d):
-            a = 0.0
-            if N[i] and U[i + d] > U[i]:
-                a = (t - U[i]) / (U[i + d] - U[i]) * N[i]
-            b = 0.0
-            if N[i + 1] and U[i + d + 1] > U[i + 1]:
-                b = (U[i + d + 1] - t) / (U[i + d + 1] - U[i + 1]) * N[i + 1]
+        M = {}
+        for i in range(max(k - d, 0), min(k, m - d - 1) + 1):
+            a = b = 0.0
+            n0, n1 = N.get(i, 0.0), N.get(i + 1, 0.0)
+            if n0 and U[i + d] > U[i]:
+                a = (t - U[i]) / (U[i + d] - U[i]) * n0
+            if n1 and U[i + d + 1] > U[i + 1]:
+                b = (U[i + d + 1] - t) / (U[i + d + 1] - U[i + 1]) * n1
             M[i] = a + b
         N = M
-    return N
+    out = np.zeros(m - p)
+    for i, x in N.items():
+        out[i] = x
+    return out
 
 
 def _basis_ders(U, p, t, nd):
