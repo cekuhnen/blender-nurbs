@@ -1,0 +1,298 @@
+"""Annotate with simulated input in a real window: a box in the Top view;
+a Linear dimension across two top corners placed below them (horizontal,
+2 m) and one beside them (vertical, 1.5 m); a Note on the top face typed
+"lid"; the first dimension's label dragged further out; E over the note
+adds "x" to its text; X over the vertical dimension removes it. Then a
+radius, an angle and a volume are added and the view turned, for the
+screenshots:
+    python3 tools/run_headless.py tests/test_annotate_gui.py
+The background run writes an empty .blend, starts a GUI Blender with
+--enable-event-simulate on it, and reads back what that run found."""
+import json, os, subprocess, sys, tempfile
+
+import bpy
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+GUI = "--annotate-gui" in sys.argv
+
+
+def background():
+    tmp = tempfile.mkdtemp(prefix="nproto_annotate_gui_")
+    blend, out = os.path.join(tmp, "empty.blend"), os.path.join(tmp, "results.json")
+    for o in list(bpy.data.objects):
+        bpy.data.objects.remove(o)
+    bpy.ops.wm.save_as_mainfile(filepath=blend)
+    cmd = [bpy.app.binary_path, "--factory-startup", "--enable-event-simulate", "--window-geometry", "0", "0",
+           "1400", "900", blend, "--python", os.path.abspath(__file__), "--", "--annotate-gui", out]
+    try:
+        r = subprocess.run(cmd, timeout=300, capture_output=True, text=True)
+    except subprocess.TimeoutExpired:
+        print("FAIL the GUI run did not finish in 300 s")
+        os._exit(1)
+    if not os.path.isfile(out):
+        print("FAIL the GUI run wrote no results\n" + (r.stdout or "")[-3000:] + (r.stderr or "")[-3000:])
+        os._exit(1)
+    res = json.load(open(out))
+    ok = True
+    for name, (good, extra) in res["checks"].items():
+        print(("PASS " if good else "FAIL ") + name, extra)
+        ok &= bool(good)
+    if res.get("error"):
+        print("FAIL the GUI run raised\n" + res["error"])
+        ok = False
+    errs = [ln for ln in (r.stdout or "").splitlines() + (r.stderr or "").splitlines()
+            if "NURBS annotation" in ln or "Annotate:" in ln or "Traceback" in ln or "Error:" in ln]
+    if errs:
+        print("FAIL errors drawing annotations:\n" + "\n".join(errs[:10]))
+        ok = False
+    print("screenshots in", tmp)
+    print("ALL OK" if ok else "SOME FAILED")
+    sys.stdout.flush()
+    os._exit(0 if ok else 1)
+
+
+def gui():
+    import traceback
+    import numpy as np
+    from mathutils import Euler, Quaternion, Vector
+    from bpy_extras import view3d_utils
+    sys.path.insert(0, ROOT)
+    import blender_nurbs
+    blender_nurbs.register()
+    from blender_nurbs import annotate as an, measurepin as pn, store
+
+    out = sys.argv[sys.argv.index("--annotate-gui") + 1]
+    shots = os.path.dirname(out)
+    checks = {}
+    res = {"checks": checks}
+
+    def check(name, cond, extra=""):
+        checks[name] = (bool(cond), str(extra))
+
+    ctx = bpy.context
+    win = ctx.window_manager.windows[0]
+    area = next(a for a in win.screen.areas if a.type == 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    over = lambda: ctx.temp_override(window=win, area=area, region=region)
+    r3 = area.spaces.active.region_3d
+
+    def wpx(P):
+        q = view3d_utils.location_3d_to_region_2d(region, r3, Vector(P))
+        return int(round(region.x + q[0])), int(round(region.y + q[1]))
+
+    at = [0, 0]
+
+    def move(p):
+        for k in (3, 2, 1, 0):
+            win.event_simulate('MOUSEMOVE', 'NOTHING', x=p[0] + k, y=p[1] + k)
+        at[:] = p
+
+    def key(t, **mod):
+        win.event_simulate(t, 'PRESS', x=at[0], y=at[1], **mod)
+        win.event_simulate(t, 'RELEASE', x=at[0], y=at[1], **mod)
+
+    def click(**mod):
+        win.event_simulate('LEFTMOUSE', 'PRESS', x=at[0], y=at[1], **mod)
+        win.event_simulate('LEFTMOUSE', 'RELEASE', x=at[0], y=at[1], **mod)
+
+    def shot(name):
+        area.tag_redraw()
+        with over():
+            bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=1)
+        with ctx.temp_override(window=win, screen=win.screen):
+            bpy.ops.screen.screenshot(filepath=os.path.join(shots, name + ".png"))
+
+    def pins():
+        return list(ctx.scene.nproto_pins)
+
+    def label_px(p):
+        """The middle of a pin's label on screen (window pixels), from the last draw."""
+        h = an.HITS.get(pn._data(p)["id"])
+        if h is None:
+            return None
+        return int(round(region.x + 0.5 * (h[1] + h[3]))), int(round(region.y + 0.5 * (h[2] + h[4])))
+
+    def running():
+        return any(op.bl_idname == "NPROTO_OT_annotate" for op in win.modal_operators)
+
+    def steps_gen():
+        with over():
+            bpy.ops.nproto.add_primitive(kind="BOX", width=2, depth=1.5, height=1)
+        B = ctx.active_object
+        B.location = (0, 0, 0)
+        ctx.view_layer.update()
+        bb = np.array([list(v) for v in B.bound_box]); lo, hi = bb.min(0), bb.max(0)
+        r3.view_perspective = 'ORTHO'
+        r3.view_rotation = Quaternion((1, 0, 0, 0))            # Top
+        r3.view_location = Vector((0.0, 0.0, 0.0))
+        r3.view_distance = 6.0
+        yield 0.5
+        c0, c1 = (lo[0], lo[1], hi[2]), (hi[0], hi[1], hi[2])
+
+        # --- Linear: two corners, placed below them -> horizontal 2 m ---------------------------------
+        move(wpx((0, 0, hi[2])))
+        with over():
+            bpy.ops.nproto.annotate('INVOKE_DEFAULT', kind='LINEAR')
+        yield 0.3
+        check("Annotate runs", running())
+        for P in (c0, c1):
+            move(wpx(P)); yield 0.2
+            click(); yield 0.2
+        move(wpx((0.0, lo[1] - 0.6, hi[2]))); yield 0.3
+        area.tag_redraw(); yield 0.5
+        shot("1_linear_placing")
+        click(); yield 0.3
+        ps = pins()
+        d = pn._data(ps[-1]) if ps else {}
+        check("Linear below the corners: horizontal, 2 m, 0.6 below", len(ps) == 1 and d.get("mode") == "h"
+              and pn.text(ctx, ps[-1]) == ("2 m", False) and abs(abs(d.get("off", 0)) - 0.6) < 0.02,
+              (len(ps), d.get("mode"), d.get("off"), ps and pn.text(ctx, ps[-1])))
+
+        # --- the same corners, placed beside them -> vertical 1.5 m -----------------------------------
+        for P in (c0, c1):
+            move(wpx(P)); yield 0.2
+            click(); yield 0.2
+        move(wpx((hi[0] + 0.5, 0.0, hi[2]))); yield 0.3
+        click(); yield 0.3
+        ps = pins()
+        check("beside them: vertical, 1.5 m", len(ps) == 2 and pn._data(ps[-1]).get("mode") == "v"
+              and pn.text(ctx, ps[-1])[0] == "1.5 m", ps and pn.text(ctx, ps[-1]))
+        key('ESC'); yield 0.3
+        check("Esc ends it", not running())
+
+        # --- a Note on the top face, typed --------------------------------------------------------------
+        move(wpx((0.3, 0.2, hi[2])))
+        with over():
+            bpy.ops.nproto.annotate('INVOKE_DEFAULT', kind='NOTE')
+        yield 0.3
+        click(); yield 0.2
+        move(wpx((1.6, 1.3, hi[2]))); yield 0.2
+        click(); yield 0.2
+        for ch in "lid":
+            win.event_simulate(ch.upper(), 'PRESS', x=at[0], y=at[1], unicode=ch)
+            win.event_simulate(ch.upper(), 'RELEASE', x=at[0], y=at[1])
+        yield 0.2
+        area.tag_redraw(); yield 0.5
+        shot("2_note_typing")
+        key('RET'); yield 0.3
+        ps = pins()
+        check("Note typed: lid, named N1", len(ps) == 3 and ps[-1].label == "N1" and ps[-1].text == "lid"
+              and pn._data(ps[-1]).get("a", {}).get("t") == "F", [(p.label, p.text) for p in ps])
+
+        # --- drag the first dimension's label further down -------------------------------------------------
+        area.tag_redraw(); yield 0.4
+        D1 = next(p for p in pins() if p.label == "D1")
+        q = label_px(D1)
+        check("D1's label is on screen", q is not None, q)
+        if q is not None:
+            off0 = pn._data(D1)["off"]
+            move(q); yield 0.2
+            win.event_simulate('LEFTMOUSE', 'PRESS', x=q[0], y=q[1]); yield 0.2
+            move(wpx((0.3, lo[1] - 1.2, hi[2]))); yield 0.2
+            win.event_simulate('LEFTMOUSE', 'RELEASE', x=at[0], y=at[1]); yield 0.3
+            D1 = next(p for p in pins() if p.label == "D1")
+            check("dragged: D1's line now 1.2 below, still 2 m", abs(abs(pn._data(D1)["off"]) - 1.2) < 0.03
+                  and pn.text(ctx, D1)[0] == "2 m" and len(pins()) == 3, (off0, pn._data(D1)["off"]))
+
+        # --- E over the note: edit its text; X over D2: remove it ------------------------------------------
+        area.tag_redraw(); yield 0.4
+        N1 = next(p for p in pins() if p.label == "N1")
+        q = label_px(N1)
+        if q is not None:
+            move(q); yield 0.2
+            key('E'); yield 0.2
+            win.event_simulate('X', 'PRESS', x=q[0], y=q[1], unicode="x")
+            win.event_simulate('X', 'RELEASE', x=q[0], y=q[1])
+            yield 0.1
+            key('RET'); yield 0.3
+        N1 = next(p for p in pins() if p.label == "N1")
+        check("E edits the note: lidx", N1.text == "lidx", N1.text)
+        area.tag_redraw(); yield 0.4
+        D2 = next(p for p in pins() if p.label == "D2")
+        q = label_px(D2)
+        if q is not None:
+            move(q); yield 0.2
+            key('X'); yield 0.3
+        check("X over D2's label removes it", [p.label for p in pins()] == ["D1", "D3", "N1"]
+              or [p.label for p in pins()] == ["D1", "N1"], [p.label for p in pins()])
+        key('ESC'); yield 0.3
+
+        # --- more kinds, for the picture: radius, angle, volume, a name; a turned view ---------------------
+        with over():
+            bpy.ops.nproto.add_primitive(kind="CYLINDER", radius=0.5, height=1.0, caps=True)
+        C = ctx.active_object
+        C.location = (3.2, 0, 0)
+        ctx.view_layer.update()
+        es = store.get_brep(C).edges()
+        rim = min(range(len(es)), key=lambda k: es[k].closest_point((0.5, 0, 0.5))[2])
+        an.add(ctx.scene, {"kind": "radius", "a": pn.element_ref(("E", C.name, rim), at=np.array([3.2 + 0.35, 0.35, 0.5])),
+                           "lead": [0.5, 0.5, 0.4], "dia": True})
+        es = store.get_brep(B).edges()
+        e1 = min(range(len(es)), key=lambda k: es[k].closest_point((0.0, lo[1], hi[2]))[2])
+        e2 = min(range(len(es)), key=lambda k: es[k].closest_point((hi[0], 0.0, hi[2]))[2])
+        an.add(ctx.scene, {"kind": "angle", "a": pn.element_ref(("E", B.name, e1)), "b": pn.element_ref(("E", B.name, e2)),
+                           "off": 0.5, "sides": [-1.0, 1.0]})
+        an.add(ctx.scene, {"kind": "volume", "a": an.obj_ref(B), "lead": [-1.6, -0.8, 1.2]})
+        an.add(ctx.scene, {"kind": "dot", "a": pn.point_ref((3.2, 0, 0.5), C)}, text="{name}")
+        an.add(ctx.scene, {"kind": "linear", "a": pn.point_ref((lo[0], lo[1], lo[2]), B),
+                           "b": pn.point_ref((lo[0], lo[1], hi[2]), B),
+                           "frame": {"obj": B.name, "x": [0, 0, 1.0], "y": [-1.0, 0, 0]}, "mode": "aligned", "off": 0.4})
+        r3.view_perspective = 'PERSP'
+        r3.view_rotation = Euler((1.05, 0.0, 0.6)).to_quaternion()
+        r3.view_location = Vector((1.4, 0.0, 0.3))
+        r3.view_distance = 9.0
+        area.tag_redraw(); yield 0.8
+        shot("3_turned_view")
+        # --- the sidebar: Annotate, the style's settings, the Measurements list ---------------------------
+        from blender_nurbs import ui
+        drew = []
+
+        class NPROTO_PT_annot_test(bpy.types.Panel):
+            bl_space_type, bl_region_type, bl_category, bl_label = 'VIEW_3D', 'UI', "Item", "Analyze (test)"
+
+            def draw(self, context):
+                ui.draw_analyze(self.layout.column(), context)
+                drew.append(1)
+        bpy.utils.register_class(NPROTO_PT_annot_test)
+        ctx.window_manager.nproto_annot_style_open = True
+        sp = area.spaces.active
+        if not sp.show_region_ui:
+            with over():
+                bpy.ops.wm.context_toggle(data_path="space_data.show_region_ui")
+        yield 0.5
+        ureg = next(r for r in area.regions if r.type == 'UI')
+        for a in win.screen.areas:
+            a.tag_redraw()
+        yield 1.0
+        shot("4_sidebar")
+        check("the sidebar is open and drawn", sp.show_region_ui and ureg.width > 50, (sp.show_region_ui, ureg.width))
+        check("the test panel drew", drew, drew)
+        texts = {p.label: pn.text(ctx, p) for p in pins()}
+        check("all annotations read, none stale", all(not s and t for t, s in texts.values()), texts)
+        check("the box's height dimension: 1 m", any(t == "1 m" for t, s in texts.values()), texts)
+
+    def driver():
+        try:
+            for dt in steps_gen():
+                yield dt
+        except Exception:
+            res["error"] = traceback.format_exc()
+        with open(out, "w") as f:
+            json.dump(res, f)
+        bpy.ops.wm.quit_blender()
+
+    gen = driver()
+
+    def tick():
+        try:
+            return next(gen)
+        except StopIteration:
+            return None
+
+    bpy.app.timers.register(tick, first_interval=1.0)
+
+
+if GUI:
+    gui()
+else:
+    background()

@@ -56,6 +56,10 @@ class NPROTO_PG_measure_pin(bpy.types.PropertyGroup):
                               update=lambda s, c: _redraw())
     comb_samples: IntProperty(name="Samples", default=200, min=8, max=2000, description="Hairs along the curve",
                               update=lambda s, c: _redraw())
+    text: StringProperty(name="Text", default="<>", update=lambda s, c: _redraw(),
+                         description="An annotation's text: <> is its value, {name} its object, {D1} another's value")
+    style: StringProperty(name="Style", default="", update=lambda s, c: _redraw(),
+                          description="The annotation style it is drawn with")
 
 
 def _redraw():
@@ -308,6 +312,9 @@ def text(context, p):
     """(the pin's value as text, stale)."""
     from .measure import label
     d = _data(p)
+    if d.get("kind"):
+        from . import annotate
+        return annotate.pin_text(context, p)
     if d.get("comb"):
         c = comb(p)
         if c is not None:
@@ -348,11 +355,21 @@ def draw_px(ctx, region, rv3d, box):
     def q2(P):
         return location_3d_to_region_2d(region, rv3d, tuple(float(x) for x in P))
 
+    from . import annotate
+    rp = region.as_pointer()
+    for k in [k for k, v in annotate.HITS.items() if v[0] == rp]:
+        del annotate.HITS[k]                         # drawn again below (hidden ones: gone)
     for p in pins(sc):
         if not p.visible:
             continue
         d = _data(p)
         pid = d.get("id", p.data)
+        if d.get("kind") in annotate.KIND_SET:
+            try:
+                annotate.draw_pin(ctx, region, rv3d, p, d, s)
+            except Exception as exc:
+                print("NURBS annotation:", p.label, exc)
+            continue
         if d.get("comb"):
             _draw_comb(ctx, p, d, pid, q2, line, flat, box, font, s, region)
             continue
@@ -478,7 +495,7 @@ def draw_panel(col, context):
         head.operator("nproto.measure_pin_copy", text="", icon='COPYDOWN', emboss=False)
         head.operator("nproto.measure_pin_clear", text="", icon='TRASH', emboss=False)
     else:
-        box.label(text="P in Measure pins a reading here, K a comb")
+        box.label(text="P in Measure pins a reading here, K a comb; Annotate adds dimensions and notes")
         return
     for k, p in enumerate(sc.nproto_pins):
         r = box.row(align=True)
@@ -489,6 +506,12 @@ def draw_panel(col, context):
         sub.label(text=f"{p.label}  {txt}" + ("  (stale)" if stale else ""))
         op = r.operator("nproto.measure_pin_remove", text="", icon='X', emboss=False)
         op.index = k
+        if _data(p).get("kind") and p.visible:
+            r = box.row(align=True)
+            r.separator(factor=2.0)
+            r.prop(p, "text", text="")
+            if len(getattr(sc, "nproto_annot_styles", ())) > 1:
+                r.prop_search(p, "style", sc, "nproto_annot_styles", text="")
         if is_comb(p) and p.visible:
             r = box.row(align=True)
             r.separator(factor=2.0)
