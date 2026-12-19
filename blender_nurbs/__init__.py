@@ -3,9 +3,9 @@ NVIDIA's USD BRep (SMLib) kernel."""
 
 import bpy
 
-from . import align, blendedit, curvesel, brep_mesh, plywood, facetex, mesh_brep, subd_brep, dome, drawshapes, fillet, hints, snapping, subsel, contcheck, contlabels, isocombs, isodetach, loftslide, sections, patch, pivot, pivottool, movetool, aligntool, curvejoin, curveoffset, surfoffset, flange, network, railrevolve, measure, measureinfo, measurefield, measurepin, curvetools, curvetrim, smoothcv, drawtools, cvs, cvnudge, loft_rails, diagnostics, draw, extend, feature_ui, fileload, history, history_ui, ops, ops_sweep, ops_trim, pattern, pushpull, removeedges, removefillets, repick, shell, tween, unroll, flow, deform, emboss, refit, merge, salign, scanfit, scanpatch, match, square, step_export, step_import, iges_export, iges_import, sweeps, symmetry, toolgroups, toolpie, toolpopup, ui, workplanes  # noqa: F401 (sweeps registers builders)
+from . import align, blendedit, curvesel, brep_mesh, plywood, facetex, mesh_brep, subd_brep, dome, drawshapes, fillet, hints, snapping, subsel, contcheck, contlabels, isocombs, isodetach, loftslide, sections, patch, pivot, pivottool, movetool, aligntool, curvejoin, curveoffset, surfoffset, flange, network, railrevolve, measure, measureinfo, measurefield, measurepin, annotate, curvetools, curvetrim, smoothcv, drawtools, cvs, cvnudge, loft_rails, diagnostics, draw, extend, feature_ui, fileload, history, history_ui, ops, ops_sweep, ops_trim, pattern, pushpull, removeedges, removefillets, repick, shell, tween, unroll, flow, deform, emboss, refit, merge, salign, scanfit, scanpatch, match, square, step_export, step_import, iges_export, iges_import, sweeps, symmetry, toolgroups, toolpie, toolpopup, ui, workplanes  # noqa: F401 (sweeps registers builders)
 
-_classes = hints.classes + feature_ui.classes + history_ui.classes + ui.classes + toolgroups.classes + toolpopup.classes + toolpie.classes + ops.classes + ops_trim.classes + isodetach.classes + cvs.classes + cvnudge.classes + ops_sweep.classes + step_export.classes + step_import.classes + iges_export.classes + iges_import.classes + curvejoin.classes + curveoffset.classes + surfoffset.classes + flange.classes + network.classes + railrevolve.classes + measure.classes + measureinfo.classes + measurefield.classes + measurepin.classes + curvetrim.classes + curvetools.classes + smoothcv.classes + drawtools.classes + drawshapes.classes + fillet.classes + loft_rails.classes + contlabels.classes + loftslide.classes + contcheck.classes + sections.classes + salign.classes + match.classes + patch.classes + subsel.classes + curvesel.classes + dome.classes + brep_mesh.classes + plywood.classes + facetex.classes + mesh_brep.classes + subd_brep.classes + scanfit.classes + scanpatch.classes + workplanes.classes + pivottool.classes + movetool.classes + aligntool.classes + pattern.classes + symmetry.classes + pushpull.classes + removeedges.classes + removefillets.classes + repick.classes + shell.classes + tween.classes + unroll.classes + flow.classes + deform.classes + emboss.classes
+_classes = hints.classes + feature_ui.classes + history_ui.classes + ui.classes + toolgroups.classes + toolpopup.classes + toolpie.classes + ops.classes + ops_trim.classes + isodetach.classes + cvs.classes + cvnudge.classes + ops_sweep.classes + step_export.classes + step_import.classes + iges_export.classes + iges_import.classes + curvejoin.classes + curveoffset.classes + surfoffset.classes + flange.classes + network.classes + railrevolve.classes + measure.classes + measureinfo.classes + measurefield.classes + measurepin.classes + annotate.classes + curvetrim.classes + curvetools.classes + smoothcv.classes + drawtools.classes + drawshapes.classes + fillet.classes + loft_rails.classes + contlabels.classes + loftslide.classes + contcheck.classes + sections.classes + salign.classes + match.classes + patch.classes + subsel.classes + curvesel.classes + dome.classes + brep_mesh.classes + plywood.classes + facetex.classes + mesh_brep.classes + subd_brep.classes + scanfit.classes + scanpatch.classes + workplanes.classes + pivottool.classes + movetool.classes + aligntool.classes + pattern.classes + symmetry.classes + pushpull.classes + removeedges.classes + removefillets.classes + repick.classes + shell.classes + tween.classes + unroll.classes + flow.classes + deform.classes + emboss.classes
 
 
 def register():
@@ -13,6 +13,7 @@ def register():
         bpy.utils.register_class(c)
     sections.register()
     measurepin.register()
+    annotate.register()
     measureinfo.register()
     measurefield.register()
     workplanes.register()
@@ -86,5 +87,6 @@ def unregister():
     measurefield.unregister()
     measureinfo.unregister()
     measurepin.unregister()
+    annotate.unregister()
     for c in reversed(_classes):
         bpy.utils.unregister_class(c)
