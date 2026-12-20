@@ -14,6 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 import blender_nurbs
 blender_nurbs.register()
+from blender_nurbs import store
 from blender_nurbs import annotate as an, drawexport as dx, measurepin as pn
 
 ok = True
@@ -168,6 +169,71 @@ check("... one LINE or POLYLINE a line, SOLIDs, TEXTs; R12 with layers", n_ent =
 check("... Ø as %%c, Δ as \\U+0394, ± as %%p", any(v.startswith("%%c") for c, v in pairs if c.strip() == "1")
       and "\\U+0394 0.2 m %%p" in dxf)
 check("... the hidden layer dashed", "DASHED" in [v for c, v in pairs[pairs.index(("  2", "HIDDEN")):][:6]])
+
+# --- pinned readings and combs --------------------------------------------------------------------------------------
+ftop = max(range(len(list(store.get_brep(Bx).faces()))), key=lambda i: float(np.asarray(list(store.get_brep(Bx).faces())[i].centroid())[2]))
+fbot = min(range(len(list(store.get_brep(Bx).faces()))), key=lambda i: float(np.asarray(list(store.get_brep(Bx).faces())[i].centroid())[2]))
+pm = pn.add(ctx.scene, pn.element_ref(("F", Bx.name, ftop)), pn.element_ref(("F", Bx.name, fbot)))
+pc = pn.add(ctx.scene, pn.element_ref(("E", Cy.name, 0)), comb=True)
+pc.comb_samples = 40
+dr = dx.build(ctx, vf, [Bx, Cy], hidden="HIDE")
+texts = {t: (ly, c, x, y, h) for ly, c, x, y, h, t in dr["texts"]}
+tm, tc = f"{pm.label}  {pn.text(ctx, pm)[0]}", f"{pc.label}  {pn.text(ctx, pc)[0]}"
+check("a pinned reading and a comb export with their labels, as the view writes them", tm in texts and tc in texts
+      and "all along" in tc, (tm, tc, list(texts)))
+o, k = vf.paper(1000.0, 1.0)
+pr_m = pn.pin_prims(ctx, pm, vf.q2, 1.0)
+lb = pr_m["label"]
+check("... the reading's text in the middle of its label box",
+      np.allclose(texts[tm][2:4], (np.array([0.5 * (lb["x0"] + lb["x1"]), 0.5 * (lb["y0"] + lb["y1"])]) - o) * k, atol=1e-6))
+ms = [(c, L) for ly, c, L in dr["lines"] if ly == "MEASURE"]
+from blender_nurbs.measure import geometry
+gl = sum(plen((vf.project(np.array(pl))[0] - o) * k) for pl in geometry(pn.reading(pm))[0])
+check("... its lines on layer MEASURE, in black, Measure's own lines (less only the gap at labels)",
+      ms and all(c == (0.0, 0.0, 0.0) for c, _ in ms) and 0.5 * gl <= sum(plen(L) for _, L in ms) <= gl + 1e-6,
+      ([plen(L) for _, L in ms], gl))
+cb_ = [(c, L) for ly, c, L in dr["lines"] if ly == "COMBS"]
+pcp = pn.pin_prims(ctx, pc, vf.q2, 1.0)
+nh, ne = len(pcp["segs"][0][2]) // 2, len(pcp["segs"][1][2]) // 2
+lbs = [pr["label"] for _, pr in dx.annotation_prims(ctx, vf) + dx.reading_prims(ctx, vf) if pr["label"]]
+def in_rect(a, b):
+    return any(min(a[0], b[0]) <= r["x1"] + dx.LABEL_PAD and max(a[0], b[0]) >= r["x0"] - dx.LABEL_PAD and
+               min(a[1], b[1]) <= r["y1"] + dx.LABEL_PAD and max(a[1], b[1]) >= r["y0"] - dx.LABEL_PAD for r in lbs)
+hp = pcp["segs"][0][2]
+clear = sum(1 for a, b in zip(hp[0::2], hp[1::2]) if not in_rect(a, b))
+from blender_nurbs import diagnostics as dg
+hairs = [L for c, L in cb_ if np.allclose(c, dg.COMB_HAIR[:3])]
+env = [L for c, L in cb_ if np.allclose(c, dg.COMB_ENVELOPE[:3])]
+check("... the comb on layer COMBS in its own colours (black ink or not): every hair clear of the labels, the envelope",
+      clear <= len(hairs) <= nh and nh == len(pn.comb(pc)["P"]) and 0 < len(env) <= ne and clear > 10, (clear, len(hairs), nh, len(env), ne))
+check("... the tightest point as a square (two solids), like the reading's points",
+      sum(1 for ly, _, _ in dr["solids"] if ly == "COMBS") == 2 and sum(1 for ly, _, _ in dr["solids"] if ly == "MEASURE") >= 2)
+dr_n = dx.build(ctx, vf, [Bx, Cy], hidden="HIDE", readings=False)
+check("Readings and Combs off: none of them", not [1 for ly, _, _ in dr_n["lines"] if ly in ("MEASURE", "COMBS")]
+      and tm not in [t for *_, t in dr_n["texts"]] and tc not in [t for *_, t in dr_n["texts"]])
+pc.visible = False
+check("a hidden pin is not exported", tc not in [t for *_, t in dx.build(ctx, vf, [Bx, Cy])["texts"]])
+pc.visible = True
+bpy.ops.nproto.add_primitive(kind="BOX", width=0.2, depth=0.2, height=0.2); Sm = ctx.active_object
+Sm.location = (-2.0, 0, 0); ctx.view_layer.update()
+ps = pn.add(ctx.scene, pn.point_ref(np.array([-2.0, 0, 0.1]), Sm), pn.point_ref(np.array([-2.0, 0, -0.1]), Sm))
+pn.reading(ps); pn.text(ctx, ps)
+bpy.data.objects.remove(Sm)
+pr_s = pn.pin_prims(ctx, ps, vf.q2, 1.0)
+check("a stale reading: drawn in the view (red, '(stale)') but not exported", pr_s is not None and pr_s["stale"]
+      and "(stale)" in pr_s["label"]["text"] and not [t for *_, t in dx.build(ctx, vf, [Bx, Cy])["texts"] if "stale" in t],
+      pr_s and pr_s["label"])
+def unpin(label):
+    ctx.scene.nproto_pins.remove(next(i for i, q in enumerate(ctx.scene.nproto_pins) if q.label == label))
+unpin(ps.label)
+svg = dx.to_svg(dr)
+root = ET.fromstring(svg)
+dxf = dx.to_dxf(dr)
+pairs = list(zip(dxf.split("\n")[0::2], dxf.split("\n")[1::2]))
+check("SVG groups and DXF layers MEASURE and COMBS", root.find(f".//{ns}g[@id='measure']") is not None
+      and root.find(f".//{ns}g[@id='combs']") is not None and ("  2", "MEASURE") in pairs and ("  2", "COMBS") in pairs)
+for lab in ("M1", "C1"):
+    unpin(lab)
 
 # --- fit to page (SVG) ------------------------------------------------------------------------------------------------
 sr = [dx.standard_ratio(x) for x in (0.0473, 0.039, 0.04 * (1 - 1e-12), 0.1, 0.3, 0.45, 1.0, 1.7, 3.0, 7.0, 0.009, 0.0041, 0.00041)]

@@ -2,8 +2,9 @@
 
 What the view shows, flattened as it is seen: the NURBS objects' edges (not seams) and
 their silhouettes (where a curved face turns away, from the tessellation),
-curves, and the annotations (dimensions, notes, names) as Annotate draws
-them, with their text. Hidden lines are left out, or dashed on their own
+curves, the annotations (dimensions, notes, names) as Annotate draws
+them, with their text, and the pinned readings and curvature combs as
+Measure draws them. Hidden lines are left out, or dashed on their own
 layer: a sample of a line is hidden when a NURBS object's mesh lies between
 it and the eye (a ray toward the eye from just in front of it). Lines break
 around the labels, as on a drawing.
@@ -16,7 +17,7 @@ the model as on screen. A perspective view exports the picture, 0.25 mm a
 pixel, not to scale.
 
 The DXF is R12 (AC1009), read by every CAD program: layers VISIBLE,
-HIDDEN (DASHED), DIMENSIONS, TEXT, with LINE, POLYLINE, SOLID (arrow heads)
+HIDDEN (DASHED), DIMENSIONS, NEEDLES, MEASURE, COMBS, TEXT, with LINE, POLYLINE, SOLID (arrow heads)
 and TEXT; characters outside ANSI as \\U+XXXX. The SVG is plain SVG 1.1 in
 millimetres, white paper.
 
@@ -39,7 +40,9 @@ PX_MM = 0.25                # a perspective view: millimetres a pixel
 LABEL_PAD = 2.0             # px around a label the lines break for
 
 LAYERS = {"VISIBLE": 7, "HIDDEN": 8, "DIMENSIONS": 7, "TEXT": 7}
-WIDTH_MM = {"VISIBLE": 0.35, "HIDDEN": 0.25, "DIMENSIONS": 0.18, "NEEDLES": 0.13, "TEXT": 0.18}
+WIDTH_MM = {"VISIBLE": 0.35, "HIDDEN": 0.25, "DIMENSIONS": 0.18, "NEEDLES": 0.13, "MEASURE": 0.18, "COMBS": 0.13,
+            "TEXT": 0.18}
+OWN_COLOUR = ("NEEDLES", "COMBS")     # layers drawn in their own colours even in black (the colour is the information)
 
 
 # --------------------------------------------------------------------------
@@ -441,8 +444,30 @@ def annotation_prims(context, view, s=1.0):
     return out
 
 
+def reading_prims(context, view, s=1.0):
+    """[(pin, measurepin.pin_prims)] of the shown pinned readings and combs, in
+    view pixels (stale ones left out)."""
+    from . import annotate, annotmanage, measurepin
+    sc = context.scene
+    if not getattr(sc, "nproto_pins_show", True):
+        return []
+    vis = annotmanage.collection_vis(context.view_layer)
+    out = []
+    for p in measurepin.pins(sc):
+        if measurepin._data(p).get("kind") in annotate.KIND_SET or not annotmanage.shown(p, vis):
+            continue
+        try:
+            pr = measurepin.pin_prims(context, p, view.q2, s, stale_too=False)
+        except Exception as exc:
+            print("NURBS Export Drawing:", p.label, exc)
+            pr = None
+        if pr is not None:
+            out.append((p, pr))
+    return out
+
+
 def build(context, view, objs, annotations=True, edges=True, sil=True, hidden="HIDE", scale=1.0,
-          colors="BLACK", s=1.0):
+          colors="BLACK", s=1.0, readings=True):
     """The drawing: {"lines": [(layer, rgb, (N, 2) mm)], "solids": [(layer, rgb, [(x, y) x3])],
     "texts": [(layer, rgb, x, y, height mm, text)], "frames": [(layer, rgb, x0, y0, x1, y1)],
     "scaled": bool} in paper millimetres (y up)."""
@@ -454,6 +479,7 @@ def build(context, view, objs, annotations=True, edges=True, sil=True, hidden="H
     ink = lambda c: (0.0, 0.0, 0.0) if black else tuple(float(x) for x in c[:3])     # noqa: E731
     dr = {"lines": [], "solids": [], "texts": [], "frames": [], "scaled": not view.perspective}
     prims = annotation_prims(context, view, s) if annotations else []
+    prims += reading_prims(context, view, s) if readings else []
     rects = []
     for p, pr in prims:
         lb = pr["label"]
@@ -468,15 +494,17 @@ def build(context, view, objs, annotations=True, edges=True, sil=True, hidden="H
                 dr["lines"].append(("VISIBLE" if vis else "HIDDEN", (0.0, 0.0, 0.0) if vis else (0.45, 0.45, 0.45),
                                     to_mm(simplify(piece))))
     for p, pr in prims:
-        for j, (c, w, pts) in enumerate(pr["segs"]):
-            layer = "DIMENSIONS" if j == 0 else "NEEDLES"
+        layers = pr.get("layers") or ["DIMENSIONS"] + ["NEEDLES"] * (len(pr["segs"]) - 1)
+        for (c, w, pts), layer in zip(pr["segs"], layers):
+            own = layer in OWN_COLOUR
             for a, b in zip(pts[0::2], pts[1::2]):
                 for u, v in clip_out(a, b, rects):
-                    dr["lines"].append((layer, ink(c) if j == 0 else tuple(float(x) for x in c[:3]),
+                    dr["lines"].append((layer, tuple(float(x) for x in c[:3]) if own else ink(c),
                                         to_mm(np.array([u, v]))))
         for c, tris in pr["tris"]:
             for j in range(0, len(tris) - 2, 3):
-                dr["solids"].append(("DIMENSIONS", ink(c), [tuple(x) for x in to_mm(tris[j:j + 3])]))
+                dr["solids"].append((layers[0] if layers[0] != "NEEDLES" else "DIMENSIONS", ink(c),
+                                     [tuple(x) for x in to_mm(tris[j:j + 3])]))
         lb = pr["label"]
         if lb is None:
             continue
@@ -598,7 +626,7 @@ def to_svg(dr):
            f'<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="{W:.3f}mm" height="{H:.3f}mm" '
            f'viewBox="0 0 {W:.4f} {H:.4f}">',
            f'<rect x="0" y="0" width="{W:.4f}" height="{H:.4f}" fill="#ffffff"/>']
-    for layer in ("HIDDEN", "VISIBLE", "NEEDLES", "DIMENSIONS"):
+    for layer in ("HIDDEN", "VISIBLE", "COMBS", "NEEDLES", "MEASURE", "DIMENSIONS"):
         items = [(c, L) for ly, c, L in dr["lines"] if ly == layer]
         if not items:
             continue
@@ -684,7 +712,7 @@ def to_dxf(dr):
     w(0, "LTYPE"); w(2, "DASHED"); w(70, 0); w(3, "__ __ __"); w(72, 65); w(73, 2); w(40, 2.4)
     w(49, 1.5); w(49, -0.9)
     w(0, "ENDTAB")
-    layers = dict(LAYERS, NEEDLES=3)
+    layers = dict(LAYERS, NEEDLES=3, MEASURE=7, COMBS=6)
     w(0, "TABLE"); w(2, "LAYER"); w(70, len(layers))
     for name, col in layers.items():
         w(0, "LAYER"); w(2, name); w(70, 0); w(62, col); w(6, "DASHED" if name == "HIDDEN" else "CONTINUOUS")
@@ -696,7 +724,7 @@ def to_dxf(dr):
     w(0, "ENDSEC")
     w(0, "SECTION"); w(2, "ENTITIES")
     for layer, c, L in dr["lines"]:
-        col = aci(c) if layer in ("DIMENSIONS", "NEEDLES") else 256
+        col = aci(c) if layer in ("DIMENSIONS", "NEEDLES", "MEASURE", "COMBS") else 256
         if len(L) == 2:
             w(0, "LINE"); w(8, layer); w(62, col)
             w(10, float(L[0][0])); w(20, float(L[0][1])); w(30, 0.0)
@@ -762,6 +790,8 @@ class NPROTO_OT_export_drawing(bpy.types.Operator, ExportHelper):
                          items=[("SVG", "SVG", "SVG drawing, in millimetres"),
                                 ("DXF", "DXF", "DXF R12 drawing (lines, text), in millimetres")])
     annotations: BoolProperty(name="Annotations", default=True, description="The shown dimensions, notes and names")
+    readings: BoolProperty(name="Readings and Combs", default=True,
+                           description="The shown pinned measurements and curvature combs (stale ones left out)")
     edges: BoolProperty(name="Model Edges", default=True, description="The NURBS objects' edges and the curves")
     silhouettes: BoolProperty(name="Outlines", default=True,
                               description="Where a curved face turns away from the view (a cylinder's sides)")
@@ -809,6 +839,7 @@ class NPROTO_OT_export_drawing(bpy.types.Operator, ExportHelper):
         lay.use_property_split = True
         lay.prop(self, "format")
         lay.prop(self, "annotations")
+        lay.prop(self, "readings")
         lay.prop(self, "edges")
         col = lay.column()
         col.active = self.edges
@@ -839,7 +870,8 @@ class NPROTO_OT_export_drawing(bpy.types.Operator, ExportHelper):
         fmt = "DXF" if self.filepath.lower().endswith(".dxf") else self.format
         s = getattr(context.preferences.system, "ui_scale", 1.0) or 1.0
         dr = build(context, View.from_rv3d(region, rv3d), objects(context, self.selected_only),
-                   self.annotations, self.edges, self.silhouettes, self.hidden, self.scale, self.colors, s)
+                   self.annotations, self.edges, self.silhouettes, self.hidden, self.scale, self.colors, s,
+                   self.readings)
         on = ""
         if fmt == "SVG" and self.page != "NONE":
             dr, wh, ratio = fit(dr, self.page, self.orientation, self.margin, self.standard_scale, self.scale)

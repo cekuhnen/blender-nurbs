@@ -489,8 +489,14 @@ def gui():
         r3.view_rotation = Euler((math.pi / 2, 0.0, 0.0)).to_quaternion()      # Front: looking along +Y
         r3.view_location = Vector((1.4, 0.0, 0.3))
         r3.view_distance = 9.0
+        fz = [float(np.asarray(fc.centroid())[2]) for fc in store.get_brep(B).faces()]
+        pm = pn.add(ctx.scene, pn.element_ref(("F", B.name, int(np.argmax(fz)))), pn.element_ref(("F", B.name, int(np.argmin(fz)))))
+        pc = pn.add(ctx.scene, pn.element_ref(("E", C.name, 0)), comb=True)
+        pm_id, pc_id, pm_lab, pc_lab = pn._data(pm)["id"], pn._data(pc)["id"], pm.label, pc.label
         area.tag_redraw(); yield 0.5
         shot("11_front")
+        check("a pinned reading and a comb draw in the view (their labels where a click finds them)",
+              pm_id in an.HITS and pc_id in an.HITS, (pm_id in an.HITS, pc_id in an.HITS))
         p_svg, p_dxf = os.path.join(shots, "front.svg"), os.path.join(shots, "front.dxf")
         with over():
             r1 = bpy.ops.nproto.export_drawing(filepath=p_svg, format='SVG', hidden='DASHED')
@@ -502,6 +508,9 @@ def gui():
         tx = [t.text for t in root.iter(ns + "text")] if root is not None else []
         check("Export Drawing from the Front view: an SVG with the model's lines and the labels' texts",
               r1 == {'FINISHED'} and len(list(root.iter(ns + "polyline"))) > 10 and "Ø 1 m" in tx and "lidx" in tx, (r1, tx))
+        check("... with the pinned reading and the comb (hairs on their own group)",
+              any(t.startswith(pm_lab + "  ") for t in tx) and any(t.startswith(pc_lab + "  R ") for t in tx)
+              and root.find(f".//{ns}g[@id='combs']") is not None and root.find(f".//{ns}g[@id='measure']") is not None, tx)
         dxf = open(p_dxf, encoding="ascii").read() if os.path.isfile(p_dxf) else ""
         check("... and a DXF of it", r2 == {'FINISHED'} and dxf.count("  0\nTEXT\n") == len(tx) and dxf.endswith("EOF\n"),
               (r2, dxf.count("  0\nTEXT\n"), len(tx)))
@@ -526,6 +535,8 @@ def gui():
         with over():
             r3_ = bpy.ops.nproto.export_drawing(filepath=os.path.join(shots, "persp.svg"))
         check("a perspective view exports too (not to scale)", r3_ == {'FINISHED'} and os.path.isfile(os.path.join(shots, "persp.svg")))
+        for lab in (pm_lab, pc_lab):
+            ctx.scene.nproto_pins.remove(next(i for i, q in enumerate(ctx.scene.nproto_pins) if q.label == lab))
         texts = {p.label: pn.text(ctx, p) for p in pins()}
         check("all annotations read, none stale", all(not s and t for t, s in texts.values()), texts)
         check("the box's height dimension, its anchor moved: the diagonal 2.23607 m",
