@@ -189,6 +189,38 @@ for name, f, x in (("a cubic", lambda t: t ** 3 - 0.2, 0.2 ** (1 / 3)), ("fallin
                    ("a jump", lambda t: 1.0 if t > 0.7 else -2.0, 0.7)):
     check(f"root of {name}", abs(rf._zero(f, 0.0, 1.0, f(0.0), f(1.0), 1e-12) - x) < 1e-11)
 
+# a top rail that never turns back, whose straight stretches still cross themselves: segments in line on
+# one side meet with a zero cross product, and those short stretches are passed over, so no fold is left.
+# That raised IndexError (both of rimfillet's tries lost, and the kernel's fitted fillet taken instead, kinked
+# by 9.5 deg on a dashboard-like panel). An octagon with sides along the axes, 24 points round it
+class _Flat:
+    flat, an, tol = True, np.array([0.0, 0.0, 1.0]), 1e-9
+
+
+class _Octagon:
+    rim, n = _Flat(), 1
+    P = np.array([(-1, -2), (-0.5, -2), (0, -2), (0.5, -2), (1, -2), (1.5, -1.5), (2, -1), (2, -0.5), (2, 0),
+                  (2, 0.5), (2, 1), (1.5, 1.5), (1, 2), (0.5, 2), (0, 2), (-0.5, 2), (-1, 2), (-1.5, 1.5),
+                  (-2, 1), (-2, 0.5), (-2, 0), (-2, -0.5), (-2, -1), (-1.5, -1.5)], float)
+
+    def at(self, u, v):
+        k = len(self.P)
+        x = u * k
+        i = int(math.floor(x)) % k
+        a, b = self.P[i], self.P[(i + 1) % k]
+        p = a + (x - math.floor(x)) * (b - a)
+        return np.array([p[0], p[1], 0.0]), np.array([*(k * (b - a)), 0.0]), None
+
+    def pace(self, u, v):
+        return 1.0
+
+
+try:
+    got = rf._folds(_Octagon())
+except Exception as exc:
+    got = f"{type(exc).__name__}: {exc}"
+check("a rail that never turns back: no fold", got == [], got)
+
 jobs.shutdown()
 print("ALL OK" if ok else "SOME FAILED")
 if not ok:

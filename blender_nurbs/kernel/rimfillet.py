@@ -737,6 +737,8 @@ def _folds(band):
         out.append((ua, ub))
     if left.any():
         raise NoFit("the ball turns back without a way round")
+    if not out:                                       # (only short straight stretches crossed: no fold)
+        return []
     # a crossing inside another one's stretch goes with it
     n = band.n
     out = [q for k, q in enumerate(out) if not any(abs(p[0] - q[0]) + abs(p[1] - q[1]) < 1e-6 for p in out[:k])]
