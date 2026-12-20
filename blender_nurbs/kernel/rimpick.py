@@ -42,9 +42,10 @@ def _dist(P, Q):
     a, ab = Q, np.roll(Q, -1, axis=0) - Q
     den = np.maximum((ab * ab).sum(axis=1), 1e-300)
     out = np.empty(len(P))
-    for i, p in enumerate(P):
-        t = np.clip(((p - a) * ab).sum(axis=1) / den, 0.0, 1.0)
-        out[i] = np.linalg.norm(a + t[:, None] * ab - p, axis=1).min()
+    for i in range(0, len(P), 16):                    # (16 points at a time: memory 16 x len(Q), whatever P is)
+        p = P[i:i + 16, None, :]
+        t = np.clip(((p - a) * ab).sum(axis=2) / den, 0.0, 1.0)
+        out[i:i + 16] = np.linalg.norm(a + t[..., None] * ab - p, axis=2).min(axis=1)
     return out
 
 
