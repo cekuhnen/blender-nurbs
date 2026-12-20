@@ -31,7 +31,7 @@ import uuid
 import numpy as np
 
 import bpy
-from bpy.props import BoolProperty, CollectionProperty, FloatProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 
 from . import store
 
@@ -56,6 +56,17 @@ class NPROTO_PG_measure_pin(bpy.types.PropertyGroup):
                               update=lambda s, c: _redraw())
     comb_samples: IntProperty(name="Samples", default=200, min=8, max=2000, description="Hairs along the curve",
                               update=lambda s, c: _redraw())
+    tol: FloatProperty(name="Tolerance", default=0.0, min=0.0, subtype='DISTANCE', unit='LENGTH',
+                       description="A deviation's tolerance: needles beyond it orange, within it green (0: none)",
+                       update=lambda s, c: _redraw())
+    text: StringProperty(name="Text", default="<>", update=lambda s, c: _redraw(),
+                         description="An annotation's text: <> is its value, {name} its object, {D1} another's value")
+    style: StringProperty(name="Style", default="", update=lambda s, c: _redraw(),
+                          description="The annotation style it is drawn with")
+    collection: PointerProperty(type=bpy.types.Collection, name="Collection", update=lambda s, c: _redraw(),
+                                description="The collection it belongs to: it shows and hides with it")
+    select: BoolProperty(name="Select", default=False, update=lambda s, c: _redraw(),
+                         description="Selected (Select by Type, a click on its label or row)")
 
 
 def _redraw():
@@ -126,6 +137,8 @@ def add(scene, a, b=None, diameter=False, label="", comb=False):
     c = "C" if comb else "M"
     n = 1 + max([int(q.label[1:]) for q in scene.nproto_pins if q.label[:1] == c and q.label[1:].isdigit()] or [0])
     p.label = label or f"{c}{n}"
+    from . import annotmanage
+    annotmanage.assign(scene, p, _objects(d))
     _redraw()
     return p
 
@@ -152,6 +165,11 @@ def _okey(obj):
         return None
     if store.is_nurbs(obj):
         return ("N", obj.get(store.PROP_REV, 0), tuple(np.round(_M(obj), 12).ravel()))
+    if obj.type == 'MESH':                          # a point snapped on a mesh
+        from . import annotate
+        return annotate.okey(obj)
+    if obj.type != 'CURVE':
+        return ("O", tuple(np.round(_M(obj), 12).ravel()))
     return measureinfo._key(obj)
 
 
@@ -308,6 +326,9 @@ def text(context, p):
     """(the pin's value as text, stale)."""
     from .measure import label
     d = _data(p)
+    if d.get("kind"):
+        from . import annotate
+        return annotate.pin_text(context, p)
     if d.get("comb"):
         c = comb(p)
         if c is not None:
@@ -325,13 +346,101 @@ def text(context, p):
 # Drawing (every 3D view, Object and Edit Mode)
 # --------------------------------------------------------------------------
 
+def _square(q, r):
+    x, y = float(q[0]), float(q[1])
+    return [(x - r, y - r), (x + r, y - r), (x + r, y + r), (x - r, y - r), (x + r, y + r), (x - r, y + r)]
+
+
+def _label_prims(txt, q, col, s, font=None):
+    """A reading's or comb's label beside q (pixels): {x0 y0 x1 y1 x y w h text size fg bg dot}."""
+    import blf
+    from . import hints
+    font = hints.FONT if font is None else font
+    blf.size(font, hints.SIZE * s)
+    w, h = blf.dimensions(font, txt)
+    x, y = float(q[0]) + 10 * s, float(q[1]) + 8 * s
+    return {"x0": x - 5 * s, "y0": y - 5 * s, "x1": x + w + 5 * s, "y1": y + h + 5 * s, "x": x, "y": y,
+            "w": w, "h": h, "text": txt, "size": hints.SIZE * s, "bg": hints.COL_BG, "dot": False, "fg": col}
+
+
+def pin_prims(ctx, p, q2, s, font=None, stale_too=True):
+    """A pinned reading or comb as 2D pieces in region pixels (q2: world point
+    -> pixel array or None), for the view and for a drawing export:
+    {"segs": [(colour, width, [(x, y) pairs])], "layers": [MEASURE or COMBS per
+    seg], "rim": [dark rim under it, per seg], "tris": [(colour, [(x, y) ...])],
+    "label": {...} or None, "stale": bool}; None when there is nothing to
+    draw (an annotation, or stale with no last value; with stale_too off, stale)."""
+    from . import diagnostics
+    from .measure import geometry, label
+    d = _data(p)
+    pid = d.get("id", p.data)
+
+    def pairs(vs):
+        out = []
+        for a, b in zip(vs[0::2], vs[1::2]):
+            qa, qb = q2(a), q2(b)
+            if qa is not None and qb is not None:
+                out += [tuple(qa), tuple(qb)]
+        return out
+
+    if d.get("comb"):
+        c = comb(p)
+        stale = c is None
+        if stale:
+            if pid not in _last or not stale_too:
+                return None
+            c = _last[pid][0]
+        hairs, env, ticks = diagnostics.comb_geometry(c["P"], c["Kv"], c["marks"], p.comb_scale)
+        if stale:
+            segs = [(COL_STALE, diagnostics.COMB_ENV_W * s, pairs(env))]
+        else:
+            segs = [(diagnostics.COMB_HAIR, diagnostics.COMB_HAIR_W * s, pairs(hairs)),
+                    (diagnostics.COMB_ENVELOPE, diagnostics.COMB_ENV_W * s, pairs(env))]
+            segs += [(diagnostics.KNOT_COL[k], (1.5 if k == "smooth" else 2.5) * s, pairs(ticks.get(k, [])))
+                     for k in ("smooth", "jump", "corner")]
+        out = {"segs": segs, "layers": ["COMBS"] * len(segs), "rim": [False] * len(segs), "tris": [],
+               "label": None, "stale": stale}
+        q = q2(c["at"])
+        if q is not None:
+            col = COL_STALE if stale else COL_PIN
+            out["tris"] = [(col, _square(q, 3.0 * s))]
+            out["label"] = _label_prims(f"{p.label}  {comb_text(ctx, c)}" + ("  (stale)" if stale else ""),
+                                        q, col, s, font)
+        return out
+    if d.get("kind"):
+        return None
+    m = reading(p)
+    stale = m is None
+    if not stale:
+        lines, pts, at = geometry(m)
+    elif pid in _last and stale_too:
+        m, at = _last[pid]
+        lines, pts, _ = geometry(m)
+    else:
+        return None
+    col = COL_STALE if stale else COL_PIN
+    segs = []
+    for pl in lines:
+        qs = [q2(P) for P in pl]
+        for a, b in zip(qs[:-1], qs[1:]):
+            if a is not None and b is not None:
+                segs += [tuple(a), tuple(b)]
+    tris = [(col, sum((_square(q, 2.5 * s) for q in (q2(P) for P in pts) if q is not None), []))]
+    out = {"segs": [(col, 1.5 * s, segs)], "layers": ["MEASURE"], "rim": [True],
+           "tris": tris if tris[0][1] else [], "label": None, "stale": stale}
+    q = q2(at) if at is not None else None
+    if q is not None:
+        out["label"] = _label_prims(f"{p.label}  {label(ctx, m, d.get('dia', False))}" + ("  (stale)" if stale else ""),
+                                    q, col, s, font)
+    return out
+
+
 def draw_px(ctx, region, rv3d, box):
     import blf
     import gpu
     from bpy_extras.view3d_utils import location_3d_to_region_2d
     from gpu_extras.batch import batch_for_shader
     from . import hints
-    from .measure import geometry, label
     sc = ctx.scene
     if not pins(sc) or not getattr(sc, "nproto_pins_show", True):
         return
@@ -346,117 +455,68 @@ def draw_px(ctx, region, rv3d, box):
     gpu.state.blend_set('ALPHA')
 
     def q2(P):
-        return location_3d_to_region_2d(region, rv3d, tuple(float(x) for x in P))
+        q = location_3d_to_region_2d(region, rv3d, tuple(float(x) for x in P))
+        return None if q is None else np.array([q.x, q.y], float)
 
-    for p in pins(sc):
-        if not p.visible:
-            continue
-        d = _data(p)
-        pid = d.get("id", p.data)
-        if d.get("comb"):
-            _draw_comb(ctx, p, d, pid, q2, line, flat, box, font, s, region)
-            continue
-        m = reading(p)
-        stale = m is None
-        if not stale:
-            lines, pts, at = geometry(m)
-        elif pid in _last:
-            m, at = _last[pid]
-            lines, pts, _ = geometry(m)
-        else:
-            continue
-        col = COL_STALE if stale else COL_PIN
-        segs = []
-        for pl in lines:
-            qs = [q2(P) for P in pl]
-            for a, b in zip(qs[:-1], qs[1:]):
-                if a is not None and b is not None:
-                    segs += [(a.x, a.y), (b.x, b.y)]
-        if segs:
-            for c, lw in (((0.0, 0.0, 0.0, 0.55), 3.5 * s), (col, 1.5 * s)):
-                bt = batch_for_shader(line, 'LINES', {"pos": segs})
-                line.bind()
-                line.uniform_float("color", c)
-                line.uniform_float("lineWidth", lw)
-                line.uniform_float("viewportSize", (region.width, region.height))
-                bt.draw(line)
-        for P in pts:
-            q = q2(P)
-            if q is None:
-                continue
-            r = 2.5 * s
-            bt = batch_for_shader(flat, 'TRIS', {"pos": [(q.x - r, q.y - r), (q.x + r, q.y - r), (q.x + r, q.y + r),
-                                                          (q.x - r, q.y - r), (q.x + r, q.y + r), (q.x - r, q.y + r)]})
-            flat.bind()
-            flat.uniform_float("color", col)
-            bt.draw(flat)
-        if at is None:
-            continue
-        q = q2(at)
-        if q is None:
-            continue
-        txt = f"{p.label}  {label(ctx, m, d.get('dia', False))}" + ("  (stale)" if stale else "")
-        w, h = blf.dimensions(font, txt)
-        x, y = q.x + 10 * s, q.y + 8 * s
-        box(x - 5 * s, y - 5 * s, w + 10 * s, h + 10 * s, hints.COL_BG)
-        blf.color(font, *col)
-        blf.position(font, x, y, 0)
-        blf.draw(font, txt)
-    gpu.state.blend_set('NONE')
-
-
-def _draw_comb(ctx, p, d, pid, q2, line, flat, box, font, s, region):
-    """A comb pin: hairs, envelope, knot ticks, the tightest point and its label."""
-    import blf
-    from gpu_extras.batch import batch_for_shader
-    from . import diagnostics, hints
-    c = comb(p)
-    stale = c is None
-    if stale:
-        if pid not in _last:
-            return
-        c = _last[pid][0]
-    hairs, env, ticks = diagnostics.comb_geometry(c["P"], c["Kv"], c["marks"], p.comb_scale)
-
-    def draw(vs, col, w):
-        pts = []
-        for a, b in zip(vs[0::2], vs[1::2]):
-            qa, qb = q2(a), q2(b)
-            if qa is not None and qb is not None:
-                pts += [(qa.x, qa.y), (qb.x, qb.y)]
-        if not pts:
-            return
+    def lines(pts, c, lw):
         bt = batch_for_shader(line, 'LINES', {"pos": pts})
         line.bind()
-        line.uniform_float("color", col)
-        line.uniform_float("lineWidth", w * s)
+        line.uniform_float("color", c)
+        line.uniform_float("lineWidth", lw)
         line.uniform_float("viewportSize", (region.width, region.height))
         bt.draw(line)
 
-    if stale:
-        draw(env, COL_STALE, diagnostics.COMB_ENV_W)
-    else:
-        draw(hairs, diagnostics.COMB_HAIR, diagnostics.COMB_HAIR_W)
-        draw(env, diagnostics.COMB_ENVELOPE, diagnostics.COMB_ENV_W)
-        for kind in ("smooth", "jump", "corner"):
-            draw(ticks.get(kind, []), diagnostics.KNOT_COL[kind], 1.5 if kind == "smooth" else 2.5)
-    q = q2(c["at"])
-    if q is None:
-        return
-    col = COL_STALE if stale else COL_PIN
-    r = 3.0 * s
-    bt = batch_for_shader(flat, 'TRIS', {"pos": [(q.x - r, q.y - r), (q.x + r, q.y - r), (q.x + r, q.y + r),
-                                                  (q.x - r, q.y - r), (q.x + r, q.y + r), (q.x - r, q.y + r)]})
-    flat.bind()
-    flat.uniform_float("color", col)
-    bt.draw(flat)
-    txt = f"{p.label}  {comb_text(ctx, c)}" + ("  (stale)" if stale else "")
-    w, h = blf.dimensions(font, txt)
-    x, y = q.x + 10 * s, q.y + 8 * s
-    box(x - 5 * s, y - 5 * s, w + 10 * s, h + 10 * s, hints.COL_BG)
-    blf.color(font, *col)
-    blf.position(font, x, y, 0)
-    blf.draw(font, txt)
+    from . import annotate, annotmanage
+    rp = region.as_pointer()
+    for k in [k for k, v in annotate.HITS.items() if v[0] == rp]:
+        del annotate.HITS[k]                         # drawn again below (hidden ones: gone)
+    for k in [k for k, v in annotate.HANDLES.items() if v[0] == rp]:
+        del annotate.HANDLES[k]
+    vis = annotmanage.collection_vis(ctx.view_layer)
+    for p in pins(sc):
+        if not annotmanage.shown(p, vis):
+            continue
+        d = _data(p)
+        pid = d.get("id", p.data)
+        if d.get("kind") in annotate.KIND_SET:
+            try:
+                annotate.draw_pin(ctx, region, rv3d, p, d, s)
+            except Exception as exc:
+                print("NURBS annotation:", p.label, exc)
+            continue
+        pr = pin_prims(ctx, p, q2, s, font)
+        if pr is None:
+            continue
+        for (c, lw, pts), rim in zip(pr["segs"], pr["rim"]):
+            if pts:
+                if rim:
+                    lines(pts, (0.0, 0.0, 0.0, 0.55), lw + 2.0 * s)
+                lines(pts, c, lw)
+        for c, pts in pr["tris"]:
+            bt = batch_for_shader(flat, 'TRIS', {"pos": pts})
+            flat.bind()
+            flat.uniform_float("color", c)
+            bt.draw(flat)
+        lb = pr["label"]
+        if lb is not None:
+            _label(p, pid, lb, box, font, s, region)
+    gpu.state.blend_set('NONE')
+
+
+def _label(p, pid, lb, box, font, s, region):
+    """Draw a reading's or comb's label (_label_prims), outlined when selected;
+    its box in annotate.HITS (a click there selects it)."""
+    import blf
+    from . import annotate, hints
+    blf.size(font, lb["size"])                      # an annotation drawn before may have set its own
+    x0, y0, x1, y1 = lb["x0"], lb["y0"], lb["x1"], lb["y1"]
+    box(x0, y0, x1 - x0, y1 - y0, hints.COL_BG)
+    if p.select:
+        annotate.outline(region, x0, y0, x1, y1, s)
+    blf.color(font, *lb["fg"])
+    blf.position(font, lb["x"], lb["y"], 0)
+    blf.draw(font, lb["text"])
+    annotate.HITS[pid] = (region.as_pointer(), x0, y0, x1, y1)
 
 
 # --------------------------------------------------------------------------
@@ -476,24 +536,55 @@ def draw_panel(col, context):
         head.prop(sc, "nproto_pins_show", text="", emboss=False,
                   icon='HIDE_OFF' if sc.nproto_pins_show else 'HIDE_ON')
         head.operator("nproto.measure_pin_copy", text="", icon='COPYDOWN', emboss=False)
+        head.operator("nproto.export_drawing", text="", icon='EXPORT', emboss=False)
         head.operator("nproto.measure_pin_clear", text="", icon='TRASH', emboss=False)
     else:
-        box.label(text="P in Measure pins a reading here, K a comb")
+        box.label(text="P in Measure pins a reading here, K a comb; Annotate adds dimensions and notes")
         return
-    for k, p in enumerate(sc.nproto_pins):
+    from . import annotmanage
+    annotmanage.draw_tools(box, context)
+    vis = annotmanage.collection_vis(context.view_layer)
+    gs = annotmanage.groups(sc)
+    heads = len(gs) > 1 or gs[0][0] is not None
+    for c, items in gs:
+        on = annotmanage.group_header(box, c, len(items), vis) if heads else True
+        for k, p in items:
+            _row(box, context, k, p, on, heads)
+
+
+def _row(box, context, k, p, on, indent):
+    """One pin's row (its eye, its select arrow: a click selects it, Shift adds; name and value)
+    and, while it shows, its text, style and comb / deviation settings."""
+    sc = context.scene
+    r = box.row(align=True)
+    if indent:
+        r.separator(factor=1.5)
+    r.prop(p, "visible", text="", emboss=False, icon='HIDE_OFF' if p.visible else 'HIDE_ON')
+    op = r.operator("nproto.annot_click", text="", icon='RESTRICT_SELECT_OFF' if p.select else 'RESTRICT_SELECT_ON',
+                    emboss=p.select, depress=p.select)
+    op.index = k
+    txt, stale = text(context, p)
+    sub = r.row(align=True)
+    sub.alert = stale
+    sub.active = on and p.visible
+    sub.label(text=f"{p.label}  {txt}" + ("  (stale)" if stale else ""))
+    op = r.operator("nproto.measure_pin_remove", text="", icon='X', emboss=False)
+    op.index = k
+    if _data(p).get("kind") and p.visible:
         r = box.row(align=True)
-        r.prop(p, "visible", text="", emboss=False, icon='HIDE_OFF' if p.visible else 'HIDE_ON')
-        txt, stale = text(context, p)
-        sub = r.row(align=True)
-        sub.alert = stale
-        sub.label(text=f"{p.label}  {txt}" + ("  (stale)" if stale else ""))
-        op = r.operator("nproto.measure_pin_remove", text="", icon='X', emboss=False)
-        op.index = k
-        if is_comb(p) and p.visible:
+        r.separator(factor=2.0)
+        r.prop(p, "text", text="")
+        if len(getattr(sc, "nproto_annot_styles", ())) > 1:
+            r.prop_search(p, "style", sc, "nproto_annot_styles", text="")
+    if (is_comb(p) or _data(p).get("kind") == "deviation") and p.visible:
+        r = box.row(align=True)
+        r.separator(factor=2.0)
+        r.prop(p, "comb_scale")
+        r.prop(p, "comb_samples")
+        if not is_comb(p):
             r = box.row(align=True)
             r.separator(factor=2.0)
-            r.prop(p, "comb_scale")
-            r.prop(p, "comb_samples")
+            r.prop(p, "tol")
 
 
 def header(layout, context):
@@ -505,9 +596,11 @@ def header(layout, context):
 
 
 def copy_lines(context):
-    """One line a pin: its name, value, and (stale)."""
+    """One line a pin (the selected ones, if any): its name, value, and (stale)."""
     out = []
-    for p in pins(context.scene):
+    ps = pins(context.scene)
+    sel = [p for p in ps if p.select]
+    for p in sel or ps:
         txt, stale = text(context, p)
         out.append(f"{p.label}: {txt}" + (" (stale)" if stale else ""))
     return out
@@ -546,7 +639,7 @@ class NPROTO_OT_measure_pin_clear(bpy.types.Operator):
 
 
 class NPROTO_OT_measure_pin_copy(bpy.types.Operator):
-    """Copy every pinned measurement to the clipboard, one a line"""
+    """Copy the pinned measurements and annotations to the clipboard, one a line (the selected ones, if any)"""
     bl_idname = "nproto.measure_pin_copy"
     bl_label = "Copy Measurements"
     bl_options = {'REGISTER'}
