@@ -1,0 +1,1105 @@
+"""Constraint solver for the Constrained Sketch (pure numpy, no bpy).
+
+Design: docs/SKETCH_SOLVER.md. Three layers:
+
+  System      the core: scalar unknowns under scalar equations ("rows"), each
+              with a hand-written gradient. It splits the rows into
+              independent pieces, solves each by damped Newton with the
+              least-norm step (the rows are orthogonalised in priority order,
+              J J^T is never formed), follows large changes in sub-steps that
+              refuse a flip, holds dragged unknowns under the mouse by column
+              weights, and reports freedoms (unknowns - rank), redundant and
+              conflicting rows.
+  row_*       the relations' rows. They work on points of any dimension: only
+              dot products and the two axes of the plane the relation is
+              measured in (Plane) are used.
+  Sketch      the planar sketch: points, lines, arcs and circles in the sketch
+              plane's own coordinates, relations between them and to the
+              sketch's origin "O" and axes "X" / "Y".
+
+    sk = Sketch()
+    a = sk.line((0, 0), (20, 1))
+    sk.add("horizontal", a)
+    sk.add("coincident", sk.end(a, 0), "O")
+    d = sk.add("length", a, value=20.0)
+    res = sk.solve()            # {"solved", "dof", "redundant", "conflicting", ...}
+    sk.set_value(d, 30.0); sk.solve()
+    sk.drag({sk.end(a, 1): (25.0, 3.0)})
+
+Relations (Sketch.add):
+  coincident   point, point | point, "O"
+  on           point, line | arc | circle | "X" | "Y"
+  horizontal   line | point, point            (along the sketch's X)
+  vertical     line | point, point
+  parallel, perpendicular    line | axis, line | axis
+  tangent      line | axis, arc | circle   or   arc | circle, arc | circle
+  distance     point, point [axis="x" | "y"] | point, line | axis    value
+  length       line                                                  value
+  angle        line | axis, line | axis      value in degrees, from the first line's direction round
+                                             to the second's, the way it is turned now (0 to 180;
+                                             rev=(1, 0) takes the first line backwards: the other angle)
+  radius       arc | circle                                          value
+Signs (which side, inside or outside, which way round) are read from the
+geometry when the relation is added and kept in it."""
+
+import math
+
+import numpy as np
+
+TOL = 1e-11             # a row is solved below this (lengths in sketch-size units, angles as sine / radians)
+STALL_TOL = 1e-9        # no further progress below this still counts as solved (rounding)
+RANK_TOL = 1e-8         # a row whose remainder is below this share of its length is dependent
+HOLD_TOL = 1e-7         # a dependent row below this is redundant, above it conflicting
+FREE_TOL = 1e-10        # an unknown is free when 1 - |row of Q|^2 is above this
+GROUP_TOL = 1e-6        # share of a dependent row's gradient that makes an earlier row part of its group
+STEP0 = 0.25            # the first sub-step changes the rows by about this much (a quarter of the sketch, 14 degrees)
+DT_MIN = 1.0 / 4096.0   # sub-steps shorter than this: the target can't be reached
+STEP_MAX = 0.5          # no Newton step longer than this (sketch sizes)
+MAX_IT = 30
+DRAG_WEIGHT = 1e8       # how much heavier a dragged unknown is than the rest
+TINY = 1e-14            # a length below this (sketch sizes) has no direction
+MERGE_TOL = 1e-9        # coincident points this close (sketch sizes) are one unknown
+
+
+class Degenerate(Exception):
+    """A row can't be evaluated here (a line of no length)."""
+
+
+class SketchError(ValueError):
+    """A relation that makes no sense for what it is put on."""
+
+
+def _wrap(a):
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
+# --------------------------------------------------------------------------
+# Rows: (ix, fn). ix: the indices into the state vector z a row reads,
+# fn(z) -> (value, gradient along ix). Points are index arrays of any length.
+# --------------------------------------------------------------------------
+
+class Plane:
+    """The plane a relation is measured in: two unit axes (of the points' dimension)."""
+
+    def __init__(self, ex=(1.0, 0.0), ey=(0.0, 1.0)):
+        self.ex, self.ey = np.asarray(ex, float), np.asarray(ey, float)
+
+    def perp(self, v):
+        """v's part in the plane, a quarter turn from ex towards ey."""
+        return float(v @ self.ex) * self.ey - float(v @ self.ey) * self.ex
+
+    def cross(self, a, b):
+        return float(a @ self.ex) * float(b @ self.ey) - float(a @ self.ey) * float(b @ self.ex)
+
+
+def _dir(z, i0, i1):
+    d = z[i1] - z[i0]
+    n = math.sqrt(float(d @ d))
+    if n < TINY:
+        raise Degenerate()
+    return d / n, n
+
+
+def row_coord(ip, a, value=0.0):
+    """P . a = value."""
+    a = np.asarray(a, float)
+    return np.asarray(ip), lambda z: (float(z[ip] @ a) - value, a)
+
+
+def row_axis(ia, ib, a, value=0.0):
+    """(B - A) . a = value."""
+    a = np.asarray(a, float)
+    g = np.concatenate([-a, a])
+    return np.concatenate([ia, ib]), lambda z: (float((z[ib] - z[ia]) @ a) - value, g)
+
+
+def row_dist(ia, ib, value, fallback):
+    """|B - A| = value."""
+    ix = np.concatenate([ia, ib])
+
+    def fn(z):
+        d = z[ib] - z[ia]
+        n = math.sqrt(float(d @ d))
+        u = d / n if n > TINY else fallback
+        return n - value, np.concatenate([-u, u])
+    return ix, fn
+
+
+def row_circle(ip, ic, ir, fallback):
+    """|P - C| = r."""
+    ix = np.concatenate([ip, ic, [ir]])
+
+    def fn(z):
+        d = z[ip] - z[ic]
+        n = math.sqrt(float(d @ d))
+        u = d / n if n > TINY else fallback
+        return n - z[ir], np.concatenate([u, -u, [-1.0]])
+    return ix, fn
+
+
+def row_value(i, value):
+    """z[i] = value (a radius)."""
+    g = np.ones(1)
+    return np.array([i]), lambda z: (z[i] - value, g)
+
+
+def row_sin(pl, a0, a1, b0, b1):
+    """The sine of the angle from A0A1 to B0B1 = 0 (parallel, in line)."""
+    ix = np.concatenate([a0, a1, b0, b1])
+
+    def fn(z):
+        ua, na = _dir(z, a0, a1)
+        ub, nb = _dir(z, b0, b1)
+        s = pl.cross(ua, ub)
+        ga = (-pl.perp(ub) - s * ua) / na
+        gb = (pl.perp(ua) - s * ub) / nb
+        return s, np.concatenate([-ga, ga, -gb, gb])
+    return ix, fn
+
+
+def row_cos(a0, a1, b0, b1):
+    """The cosine of the angle between A0A1 and B0B1 = 0 (perpendicular)."""
+    ix = np.concatenate([a0, a1, b0, b1])
+
+    def fn(z):
+        ua, na = _dir(z, a0, a1)
+        ub, nb = _dir(z, b0, b1)
+        c = float(ua @ ub)
+        ga = (ub - c * ua) / na
+        gb = (ua - c * ub) / nb
+        return c, np.concatenate([-ga, ga, -gb, gb])
+    return ix, fn
+
+
+def row_angle(pl, a0, a1, b0, b1, alpha):
+    """The angle from A0A1 round to B0B1 (radians, ex towards ey) = alpha."""
+    ix = np.concatenate([a0, a1, b0, b1])
+
+    def fn(z):
+        ua, na = _dir(z, a0, a1)
+        ub, nb = _dir(z, b0, b1)
+        th = math.atan2(pl.cross(ua, ub), float(ua @ ub))
+        ga = -pl.perp(ua) / na
+        gb = pl.perp(ub) / nb
+        return _wrap(th - alpha), np.concatenate([-ga, ga, -gb, gb])
+    return ix, fn
+
+
+def row_ptline(pl, ip, ia, ib, value=0.0, ir=None, side=0.0):
+    """P's signed distance from the line A -> B (positive on its left)
+    = value + side * z[ir]: a point on a line, a distance from it, a circle
+    (centre P, radius z[ir]) touching it on the given side."""
+    ix = np.concatenate([ip, ia, ib] + ([[ir]] if ir is not None else []))
+
+    def fn(z):
+        u, n = _dir(z, ia, ib)
+        w = z[ip] - z[ia]
+        pu = pl.perp(u)
+        s = float(pu @ w)
+        h = (-pl.perp(w) - s * u) / n
+        if ir is None:
+            return s - value, np.concatenate([pu, -pu - h, h])
+        return s - value - side * z[ir], np.concatenate([pu, -pu - h, h, [-side]])
+    return ix, fn
+
+
+def row_tan_at(ip, ic, ia, ib):
+    """(P - C) . u = 0: the radius at P is square to the line A -> B (a line
+    touching a circle at a point P they share)."""
+    ix = np.concatenate([ip, ic, ia, ib])
+
+    def fn(z):
+        u, n = _dir(z, ia, ib)
+        w = z[ip] - z[ic]
+        r = float(w @ u)
+        h = (w - r * u) / n
+        return r, np.concatenate([u, -u, -h, h])
+    return ix, fn
+
+
+def row_cc(ic1, ir1, ic2, ir2, s1, s2, fallback):
+    """|C2 - C1| = s1 r1 + s2 r2: two circles touching, outside (1, 1) or one
+    inside the other (1, -1: the second inside the first; -1, 1)."""
+    ix = np.concatenate([ic1, ic2, [ir1, ir2]])
+
+    def fn(z):
+        d = z[ic2] - z[ic1]
+        n = math.sqrt(float(d @ d))
+        u = d / n if n > TINY else fallback
+        return n - s1 * z[ir1] - s2 * z[ir2], np.concatenate([-u, u, [-s1, -s2]])
+    return ix, fn
+
+
+# --------------------------------------------------------------------------
+# The core
+# --------------------------------------------------------------------------
+
+class _Row:
+    __slots__ = ("key", "rel", "ix", "fn")
+
+    def __init__(self, key, rel, ix, fn):
+        self.key, self.rel, self.ix, self.fn = key, rel, np.asarray(ix, dtype=np.intp), fn
+
+
+class _Factor:
+    """The rows of A, orthogonalised one after another in the order given:
+    A[indep].T = Q R. A row whose remainder after the earlier ones is below
+    RANK_TOL of its length is dependent: dep = [(row, coefficients on Q's
+    columns so far)]."""
+
+    def __init__(self, A, tol=RANK_TOL):
+        m, n = A.shape
+        kmax = min(m, n)
+        Q = np.zeros((n, kmax))
+        R = np.zeros((kmax, kmax))
+        self.norm = np.sqrt(np.einsum("ij,ij->i", A, A))
+        indep, dep, k = [], [], 0
+        for i in range(m):
+            na = self.norm[i]
+            if na <= 1e-300:
+                dep.append((i, np.zeros(k)))
+                continue
+            v = A[i] / na
+            c = np.zeros(k)
+            if k:
+                Qk = Q[:, :k]
+                c = Qk.T @ v
+                v = v - Qk @ c
+                c2 = Qk.T @ v               # twice: as orthogonal as Householder
+                v = v - Qk @ c2
+                c = c + c2
+            nv = math.sqrt(float(v @ v))
+            if nv <= tol or k == kmax:
+                dep.append((i, c))
+                continue
+            Q[:, k] = v / nv
+            R[:k, k] = c * na
+            R[k, k] = nv * na
+            indep.append(i)
+            k += 1
+        self.indep, self.dep, self.rank = indep, dep, k
+        self.Q, self.R = Q[:, :k], R[:k, :k]
+
+    def least_norm(self, b):
+        """The shortest x with A[indep] x = b."""
+        return self.Q @ np.linalg.solve(self.R.T, b)
+
+    def group(self, c):
+        """The independent rows (positions in indep) a dependent row with
+        coefficients c leans on."""
+        k = len(c)
+        if k == 0:
+            return []
+        w = np.abs(np.linalg.solve(self.R[:k, :k], c)) * self.norm[self.indep[:k]]
+        top = float(w.max())
+        return [j for j in range(k) if w[j] > GROUP_TOL * max(top, 1.0)]
+
+    def free(self):
+        """Per column: how much of it the rows leave free (0 fixed, 1 untouched)."""
+        return 1.0 - np.einsum("ij,ij->i", self.Q, self.Q)
+
+
+class System:
+    """z: the state vector; its first n entries are unknowns, the rest constants."""
+
+    def __init__(self, z, n):
+        self.z = np.array(z, float)
+        self.n = int(n)
+        self.rows, self.guards = [], []
+
+    def row(self, key, rel, row):
+        """key: the row's priority (sorted; earlier rows win a conflict), rel:
+        what to report it as, row: (ix, fn) of a row_* function."""
+        self.rows.append(_Row(key, rel, row[0], row[1]))
+
+    def guard(self, ix, fn):
+        """fn(z_before, z_after) -> False when the sub-step flipped something."""
+        self.guards.append((np.asarray(ix, dtype=np.intp), fn))
+
+    # ----- pieces ---------------------------------------------------------
+
+    def _pieces(self):
+        n = self.n
+        parent = list(range(n))
+
+        def find(a):
+            while parent[a] != a:
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            return a
+        const, used = [], np.zeros(n, bool)
+        for row in self.rows:
+            u = row.ix[row.ix < n]
+            if len(u) == 0:
+                const.append(row)
+                continue
+            used[u] = True
+            a = find(int(u[0]))
+            for b in u[1:]:
+                b = find(int(b))
+                if b != a:
+                    parent[max(a, b)] = min(a, b)
+                    a = min(a, b)
+        pieces = {}
+        for c in np.flatnonzero(used):
+            pieces.setdefault(find(int(c)), {"cols": [], "rows": [], "guards": []})["cols"].append(int(c))
+        for row in self.rows:
+            u = row.ix[row.ix < n]
+            if len(u):
+                pieces[find(int(u[0]))]["rows"].append(row)
+        for ix, fn in self.guards:
+            u = ix[ix < n]
+            if len(u) and used[u[0]]:
+                pieces[find(int(u[0]))]["guards"].append(fn)
+        out = []
+        for root in sorted(pieces):
+            p = pieces[root]
+            p["cols"] = np.array(p["cols"], dtype=np.intp)
+            p["rows"].sort(key=lambda r: r.key)
+            local = np.full(len(self.z), -1, dtype=np.intp)
+            local[p["cols"]] = np.arange(len(p["cols"]))
+            p["lc"] = []
+            for row in p["rows"]:
+                c = local[row.ix]
+                p["lc"].append((c[c >= 0], c >= 0))
+            out.append(p)
+        return out, const, used
+
+    # ----- evaluation -----------------------------------------------------
+
+    @staticmethod
+    def _res(z, rows):
+        return np.array([row.fn(z)[0] for row in rows], float)
+
+    @staticmethod
+    def _eval(z, p):
+        rows = p["rows"]
+        r = np.empty(len(rows))
+        J = np.zeros((len(rows), len(p["cols"])))
+        for i, row in enumerate(rows):
+            r[i], g = row.fn(z)
+            c, keep = p["lc"][i]
+            np.add.at(J[i], c, g[keep])
+        return r, J
+
+    # ----- Newton ---------------------------------------------------------
+
+    def _newton(self, z, p, shift, scale):
+        """Solve rows(z) = shift from z. (solved, z, iterations)."""
+        cols = p["cols"]
+        for it in range(MAX_IT):
+            try:
+                r, J = self._eval(z, p)
+            except Degenerate:
+                return False, z, it
+            f = r - shift
+            fac = _Factor(J * scale)
+            ind = fac.indep
+            if not ind:
+                return True, z, it
+            fi = f[ind]
+            err = float(np.abs(fi).max())
+            dx = scale * fac.least_norm(-fi)
+            if err <= TOL:
+                if err > 0.0:                   # one more step is free: from 1e-11 to rounding
+                    zz = z.copy()
+                    zz[cols] += dx
+                    try:
+                        if float(np.abs((self._res(zz, p["rows"]) - shift)[ind]).max()) < err:
+                            z = zz
+                    except Degenerate:
+                        pass
+                return True, z, it
+            top = float(np.abs(dx).max())
+            if top > STEP_MAX:
+                dx *= STEP_MAX / top
+            e2, lam, z2 = float(fi @ fi), 1.0, None
+            for _ in range(12):
+                zz = z.copy()
+                zz[cols] += lam * dx
+                try:
+                    f2 = (self._res(zz, p["rows"]) - shift)[ind]
+                except Degenerate:
+                    lam *= 0.5
+                    continue
+                if float(f2 @ f2) < e2:
+                    z2 = zz
+                    break
+                lam *= 0.5
+            if z2 is None:
+                return err <= STALL_TOL, z, it + 1
+            z = z2
+        return False, z, MAX_IT
+
+    def _path(self, p, drag, weight):
+        """Follow the piece from its state to the solved one in sub-steps:
+        rows = (1 - t) rows(start), dragged unknowns = start + t (target -
+        start), t from 0 to 1. Writes the result into self.z."""
+        z0 = self.z.copy()
+        cols = p["cols"]
+        try:
+            r0 = self._res(z0, p["rows"])
+        except Degenerate:
+            return {"solved": False, "reached": 0.0, "iterations": 0, "substeps": 0, "r0": None}
+        big = float(np.abs(r0).max()) if len(r0) else 0.0
+        move = max((abs(v - z0[c]) for c, v in drag), default=0.0)
+        out = {"solved": True, "reached": 1.0, "iterations": 0, "substeps": 0, "r0": r0}
+        if big <= TOL and move == 0.0:
+            return out
+        scale = np.ones(len(cols))
+        held = []
+        if drag:
+            local = {int(c): k for k, c in enumerate(cols)}
+            held = [local[c] for c, _ in drag]
+            scale[held] = 1.0 / math.sqrt(weight)
+        t, dt, zc = 0.0, min(1.0, STEP0 / max(big, move, STEP0)), z0
+        while t < 1.0:
+            t1 = min(1.0, t + dt)
+            zt = zc.copy()
+            for c, v in drag:
+                zt[c] = z0[c] + t1 * (v - z0[c])
+            ok, zt, k = self._newton(zt, p, (1.0 - t1) * r0, scale)
+            out["iterations"] += k
+            if ok and all(g(zc, zt) for g in p["guards"]):
+                zc, t = zt, t1
+                out["substeps"] += 1
+                dt *= 2.0
+            else:
+                dt *= 0.5
+                if dt < DT_MIN:
+                    break
+        out["solved"], out["reached"] = t >= 1.0, t
+        if t >= 1.0 and drag:
+            # the weights leave the dragged unknowns a hair off the mouse: put them on it and
+            # let only the rest move, which works whenever the relations allow the mouse's spot
+            zt, still = zc.copy(), scale.copy()
+            for c, v in drag:
+                zt[c] = v
+            still[held] = 0.0
+            ok, zt, k = self._newton(zt, p, 0.0 * r0, still)
+            out["iterations"] += k
+            try:
+                if ok and float(np.abs(self._res(zt, p["rows"])).max(initial=0.0)) <= STALL_TOL \
+                        and all(g(zc, zt) for g in p["guards"]):
+                    zc = zt
+            except Degenerate:
+                pass
+        if t >= 1.0 or (drag and big <= HOLD_TOL):      # a drag keeps its last good sub-step
+            self.z[cols] = zc[cols]
+        return out
+
+    # ----- solve ----------------------------------------------------------
+
+    def solve(self, targets=None, weight=DRAG_WEIGHT, step=True, diagnose=True):
+        """Solve every piece (step) and diagnose it. targets: {unknown index:
+        value} of dragged unknowns. Returns
+          solved      every piece reached its target
+          dof         unknowns - rank
+          free        per unknown: still free
+          dependent   [(row, "redundant" | "conflict", [the rows it leans on])]
+          unsolved    the rows that were being moved in pieces that failed
+          reached     the smallest share of the way any piece got (drags)
+          pieces, iterations, substeps"""
+        targets = dict(targets or {})
+        pieces, const, used = self._pieces()
+        info = {"solved": True, "dof": int((~used).sum()), "free": np.ones(self.n, bool), "dependent": [],
+                "unsolved": [], "reached": 1.0, "pieces": len(pieces), "iterations": 0, "substeps": 0}
+        for c, v in targets.items():
+            if not used[c]:
+                self.z[c] = v
+        for row in const:
+            try:
+                v = abs(row.fn(self.z)[0])
+            except Degenerate:
+                v = 1.0
+            info["dependent"].append((row, "redundant" if v <= HOLD_TOL else "conflict", []))
+        for p in pieces:
+            drag = [(int(c), float(targets[int(c)])) for c in p["cols"] if int(c) in targets]
+            ok = True
+            if step:
+                res = self._path(p, drag, weight)
+                ok = res["solved"]
+                info["iterations"] += res["iterations"]
+                info["substeps"] += res["substeps"]
+                info["reached"] = min(info["reached"], res["reached"])
+                if not ok:
+                    info["solved"] = False
+                    if res["r0"] is None:
+                        info["unsolved"] += p["rows"]
+                    elif not drag or float(np.abs(res["r0"]).max()) > HOLD_TOL:
+                        info["unsolved"] += [row for row, v in zip(p["rows"], res["r0"]) if abs(v) > HOLD_TOL]
+            if not diagnose:
+                info["free"][p["cols"]] = True
+                continue
+            try:
+                r, J = self._eval(self.z, p)
+            except Degenerate:
+                info["dof"] += len(p["cols"])
+                continue
+            fac = _Factor(J)
+            info["dof"] += len(p["cols"]) - fac.rank
+            info["free"][p["cols"]] = fac.free() > FREE_TOL
+            held = step and ok or not step and all(abs(r[i]) <= HOLD_TOL for i in fac.indep)
+            if not held:
+                continue            # (rows that don't hold yet can't be told redundant from conflicting)
+            for i, c in fac.dep:
+                group = [p["rows"][fac.indep[j]] for j in fac.group(c)]
+                info["dependent"].append((p["rows"][i], "redundant" if abs(r[i]) <= HOLD_TOL else "conflict", group))
+        return info
+
+
+# --------------------------------------------------------------------------
+# The planar sketch
+# --------------------------------------------------------------------------
+
+FRAME = ("O", "X", "Y")
+DIMENSIONS = ("distance", "length", "angle", "radius")
+KINDS = ("coincident", "on", "horizontal", "vertical", "parallel", "perpendicular", "tangent") + DIMENSIONS
+
+
+def _sign(v):
+    return 1 if v >= 0 else -1
+
+
+class Sketch:
+    """Points, lines, arcs (counter-clockwise from start to end) and circles
+    in the sketch plane's coordinates, and the relations between them. Points,
+    curves and relations share one id counter; a relation's id is its age."""
+
+    def __init__(self):
+        self.points = {}        # id -> [u, v]
+        self.curves = {}        # id -> {"t": "line", "p": [a, b]} | {"t": "arc", "c", "s", "e", "r"} | {"t": "circle", "c", "r"}
+        self.relations = []     # {"id", "t", "on": [...], "value", signs}
+        self.splines = None     # how the curves are shown as splines (sketch.py)
+        self.next = 1
+
+    # ----- building -------------------------------------------------------
+
+    def _new(self):
+        i = self.next
+        self.next += 1
+        return i
+
+    def point(self, u, v):
+        i = self._new()
+        self.points[i] = [float(u), float(v)]
+        return i
+
+    def _pt(self, p):
+        if isinstance(p, (int, np.integer)):
+            if int(p) not in self.points:
+                raise SketchError(f"no point {p}")
+            return int(p)
+        return self.point(*p)
+
+    def line(self, a, b):
+        a, b = self._pt(a), self._pt(b)
+        i = self._new()
+        self.curves[i] = {"t": "line", "p": [a, b]}
+        return i
+
+    def arc(self, c, s, e):
+        """Centre, start, end; counter-clockwise from start to end. The radius
+        is the start's; the solver brings the end onto it."""
+        c, s, e = self._pt(c), self._pt(s), self._pt(e)
+        i = self._new()
+        self.curves[i] = {"t": "arc", "c": c, "s": s, "e": e, "r": float(np.linalg.norm(self.pos(s) - self.pos(c)))}
+        return i
+
+    def circle(self, c, r):
+        c = self._pt(c)
+        i = self._new()
+        self.curves[i] = {"t": "circle", "c": c, "r": float(r)}
+        return i
+
+    def pos(self, p):
+        return np.zeros(2) if p == "O" else np.array(self.points[p], float)
+
+    def end(self, curve, k):
+        """A curve's k-th point: a line's 0 / 1, an arc's start / end (0 / 1)
+        or centre (2), a circle's centre (any k)."""
+        c = self.curves[curve]
+        if c["t"] == "line":
+            return c["p"][k]
+        return c["c"] if c["t"] == "circle" or k == 2 else c["se"[k]]
+
+    def radius(self, curve):
+        return self.curves[curve]["r"]
+
+    def sweep(self, curve):
+        """An arc's angle in radians, in (0, 2 pi)."""
+        c = self.curves[curve]
+        a, b = self.pos(c["s"]) - self.pos(c["c"]), self.pos(c["e"]) - self.pos(c["c"])
+        return math.atan2(a[0] * b[1] - a[1] * b[0], float(a @ b)) % (2.0 * math.pi)
+
+    def _what(self, ref):
+        if ref == "O":
+            return "origin"
+        if ref in ("X", "Y"):
+            return "axis"
+        if ref in self.points:
+            return "point"
+        if ref in self.curves:
+            return self.curves[ref]["t"]
+        raise SketchError(f"nothing with id {ref!r}")
+
+    def _seg(self, ref):
+        """A line's or an axis's two points (coordinates)."""
+        if ref == "X":
+            return np.zeros(2), np.array([1.0, 0.0])
+        if ref == "Y":
+            return np.zeros(2), np.array([0.0, 1.0])
+        a, b = self.curves[ref]["p"]
+        return self.pos(a), self.pos(b)
+
+    def _dir(self, ref, rev=False):
+        a, b = self._seg(ref)
+        d = (a - b) if rev else (b - a)
+        n = float(np.linalg.norm(d))
+        if n <= 0.0:
+            raise SketchError(f"line {ref} has no length")
+        return d / n
+
+    def _center(self, ref):
+        return self.pos(self.curves[ref]["c"])
+
+    def add(self, kind, *on, value=None, **more):
+        """Add a relation; returns its id. Signs not given in `more` are read
+        from the geometry as it is now."""
+        if kind not in KINDS:
+            raise SketchError(f"no relation {kind!r}")
+        on = [int(o) if isinstance(o, (int, np.integer)) else o for o in on]
+        what = [self._what(o) for o in on]
+        rel = {"id": 0, "t": kind, "on": on}
+        line = lambda w: w in ("line", "axis")
+        round_ = lambda w: w in ("arc", "circle")
+        point = lambda w: w in ("point", "origin")
+        bad = SketchError(f"{kind} can't be put on {', '.join(what) or 'nothing'}")
+        if kind in DIMENSIONS:
+            if value is None:
+                raise SketchError(f"{kind} needs a value")
+            rel["value"] = float(value)
+        if kind == "coincident":
+            if not (len(on) == 2 and what[0] == "point" and point(what[1])):
+                raise bad
+        elif kind == "on":
+            if not (len(on) == 2 and what[0] == "point" and (line(what[1]) or round_(what[1]))):
+                raise bad
+        elif kind in ("horizontal", "vertical"):
+            if not (what == ["line"] or (len(on) == 2 and what[0] == "point" and point(what[1]))):
+                raise bad
+        elif kind in ("parallel", "perpendicular"):
+            if not (len(on) == 2 and line(what[0]) and line(what[1]) and "line" in what):
+                raise bad
+        elif kind == "tangent":
+            if len(on) == 2 and round_(what[0]) and line(what[1]):
+                on.reverse()
+                what.reverse()
+            if len(on) == 2 and line(what[0]) and round_(what[1]):
+                a, b = self._seg(on[0])
+                u = self._dir(on[0])
+                w = self._center(on[1]) - a
+                rel["side"] = int(more.get("side", _sign(u[0] * w[1] - u[1] * w[0])))
+            elif len(on) == 2 and round_(what[0]) and round_(what[1]):
+                if "signs" in more:
+                    rel["signs"] = [int(s) for s in more["signs"]]
+                else:
+                    d = float(np.linalg.norm(self._center(on[1]) - self._center(on[0])))
+                    r1, r2 = self.radius(on[0]), self.radius(on[1])
+                    if abs(d - (r1 + r2)) <= abs(d - abs(r1 - r2)):
+                        rel["signs"] = [1, 1]
+                    else:
+                        rel["signs"] = [1, -1] if r1 >= r2 else [-1, 1]
+            else:
+                raise bad
+        elif kind == "distance":
+            if len(on) == 2 and what[0] == "point" and point(what[1]):
+                axis = more.get("axis")
+                if axis in ("x", "y"):
+                    rel["axis"] = axis
+                    d = self.pos(on[1]) - self.pos(on[0])
+                    rel["sign"] = int(more.get("sign", _sign(d[0 if axis == "x" else 1])))
+                elif axis is not None:
+                    raise SketchError("axis is 'x' or 'y'")
+            elif len(on) == 2 and what[0] == "point" and line(what[1]):
+                a, _ = self._seg(on[1])
+                u = self._dir(on[1])
+                w = self.pos(on[0]) - a
+                rel["sign"] = int(more.get("sign", _sign(u[0] * w[1] - u[1] * w[0])))
+            else:
+                raise bad
+        elif kind == "length":
+            if what != ["line"]:
+                raise bad
+        elif kind == "angle":
+            if not (len(on) == 2 and line(what[0]) and line(what[1]) and "line" in what):
+                raise bad
+            rel["rev"] = [int(bool(x)) for x in more.get("rev", (0, 0))]
+            a, b = self._dir(on[0], rel["rev"][0]), self._dir(on[1], rel["rev"][1])
+            rel["sign"] = int(more.get("sign", _sign(a[0] * b[1] - a[1] * b[0])))
+        elif kind == "radius":
+            if not (len(on) == 1 and round_(what[0])):
+                raise bad
+        rel["on"] = on
+        rel["id"] = self._new()
+        self.relations.append(rel)
+        return rel["id"]
+
+    def relation(self, rid):
+        for rel in self.relations:
+            if rel["id"] == rid:
+                return rel
+        raise SketchError(f"no relation {rid}")
+
+    def remove(self, rid):
+        self.relations.remove(self.relation(rid))
+
+    def set_value(self, rid, value):
+        rel = self.relation(rid)
+        if "value" not in rel:
+            raise SketchError(f"{rel['t']} has no value")
+        rel["value"] = float(value)
+
+    def measure(self, rid):
+        """What a dimension measures now (its value once solved)."""
+        rel = self.relation(rid)
+        t, on = rel["t"], rel["on"]
+        if t == "radius":
+            return self.radius(on[0])
+        if t == "length":
+            a, b = self._seg(on[0])
+            return float(np.linalg.norm(b - a))
+        if t == "angle":
+            a, b = self._dir(on[0], rel["rev"][0]), self._dir(on[1], rel["rev"][1])
+            m = math.degrees(math.atan2(a[0] * b[1] - a[1] * b[0], float(a @ b))) * rel["sign"]
+            return m + 360.0 * round((rel["value"] - m) / 360.0)        # the turn nearest its value (200 stays 200)
+        if t == "distance":
+            if self._what(on[1]) in ("line", "axis"):
+                a, _ = self._seg(on[1])
+                u = self._dir(on[1])
+                w = self.pos(on[0]) - a
+                return (u[0] * w[1] - u[1] * w[0]) * rel["sign"]
+            d = self.pos(on[1]) - self.pos(on[0])
+            if "axis" in rel:
+                return float(d[0 if rel["axis"] == "x" else 1]) * rel["sign"]
+            return float(np.linalg.norm(d))
+        raise SketchError(f"{t} has no value")
+
+    # ----- record ---------------------------------------------------------
+
+    def to_dict(self):
+        d = {"v": 1, "next": self.next,
+             "points": {str(i): [float(p[0]), float(p[1])] for i, p in self.points.items()},
+             "curves": {str(i): dict(c) for i, c in self.curves.items()},
+             "relations": [dict(r) for r in self.relations]}
+        if self.splines is not None:
+            d["splines"] = self.splines
+        return d
+
+    @classmethod
+    def from_dict(cls, d):
+        sk = cls()
+        sk.next = int(d["next"])
+        sk.points = {int(i): [float(p[0]), float(p[1])] for i, p in d["points"].items()}
+        sk.curves = {int(i): dict(c) for i, c in d["curves"].items()}
+        sk.relations = [dict(r) for r in d["relations"]]
+        sk.splines = d.get("splines")
+        return sk
+
+    def copy(self):
+        return Sketch.from_dict(self.to_dict())
+
+    # ----- the system -----------------------------------------------------
+
+    def size(self):
+        """The sketch's size, rounded to a power of two (dividing by it is exact)."""
+        lo, hi = np.full(2, np.inf), np.full(2, -np.inf)
+        for p in self.points.values():
+            lo, hi = np.minimum(lo, p), np.maximum(hi, p)
+        for c in self.curves.values():
+            if c["t"] != "line":
+                o = self.pos(c["c"])
+                lo, hi = np.minimum(lo, o - c["r"]), np.maximum(hi, o + c["r"])
+        ext = float((hi - lo).max()) if self.points else 0.0
+        if not ext > 0.0:
+            ext = max([abs(x) for p in self.points.values() for x in p] + [0.0])
+        if not ext > 0.0:
+            ext = max([abs(r.get("value", 0.0)) for r in self.relations if r["t"] != "angle"] + [0.0])
+        return 2.0 ** round(math.log2(ext)) if ext > 0.0 else 1.0
+
+    def _classes(self, scale):
+        """Coincident points as classes: `logical` joins every point-to-point
+        coincidence, `physical` only those already in one place (one unknown;
+        the others get rows for this solve). Also the coincidences that join
+        nothing new (redundant)."""
+        def finder(parent):
+            def find(a):
+                while parent[a] != a:
+                    parent[a] = parent[parent[a]]
+                    a = parent[a]
+                return a
+            return find
+        lp, pp = {p: p for p in self.points}, {p: p for p in self.points}
+        lf, pf = finder(lp), finder(pp)
+        joins, redundant, apart = {}, [], []
+        for rel in sorted(self.relations, key=lambda r: r["id"]):
+            if rel["t"] != "coincident" or rel["on"][1] == "O":
+                continue
+            p, q = rel["on"]
+            a, b = lf(p), lf(q)
+            if a == b:
+                redundant.append({"relation": rel["id"], "kind": "redundant", "with": list(joins.get(a, []))})
+                continue
+            lp[max(a, b)] = min(a, b)
+            joins[min(a, b)] = joins.pop(a, []) + joins.pop(b, []) + [rel["id"]]
+            if float(np.abs(self.pos(p) - self.pos(q)).max()) <= MERGE_TOL * scale:
+                a, b = pf(p), pf(q)
+                if a != b:
+                    pp[max(a, b)] = min(a, b)
+            else:
+                apart.append(rel)
+        return lf, pf, redundant, apart
+
+    def joints(self):
+        """point id -> the lowest id of the points it is joined to (itself when free)."""
+        lf = self._classes(self.size())[0]
+        return {p: lf(p) for p in self.points}
+
+    def _build(self):
+        scale = self.size()
+        lf, pf, redundant, apart = self._classes(scale)
+        reps = sorted({pf(p) for p in self.points})
+        col = {rep: 2 * k for k, rep in enumerate(reps)}
+        rcol = {}
+        n = 2 * len(reps)
+        for cid in sorted(self.curves):
+            if self.curves[cid]["t"] != "line":
+                rcol[cid] = n
+                n += 1
+        z = np.zeros(n + 6)
+        for rep in reps:
+            z[col[rep]:col[rep] + 2] = np.array(self.points[rep]) / scale
+        for cid, c in rcol.items():
+            z[c] = self.curves[cid]["r"] / scale
+        z[n + 2:n + 6] = (1.0, 0.0, 0.0, 1.0)
+        iO, iX, iY = np.arange(n, n + 2), np.arange(n + 2, n + 4), np.arange(n + 4, n + 6)
+        pl = Plane()
+        S = System(z, n)
+
+        def pix(p):
+            if p == "O":
+                return iO
+            c = col[pf(p)]
+            return np.array([c, c + 1])
+
+        def lix(ref):
+            if ref in ("X", "Y"):
+                return iO, (iX if ref == "X" else iY)
+            a, b = self.curves[ref]["p"]
+            if pf(a) == pf(b):
+                raise SketchError(f"line {ref} has no length: its ends are joined")
+            return pix(a), pix(b)
+
+        # the points known to lie on each curve, by logical class: class -> a point of it
+        onset = {"X": {}, "Y": {}}
+        for cid, c in self.curves.items():
+            onset[cid] = {}
+            for p in (c["p"] if c["t"] == "line" else [c["s"], c["e"]] if c["t"] == "arc" else []):
+                onset[cid].setdefault(lf(p), p)
+            if c["t"] == "arc" and pf(c["s"]) == pf(c["e"]):
+                raise SketchError(f"arc {cid}: its ends are joined; use a circle")
+        for rel in self.relations:
+            if rel["t"] == "on":
+                onset[rel["on"][1]].setdefault(lf(rel["on"][0]), rel["on"][0])
+            elif rel["t"] == "coincident" and rel["on"][1] == "O":
+                onset["X"].setdefault(lf(rel["on"][0]), rel["on"][0])
+                onset["Y"].setdefault(lf(rel["on"][0]), rel["on"][0])
+
+        def shared(a, b):
+            """A point on both curves (b's own, where it has one), or None."""
+            both = sorted(set(onset[a]) & set(onset[b]))
+            return onset[b][both[0]] if both else None
+
+        # built-in rows and guards: an arc's ends on its circle, radii positive, no arc turned over
+        for cid in sorted(rcol):
+            c, ir = self.curves[cid], rcol[cid]
+            S.guard([ir], lambda z0, z1, ir=ir: z1[ir] > 1e-12)
+            if c["t"] != "arc":
+                continue
+            ic, is_, ie = pix(c["c"]), pix(c["s"]), pix(c["e"])
+            S.row((0, cid, 0), cid, row_circle(is_, ic, ir, pl.ex))
+            S.row((0, cid, 1), cid, row_circle(ie, ic, ir, pl.ex))
+
+            def sweep(z, ic=ic, is_=is_, ie=ie):
+                a, b = z[is_] - z[ic], z[ie] - z[ic]
+                return math.atan2(pl.cross(a, b), float(a @ b)) % (2.0 * math.pi)
+
+            def whole(z0, z1, sweep=sweep):
+                s0, s1 = sweep(z0), sweep(z1)
+                return 1e-9 < s1 < 2.0 * math.pi - 1e-9 and abs(s1 - s0) < math.pi
+            S.guard(np.concatenate([ic, is_, ie]), whole)
+
+        for rel in sorted(self.relations, key=lambda r: r["id"]):
+            rid, t, on = rel["id"], rel["t"], rel["on"]
+            key = lambda k=0: (1, rid, k)
+            if t == "coincident":
+                if on[1] == "O":
+                    S.row(key(0), rid, row_coord(pix(on[0]), pl.ex))
+                    S.row(key(1), rid, row_coord(pix(on[0]), pl.ey))
+                elif rel in apart and pf(on[0]) != pf(on[1]):
+                    S.row(key(0), rid, row_axis(pix(on[0]), pix(on[1]), pl.ex))
+                    S.row(key(1), rid, row_axis(pix(on[0]), pix(on[1]), pl.ey))
+            elif t == "on":
+                if self._what(on[1]) in ("line", "axis"):
+                    S.row(key(), rid, row_ptline(pl, pix(on[0]), *lix(on[1])))
+                else:
+                    S.row(key(), rid, row_circle(pix(on[0]), pix(self.curves[on[1]]["c"]), rcol[on[1]], pl.ex))
+            elif t in ("horizontal", "vertical"):
+                a, b = lix(on[0]) if len(on) == 1 else (pix(on[0]), pix(on[1]))
+                S.row(key(), rid, row_axis(a, b, pl.ey if t == "horizontal" else pl.ex))
+            elif t in ("parallel", "perpendicular"):
+                ix = lix(on[0]) + lix(on[1])
+                S.row(key(), rid, row_sin(pl, *ix) if t == "parallel" else row_cos(*ix))
+                # a relation that already holds keeps its sense through a sub-step
+                def sense(z0, z1, ix=ix, par=(t == "parallel")):
+                    try:
+                        (a0, _), (b0, _) = _dir(z0, ix[0], ix[1]), _dir(z0, ix[2], ix[3])
+                        (a1, _), (b1, _) = _dir(z1, ix[0], ix[1]), _dir(z1, ix[2], ix[3])
+                    except Degenerate:
+                        return False
+                    f = (lambda a, b: float(a @ b)) if par else pl.cross
+                    g = pl.cross if par else (lambda a, b: float(a @ b))
+                    return abs(g(a0, b0)) > 1e-6 or f(a0, b0) * f(a1, b1) > 0.0
+                S.guard(np.concatenate(ix), sense)
+            elif t == "tangent" and "side" in rel:
+                ia, ib = lix(on[0])
+                ic, ir, side = pix(self.curves[on[1]]["c"]), rcol[on[1]], rel["side"]
+                p = shared(on[0], on[1])
+                if p is None:
+                    S.row(key(), rid, row_ptline(pl, ic, ia, ib, 0.0, ir, float(side)))
+                else:
+                    ip = pix(p)
+                    S.row(key(), rid, row_tan_at(ip, ic, ia, ib))
+
+                    def same_side(z0, z1, ip=ip, ic=ic, ia=ia, ib=ib, side=side):
+                        try:
+                            u, _ = _dir(z1, ia, ib)
+                        except Degenerate:
+                            return False
+                        return side * pl.cross(u, z1[ic] - z1[ip]) > 0.0
+                    S.guard(np.concatenate([ip, ic, ia, ib]), same_side)
+            elif t == "tangent":
+                c1, c2 = pix(self.curves[on[0]]["c"]), pix(self.curves[on[1]]["c"])
+                s1, s2 = rel["signs"]
+                p = shared(on[0], on[1])
+                if p is None:
+                    S.row(key(), rid, row_cc(c1, rcol[on[0]], c2, rcol[on[1]], float(s1), float(s2), pl.ex))
+                else:
+                    ip = pix(p)
+                    S.row(key(), rid, row_sin(pl, c1, ip, c2, ip))
+                    S.guard(np.concatenate([ip, c1, c2]),
+                            lambda z0, z1, ip=ip, c1=c1, c2=c2, want=-s1 * s2:
+                            want * float((z1[ip] - z1[c1]) @ (z1[ip] - z1[c2])) > 0.0)
+            elif t == "distance":
+                v = rel["value"] / scale
+                if self._what(on[1]) in ("line", "axis"):
+                    S.row(key(), rid, row_ptline(pl, pix(on[0]), *lix(on[1]), rel["sign"] * v))
+                elif "axis" in rel:
+                    S.row(key(), rid, row_axis(pix(on[0]), pix(on[1]), pl.ex if rel["axis"] == "x" else pl.ey,
+                                               rel["sign"] * v))
+                else:
+                    S.row(key(), rid, row_dist(pix(on[0]), pix(on[1]), v, pl.ex))
+            elif t == "length":
+                S.row(key(), rid, row_dist(*lix(on[0]), rel["value"] / scale, pl.ex))
+            elif t == "angle":
+                a, b = lix(on[0]), lix(on[1])
+                a = a[::-1] if rel["rev"][0] else a
+                b = b[::-1] if rel["rev"][1] else b
+                S.row(key(), rid, row_angle(pl, *a, *b, rel["sign"] * math.radians(rel["value"])))
+            elif t == "radius":
+                S.row(key(), rid, row_value(rcol[on[0]], rel["value"] / scale))
+        return S, {"scale": scale, "col": col, "rcol": rcol, "pf": pf, "lf": lf, "redundant": redundant}
+
+    def _take(self, S, m):
+        """The solved state back into the sketch; joined points made identical."""
+        scale = m["scale"]
+        for p in self.points:
+            c = m["col"][m["pf"](p)]
+            self.points[p] = [float(S.z[c] * scale), float(S.z[c + 1] * scale)]
+        for cid, c in m["rcol"].items():
+            self.curves[cid]["r"] = float(S.z[c] * scale)
+        for p in self.points:
+            q = m["lf"](p)
+            if q != p and float(np.abs(self.pos(p) - self.pos(q)).max()) <= MERGE_TOL * scale:
+                self.points[p] = list(self.points[q])
+
+    def _report(self, S, m, info):
+        rel_of = lambda row: row.rel
+        problems = list(m["redundant"])
+        seen = {}
+        for row, kind, group in info["dependent"]:
+            kind = "structure" if row.key[0] == 0 else kind
+            e = seen.get(row.rel)
+            if e is None:
+                e = seen[row.rel] = {"relation": row.rel, "kind": kind, "with": []}
+                problems.append(e)
+            elif kind == "conflict":
+                e["kind"] = kind
+            e["with"] = sorted(set(e["with"]) | {rel_of(g) for g in group if rel_of(g) != row.rel})
+        unsolved = sorted({row.rel for row in info["unsolved"]})
+        problems += [{"relation": r, "kind": "unsolved", "with": []} for r in unsolved]
+        problems.sort(key=lambda e: e["relation"])
+        free, state = {}, {}
+        for p in self.points:
+            c = m["col"][m["pf"](p)]
+            free[p] = [bool(info["free"][c]), bool(info["free"][c + 1])]
+        for cid, c in self.curves.items():
+            pts = c["p"] if c["t"] == "line" else [c["c"]] + ([c["s"], c["e"]] if c["t"] == "arc" else [])
+            loose = any(any(free[p]) for p in pts) or (cid in m["rcol"] and bool(info["free"][m["rcol"][cid]]))
+            state[cid] = "free" if loose else "fixed"
+        pick = lambda kind: [e["relation"] for e in problems if e["kind"] == kind]
+        conflicting = pick("conflict") + pick("structure")
+        suggest = max(conflicting or unsolved or pick("redundant") or [0]) or None
+        return {"ok": bool(info["solved"]) and not conflicting, "solved": bool(info["solved"]),
+                "dof": int(info["dof"]), "redundant": pick("redundant"), "conflicting": conflicting,
+                "unsolved": unsolved, "problems": problems, "suggest": suggest,
+                "free": free, "state": state, "reached": float(info["reached"]),
+                "pieces": info["pieces"], "iterations": info["iterations"], "substeps": info["substeps"]}
+
+    def solve(self, diagnose=True):
+        """Bring the sketch onto its relations, from where it is. Returns
+          ok           solved and nothing conflicts
+          solved       every piece reached its relations (a piece that could
+                       not is left where it was; its relations are `unsolved`)
+          dof          freedoms left
+          redundant, conflicting, unsolved     relation ids
+          problems     [{"relation", "kind", "with": the older relations it
+                       clashes with or repeats}]; "relation" is the one to remove
+          suggest      the newest conflicting (else unsolved, else redundant) relation
+          free         point id -> [u free, v free];  state: curve id -> "free" | "fixed"
+          pieces, iterations, substeps"""
+        S, m = self._build()
+        info = S.solve(diagnose=diagnose)
+        self._take(S, m)
+        return self._report(S, m, info)
+
+    def check(self):
+        """solve()'s report for the sketch as it is, moving nothing."""
+        S, m = self._build()
+        return self._report(S, m, S.solve(step=False))
+
+    def drag(self, points=None, radii=None, diagnose=True):
+        """Move points ({id: (u, v)}) and radii ({curve id: r}) to where the
+        mouse wants them; the rest gives way by the shortest move. Returns
+        solve()'s report; "reached" is the share of the way the drag got
+        (below 1: the relations, or a flip, stopped it)."""
+        S, m = self._build()
+        targets = {}
+        for p, uv in (points or {}).items():
+            c = m["col"][m["pf"](p)]
+            targets[c], targets[c + 1] = float(uv[0]) / m["scale"], float(uv[1]) / m["scale"]
+        for cid, r in (radii or {}).items():
+            targets[m["rcol"][cid]] = float(r) / m["scale"]
+        info = S.solve(targets=targets, diagnose=diagnose)
+        self._take(S, m)
+        return self._report(S, m, info)

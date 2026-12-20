@@ -308,6 +308,9 @@ jobs:
           "$BLENDER" -b --factory-startup --python tests/test_iges.py 2>&1 | tee iges.log
           grep -E "^FAIL" iges.log || true
           grep -q "^ALL OK" iges.log
+          "$BLENDER" -b --factory-startup --python tests/test_sketchsolve.py 2>&1 | tee sketchsolve.log
+          grep -E "^FAIL" sketchsolve.log || true
+          grep -q "^ALL OK" sketchsolve.log
 
   # After the tests, so the Linux test job has put Blender in the cache.
   package:

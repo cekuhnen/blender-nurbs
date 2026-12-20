@@ -1,0 +1,621 @@
+"""Constrained Sketch solver (sketchsolve.py, pure numpy) and the sketch on a
+curve object (sketch.py):
+    python3 tools/run_headless.py tests/test_sketchsolve.py
+The solver part needs only numpy (the module is loaded straight from its
+file); the object part runs when bpy is there."""
+import importlib.util, json, math, os, sys, tempfile, time
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+spec = importlib.util.spec_from_file_location("sketchsolve", os.path.join(ROOT, "blender_nurbs", "sketchsolve.py"))
+ss = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ss)
+Sketch, System, Plane = ss.Sketch, ss.System, ss.Plane
+
+ok = True
+def check(name, cond, extra=""):
+    global ok
+    print(("PASS " if cond else "FAIL ") + name, extra)
+    ok &= bool(cond)
+
+close = lambda a, b, tol=1e-10: bool(np.allclose(np.asarray(a, float), np.asarray(b, float), rtol=0.0, atol=tol))
+rng = np.random.default_rng(7)
+PI = math.pi
+pos = lambda sk, *ps: np.array([sk.points[p] for p in ps])
+
+
+# --- every row's gradient against finite differences (2D, and 3D points in a tilted plane) -------
+def fd_error(row, z, h=1e-6):
+    ix, fn = row
+    g = np.zeros(len(z))
+    np.add.at(g, ix, fn(z)[1])
+    num = np.zeros(len(z))
+    for k in set(int(i) for i in ix):
+        zp, zm = z.copy(), z.copy()
+        zp[k] += h
+        zm[k] -= h
+        num[k] = (fn(zp)[0] - fn(zm)[0]) / (2 * h)
+    return float(np.abs(g - num).max())
+
+def all_rows(pl, d, z):
+    P = [np.arange(d * k, d * k + d) for k in range(4)]
+    s = len(z) - 2
+    return {"coord": ss.row_coord(P[0], pl.ey, 0.3), "axis": ss.row_axis(P[0], P[1], pl.ex, 0.2),
+            "dist": ss.row_dist(P[0], P[1], 0.7, pl.ex), "circle": ss.row_circle(P[0], P[1], s, pl.ex),
+            "value": ss.row_value(s, 0.4), "sin": ss.row_sin(pl, *P), "cos": ss.row_cos(*P),
+            "angle": ss.row_angle(pl, *P, 0.6), "ptline": ss.row_ptline(pl, P[0], P[1], P[2], 0.1),
+            "ptline+r": ss.row_ptline(pl, P[0], P[1], P[2], 0.0, s, -1.0),
+            "tan_at": ss.row_tan_at(P[0], P[1], P[2], P[3]), "tan_at shared": ss.row_tan_at(P[2], P[1], P[2], P[3]),
+            "cc": ss.row_cc(P[0], s, P[1], s + 1, 1.0, -1.0, pl.ex), "sin shared": ss.row_sin(pl, P[0], P[2], P[1], P[2])}
+
+worst = {}
+for trial in range(20):
+    z2 = np.concatenate([rng.normal(size=8), rng.uniform(0.5, 2.0, size=2)])
+    for name, row in all_rows(Plane(), 2, z2).items():
+        worst[name] = max(worst.get(name, 0.0), fd_error(row, z2))
+    # 3D: points in a tilted plane (the relations' plane), so the planar formulas apply
+    q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+    pl3 = Plane(q[:, 0], q[:, 1])
+    uv = rng.normal(size=(4, 2))
+    z3 = np.concatenate([(np.outer(uv[:, 0], q[:, 0]) + np.outer(uv[:, 1], q[:, 1])).ravel(), rng.uniform(0.5, 2.0, size=2)])
+    for name, row in all_rows(pl3, 3, z3).items():
+        worst["3D " + name] = max(worst.get("3D " + name, 0.0), fd_error(row, z3))
+bad = {k: v for k, v in worst.items() if v > 2e-8}
+check("gradients match finite differences (14 rows, 2D and 3D)", not bad, f"worst {max(worst.values()):.1e} {bad}")
+
+# --- the factorisation: least-norm step, rank, the rows a dependent row leans on ------------------
+A = rng.normal(size=(5, 9))
+A[3] = 2.0 * A[0] - 0.5 * A[2]                 # row 3 depends on rows 0 and 2
+F = ss._Factor(A)
+b = rng.normal(size=4)
+x = F.least_norm(b)
+ref = np.linalg.lstsq(A[F.indep], b, rcond=None)[0]
+check("factor: rank, dependent row", F.rank == 4 and F.indep == [0, 1, 2, 4] and [i for i, _ in F.dep] == [3])
+check("factor: least-norm step equals the pseudo-inverse's", close(x, ref, 1e-12) and close(A[F.indep] @ x, b, 1e-12))
+check("factor: the dependent row's group", F.group(F.dep[0][1]) == [0, 2], F.group(F.dep[0][1]))
+check("factor: Q orthonormal", close(F.Q.T @ F.Q, np.eye(4), 1e-14))
+
+
+# --- a rectangle: freedoms as relations are added, exact values, states ---------------------------
+def rectangle(at=((0.3, 0.2), (19, 1), (21, 9), (-1, 11))):
+    sk = Sketch()
+    P = [sk.point(*p) for p in at]
+    L = [sk.line(P[i], P[(i + 1) % 4]) for i in range(4)]
+    return sk, P, L
+
+sk, P, L = rectangle()
+dofs = [sk.check()["dof"]]
+for kind, ln in (("horizontal", L[0]), ("vertical", L[1]), ("horizontal", L[2]), ("vertical", L[3])):
+    sk.add(kind, ln)
+    dofs.append(sk.solve()["dof"])
+check("rectangle: 4 free lines 8 freedoms (ends shared), then 7, 6, 5, 4", dofs == [8, 7, 6, 5, 4], dofs)
+w, h = sk.add("length", L[0], value=20.0), sk.add("length", L[1], value=10.0)
+r = sk.solve()
+check("rectangle: width and height leave 2 (its position)", r["dof"] == 2 and r["ok"], r["dof"])
+check("rectangle: still free, every line", set(r["state"].values()) == {"free"})
+sk.add("coincident", P[0], "O")
+r = sk.solve()
+check("rectangle: on the origin: fully defined", r["dof"] == 0 and r["ok"] and set(r["state"].values()) == {"fixed"})
+check("rectangle: exact corners", close(pos(sk, *P), [(0, 0), (20, 0), (20, 10), (0, 10)], 1e-13), pos(sk, *P).ravel())
+check("rectangle: no problems reported", r["problems"] == [] and r["suggest"] is None)
+rect_record = json.dumps(sk.to_dict())
+
+# from the same record: the same answer, to the bit; and the record round trip
+a, b = Sketch.from_dict(json.loads(rect_record)), Sketch.from_dict(json.loads(rect_record))
+a.set_value(w, 33.0); b.set_value(w, 33.0)
+ra, rb = a.solve(), b.solve()
+check("record: round trip, the same solve to the bit", a.to_dict() == b.to_dict() and ra == rb
+      and json.loads(json.dumps(a.to_dict())) == a.to_dict())
+check("rectangle: width edited to 33", close(pos(a, *P), [(0, 0), (33, 0), (33, 10), (0, 10)], 1e-13))
+
+# --- redundant and conflicting relations: reported, the same suggestion every run ------------------
+def with_extra(kind, *on, **kw):
+    s = Sketch.from_dict(json.loads(rect_record))
+    before = s.to_dict()["points"]
+    k = s.add(kind, *on, **kw)
+    return s, k, s.solve(), before
+
+s, k, r, before = with_extra("perpendicular", L[0], L[1])
+check("redundant: a square corner on a rectangle", r["redundant"] == [k] and r["conflicting"] == [] and r["ok"]
+      and r["suggest"] == k, r["problems"])
+hv = [rel["id"] for rel in s.relations if rel["t"] in ("horizontal", "vertical")]
+check("redundant: names the two it repeats", r["problems"][0]["with"] == hv[:2], (r["problems"], hv))
+check("redundant: nothing moved", s.to_dict()["points"] == before)
+s, k, r, before = with_extra("distance", P[0], P[2], value=30.0)       # the diagonal is sqrt(500)
+check("conflict: a diagonal that can't be", r["conflicting"] == [k] and not r["ok"] and r["solved"]
+      and r["suggest"] == k, r["problems"])
+check("conflict: the older relations win, nothing moved", s.to_dict()["points"] == before)
+check("conflict: names what it clashes with",
+      set(r["problems"][0]["with"]) >= {w, h} and k not in r["problems"][0]["with"], r["problems"])
+s, k, r, _ = with_extra("length", L[2], value=20.0)                    # the opposite side: already 20
+check("redundant: a dimension that repeats", r["redundant"] == [k] and r["ok"])
+s.set_value(k, 21.0)
+r2 = s.solve()
+check("conflict: the repeated dimension given another value", r2["conflicting"] == [k] and r2["suggest"] == k)
+s, k, r, _ = with_extra("coincident", P[1], P[1])
+check("redundant: a point joined to itself", r["redundant"] == [k])
+
+seen = set()
+for trial in range(12):
+    s = Sketch.from_dict(json.loads(rect_record))
+    for p in s.points.values():                      # start elsewhere each time
+        p[0] += rng.normal() * 0.5
+        p[1] += rng.normal() * 0.5
+    k1 = s.add("perpendicular", L[2], L[3])
+    k2 = s.add("distance", P[1], P[3], value=40.0)
+    k3 = s.add("parallel", L[0], L[2])
+    order = rng.permutation(len(s.relations))        # the list's order must not matter, only the ids
+    s.relations = [s.relations[i] for i in order]
+    r = s.solve()
+    seen.add((tuple(r["redundant"]), tuple(r["conflicting"]), r["suggest"], r["dof"],
+              json.dumps(r["problems"])))
+check("diagnosis: the same report from 12 different starts and list orders", len(seen) == 1
+      and next(iter(seen))[:3] == ((k1, k3), (k2,), k2), seen)
+
+# a target that can't be reached: the sketch stays, the dimension is named
+s = Sketch()
+A, B, C = s.point(0, 0), s.point(4, 0), s.point(2, 3)
+la, lb, lc = s.line(A, B), s.line(B, C), s.line(C, A)
+da, db, dc = (s.add("length", ln, value=v) for ln, v in ((la, 4.0), (lb, 3.0), (lc, 3.0)))
+r = s.solve()
+tri = s.to_dict()["points"]
+s.set_value(da, 9.0)                                  # 3 + 3 < 9
+r = s.solve()
+check("unreachable: a triangle 9, 3, 3 is refused, the sketch left as it was",
+      not r["solved"] and not r["ok"] and r["unsolved"] == [da] and r["suggest"] == da and s.to_dict()["points"] == tri,
+      r["problems"])
+s.set_value(da, 5.0)
+r = s.solve()
+check("unreachable: and solves again with 5", r["ok"] and close(s.measure(da), 5.0) and close(s.measure(db), 3.0))
+
+
+# --- a slot: two lines, two arcs, tangent at shared ends -------------------------------------------
+def slot():
+    sk = Sketch()
+    A, B, C, D = sk.point(0.2, 5.1), sk.point(19, 5.5), sk.point(20, -5), sk.point(0, -4.6)
+    Cl, Cr = sk.point(0.3, 0.1), sk.point(20.2, 0.3)
+    top, bot = sk.line(A, B), sk.line(C, D)
+    right, left = sk.arc(Cr, C, B), sk.arc(Cl, A, D)    # counter-clockwise: bottom to top, top to bottom
+    return sk, (A, B, C, D, Cl, Cr), (top, bot, right, left)
+
+sk, (A, B, C, D, Cl, Cr), (top, bot, right, left) = slot()
+check("slot: free, 10 freedoms (14 unknowns, 4 arc rows)", sk.check()["dof"] == 10)
+tans = [sk.add("tangent", ln, ar) for ln, ar in ((top, right), (bot, right), (top, left), (bot, left))]
+r = sk.solve()
+check("slot: 4 tangencies leave 6 (a tapered slot)", r["dof"] == 6 and r["ok"], r["dof"])
+sk.add("horizontal", top)
+sk.add("parallel", top, bot)
+rr, ll = sk.add("radius", right, value=5.0), sk.add("length", top, value=20.0)
+check("slot: level, parallel, radius, length leave 2", sk.solve()["dof"] == 2)
+sk.add("coincident", Cl, "O")
+r = sk.solve()
+check("slot: fully defined, no problems", r["dof"] == 0 and r["ok"] and r["problems"] == [], r["problems"])
+want = [(0, 5), (20, 5), (20, -5), (0, -5), (0, 0), (20, 0)]
+check("slot: exact points", close(pos(sk, A, B, C, D, Cl, Cr), want, 1e-13), np.abs(pos(sk, A, B, C, D, Cl, Cr) - want).max())
+check("slot: both radii 5, both arcs half circles", close([sk.radius(left), sk.radius(right)], 5.0, 1e-13)
+      and close([sk.sweep(left), sk.sweep(right)], PI, 1e-13))
+slot_record = json.dumps(sk.to_dict())
+SA, SB = A, B                                           # (A, B, C are used again below)
+
+# dimension edits: nothing turns over
+def slot_sound(s, R, Lg):
+    pts = pos(s, A, B, C, D, Cl, Cr)
+    return (close(pts, [(0, R), (Lg, R), (Lg, -R), (0, -R), (0, 0), (Lg, 0)], 1e-11)
+            and close([s.sweep(left), s.sweep(right)], PI, 1e-11) and close([s.radius(left), s.radius(right)], R, 1e-11))
+
+steps = []
+good = True
+for R, Lg in ((12.0, 20.0), (12.0, 2.0), (0.25, 2.0), (0.25, 300.0), (40.0, 1.0), (5.0, 20.0)):
+    sk.set_value(rr, R)
+    sk.set_value(ll, Lg)
+    r = sk.solve()
+    steps.append(r["substeps"])
+    good &= r["ok"] and slot_sound(sk, R, Lg)
+check("slot: radius 5 -> 12 -> 0.25 -> 40, length 20 -> 2 -> 300 -> 1: no arc or tangency flips", good, steps)
+
+# an S of two arcs, tangent at the shared end, and its tangent lead-in line
+s = Sketch()
+p0, p1, p2 = s.point(0, 0), s.point(4.1, 0.2), s.point(8, 0)
+c1, c2 = s.point(2, -0.1), s.point(6.1, 0)
+a1 = s.arc(c1, p1, p0)          # over the top: from p1 counter-clockwise to p0
+a2 = s.arc(c2, p1, p2)          # under: from p1 counter-clockwise to p2
+check("S: free, 8 freedoms", s.check()["dof"] == 8)
+t12 = s.add("tangent", a1, a2)
+s.add("coincident", p0, "O")
+s.add("on", c1, "X")
+r1, r2 = s.add("radius", a1, value=2.0), s.add("radius", a2, value=2.0)
+r = s.solve()
+check("S: arcs tangent at their shared end", r["ok"] and r["dof"] == 2 and s.relation(t12)["signs"] == [1, 1], r["dof"])
+s.add("on", c2, "X")
+s.add("on", p2, "X")
+r = s.solve()
+check("S: fully defined, exact", r["ok"] and r["dof"] == 0
+      and close(pos(s, p0, p1, p2, c1, c2), [(0, 0), (4, 0), (8, 0), (2, 0), (6, 0)], 1e-12), pos(s, p0, p1, p2, c1, c2).ravel())
+good = True
+for Ra, Rb in ((0.5, 7.0), (30.0, 0.1), (2.0, 2.0)):
+    s.set_value(r1, Ra)
+    s.set_value(r2, Rb)
+    r = s.solve()
+    good &= r["ok"] and close(pos(s, p1, p2, c2), [(2 * Ra, 0), (2 * Ra + 2 * Rb, 0), (2 * Ra + Rb, 0)], 1e-10) \
+        and close([s.sweep(a1), s.sweep(a2)], PI, 1e-10)
+check("S: radii 2 -> 0.5 / 7 -> 30 / 0.1: stays an S (outside tangency, half circles)", good)
+
+# two circles, tangent without a shared point: outside stays outside, inside stays inside
+for name, x2, signs in (("outside", 9.0, [1, 1]), ("inside", 2.5, [1, -1])):
+    s = Sketch()
+    k1, k2 = s.circle((0, 0), 5.0), s.circle((x2, 1.0), 3.0)
+    t = s.add("tangent", k1, k2)
+    s.add("coincident", s.end(k1, 0), "O")
+    s.add("on", s.end(k2, 0), "X")
+    ra, rb = s.add("radius", k1, value=5.0), s.add("radius", k2, value=3.0)
+    r = s.solve()
+    good = r["ok"] and r["dof"] == 0 and s.relation(t)["signs"] == signs
+    for Ra, Rb in ((5.0, 30.0), (40.0, 30.0), (40.0, 1.0)) if name == "outside" else ((5.0, 0.5), (50.0, 4.9), (6.0, 5.5)):
+        s.set_value(ra, Ra)
+        s.set_value(rb, Rb)
+        r = s.solve()
+        d = float(pos(s, s.end(k2, 0))[0, 0])
+        good &= r["ok"] and close(d, Ra + Rb if name == "outside" else Ra - Rb, 1e-10) and d > 0
+    check(f"circles tangent {name}: stay {name} through radius edits", good, d)
+
+# a belt: two lines tangent to two circles, their ends on the circles (4 such lines exist: these stay the outer two)
+s = Sketch()
+k1, k2 = s.circle((0, 0), 3.0), s.circle((10, 0.5), 2.0)
+up, dn = s.line((0.5, 3.2), (10.3, 2.4)), s.line((0.4, -2.9), (10.2, -1.6))
+s.add("coincident", s.end(k1, 0), "O")
+s.add("on", s.end(k2, 0), "X")
+dd = s.add("distance", s.end(k1, 0), s.end(k2, 0), value=10.0)
+ra, rb = s.add("radius", k1, value=3.0), s.add("radius", k2, value=2.0)
+for ln in (up, dn):
+    s.add("on", s.end(ln, 0), k1); s.add("on", s.end(ln, 1), k2)
+    s.add("tangent", ln, k1); s.add("tangent", ln, k2)
+def belt_sound(R1, R2, d):
+    nx = (R1 - R2) / d
+    ny = math.sqrt(1.0 - nx * nx)
+    return (close(pos(s, s.end(up, 0), s.end(up, 1)), [(R1 * nx, R1 * ny), (d + R2 * nx, R2 * ny)], 1e-10)
+            and close(pos(s, s.end(dn, 0), s.end(dn, 1)), [(R1 * nx, -R1 * ny), (d + R2 * nx, -R2 * ny)], 1e-10))
+r = s.solve()
+good = r["ok"] and r["dof"] == 0 and r["problems"] == [] and belt_sound(3.0, 2.0, 10.0)
+for R1, R2, d in ((3.0, 6.0, 10.0), (0.5, 6.0, 7.0), (4.0, 0.1, 30.0), (3.0, 2.0, 5.5)):
+    for rid, v in ((ra, R1), (rb, R2), (dd, d)):
+        s.set_value(rid, v)
+    r = s.solve()
+    good &= r["ok"] and belt_sound(R1, R2, d)
+check("belt: lines touching two circles at their ends stay the outer tangents through radius and distance edits", good,
+      (r["ok"], r["dof"], r["problems"]))
+
+# a rounded corner: fillet arc between two lines, tangent at shared ends; an angle dimension swings one line
+s = Sketch()
+O_, E1, E2, T1, T2, Cc = s.point(0, 0), s.point(10, 0), s.point(7.1, 7.0), s.point(2.4, 0), s.point(1.7, 1.7), s.point(2.4, 1.0)
+l1, l2 = s.line(T1, E1), s.line(T2, E2)
+ax = s.line(O_, T1)                                  # the first line's run-in from the corner
+fil = s.arc(Cc, T2, T1)                              # counter-clockwise from the second line round to the first
+s.add("coincident", O_, "O")
+s.add("horizontal", ax)
+s.add("horizontal", l1)
+tA, tB = s.add("tangent", l1, fil), s.add("tangent", l2, fil)
+s.add("on", O_, l2)                                  # the second line runs through the corner too
+ang = s.add("angle", l1, l2, value=45.0)
+rad = s.add("radius", fil, value=1.0)
+s.add("length", l1, value=6.0)
+s.add("length", l2, value=6.0)
+r = s.solve()
+sides = (s.relation(tA)["side"], s.relation(tB)["side"])
+def corner_sound(a_deg, R):
+    a = math.radians(a_deg)
+    d = R / math.tan(a / 2)                          # corner to each tangent point
+    bis = np.array([math.cos(a / 2), math.sin(a / 2)])
+    return (close(pos(s, T1), [(d, 0)], 1e-9) and close(pos(s, T2), [(d * math.cos(a), d * math.sin(a))], 1e-9)
+            and close(pos(s, Cc), [bis * R / math.sin(a / 2)], 1e-9) and close(s.sweep(fil), PI - a, 1e-9))
+check("fillet corner: fully defined at 45 degrees", r["ok"] and r["dof"] == 0 and corner_sound(45, 1.0), (r["dof"], r["problems"]))
+good, steps = True, []
+for a_deg, R in ((150.0, 1.0), (10.0, 1.0), (90.0, 4.0), (170.0, 0.2), (45.0, 30.0), (45.0, 1.0)):
+    s.set_value(ang, a_deg)
+    s.set_value(rad, R)
+    r = s.solve()
+    steps.append(r["substeps"])
+    good &= r["ok"] and corner_sound(a_deg, R) and (s.relation(tA)["side"], s.relation(tB)["side"]) == sides
+check("fillet corner: angle 45 -> 150 -> 10 -> 90 -> 170, radius 1 -> 4 -> 0.2 -> 30: the fillet stays in its corner", good, steps)
+
+# a triangle keeps its handedness through angle edits
+s = Sketch()
+A, B, C = s.point(0, 0), s.point(10, 0), s.point(3, 4)
+ab, ac, bc = s.line(A, B), s.line(A, C), s.line(B, C)
+s.add("coincident", A, "O"); s.add("horizontal", ab); s.add("length", ab, value=10.0); s.add("length", ac, value=5.0)
+ang = s.add("angle", ab, ac, value=60.0)
+good = s.solve()["dof"] == 0
+for a_deg in (60.0, 120.0, 179.0, 10.0, 0.5, 90.0):
+    s.set_value(ang, a_deg)
+    r = s.solve()
+    a = math.radians(a_deg)
+    good &= r["ok"] and close(pos(s, C), [(5 * math.cos(a), 5 * math.sin(a))], 1e-10)
+check("triangle: angle 60 -> 120 -> 179 -> 10 -> 0.5 -> 90 stays on its side", good)
+
+
+# --- relations to the sketch's own frame -----------------------------------------------------------
+s = Sketch()
+ln = s.line((1.0, 2.0), (4.0, 3.5))
+k = s.circle((3.0, 3.0), 1.2)
+p, q, c = s.end(ln, 0), s.end(ln, 1), s.end(k, 0)
+s.add("on", p, "Y")
+s.add("distance", p, "X", value=2.5)                  # above the X axis: stays above
+s.add("perpendicular", ln, "Y")
+s.add("distance", p, q, value=4.0, axis="x")
+s.add("tangent", "X", k)
+s.add("tangent", "Y", k)
+s.add("radius", k, value=1.5)
+r = s.solve()
+check("frame: on axis, distance from axis, square to axis, circle tangent to both axes",
+      r["ok"] and r["dof"] == 0 and close(pos(s, p, q, c), [(0, 2.5), (4, 2.5), (1.5, 1.5)], 1e-12), pos(s, p, q, c).ravel())
+
+
+# --- independent pieces: one conflicts, the other still solves --------------------------------------
+s = Sketch()
+l1, l2 = s.line((0, 0), (5, 1)), s.line((10, 10), (14, 12))
+s.add("length", l1, value=5.0)
+bad = s.add("length", l1, value=6.0)
+s.add("horizontal", l2)
+k2 = s.add("length", l2, value=3.0)
+r = s.solve()
+check("pieces: 2 pieces, the conflict in one, the other solved", r["pieces"] == 2 and r["conflicting"] == [bad]
+      and close(s.measure(k2), 3.0) and abs(pos(s, s.end(l2, 0))[0, 1] - pos(s, s.end(l2, 1))[0, 1]) < 1e-13)
+
+# --- joining points that are apart: brought together, then one unknown ------------------------------
+s = Sketch()
+l1, l2 = s.line((0, 0), (5, 0)), s.line((6, 1), (6, 5))
+j = s.add("coincident", s.end(l1, 1), s.end(l2, 0))
+s.add("length", l1, value=5.0); s.add("length", l2, value=4.0)
+r = s.solve()
+check("join: ends apart are brought together and are then identical", r["ok"] and r["dof"] == 4
+      and s.points[s.end(l1, 1)] == s.points[s.end(l2, 0)], (r["dof"], s.points))
+r = s.solve()
+check("join: the same freedoms once merged", r["dof"] == 4 and r["ok"])
+
+
+# --- dragging ---------------------------------------------------------------------------------------
+sk = Sketch.from_dict(json.loads(slot_record))          # fully defined: nothing gives
+before = sk.to_dict()["points"]
+r = sk.drag({B: (30.0, 40.0)})
+check("drag: a fully defined slot does not move", close(pos(sk, A, B, C, D), [(0, 5), (20, 5), (20, -5), (0, -5)], 1e-9),
+      np.abs(pos(sk, A, B, C, D) - [(0, 5), (20, 5), (20, -5), (0, -5)]).max())
+
+s, P, L = rectangle(((0, 0), (20, 0), (20, 10), (0, 10)))
+for kind, ln in (("horizontal", L[0]), ("vertical", L[1]), ("horizontal", L[2]), ("vertical", L[3])):
+    s.add(kind, ln)
+wid = s.add("length", L[0], value=20.0)
+far = s.line((50, 50), (60, 55))                        # another piece
+far_pts = [list(s.points[s.end(far, 0)]), list(s.points[s.end(far, 1)])]
+s.solve()
+t0 = time.perf_counter()
+r = s.drag({P[2]: (26.0, 14.0)})
+drag_ms = (time.perf_counter() - t0) * 1e3
+check("drag: the corner is under the mouse, exactly", close(pos(s, P[2]), [(26, 14)], 1e-13) and r["solved"],
+      np.abs(pos(s, P[2]) - (26, 14)).max())
+check("drag: relations hold (width 20, square)", close(s.measure(wid), 20.0, 1e-10)
+      and abs(pos(s, P[0])[0, 1] - pos(s, P[1])[0, 1]) < 1e-12 and abs(pos(s, P[1])[0, 0] - pos(s, P[2])[0, 0]) < 1e-12)
+check("drag: the rest moved the least it could (the bottom edge stayed level at 0)",
+      close(pos(s, *P), [(6, 0), (26, 0), (26, 14), (6, 14)], 1e-12), pos(s, *P).ravel())
+check("drag: the other piece is untouched, to the bit", [s.points[s.end(far, 0)], s.points[s.end(far, 1)]] == far_pts)
+
+s = Sketch()                                            # a point held on the X axis slides to the mouse's foot
+p = s.point(1.0, 0.0)
+s.add("on", p, "X")
+r = s.drag({p: (3.0, 2.0)})
+check("drag: a point on the X axis goes to the foot of the mouse", close(pos(s, p), [(3.0, 0.0)], 1e-6), pos(s, p))
+
+s = Sketch()                                            # a line of fixed length follows its dragged end
+ln = s.line((0, 0), (5, 0))
+s.add("length", ln, value=5.0)
+a, b = s.end(ln, 0), s.end(ln, 1)
+good, path = True, []
+for k in range(1, 41):                                  # the mouse runs up from (5, 0) to (5, 8)
+    r = s.drag({b: (5.0, 0.2 * k)})
+    good &= r["solved"] and close(pos(s, b), [(5.0, 0.2 * k)], 1e-13) and close(s.measure(s.relations[0]["id"]), 5.0, 1e-12)
+    path.append(pos(s, a)[0])
+path = np.array(path)
+check("drag: fixed-length line, dragged end under the mouse on every move", good)
+check("drag: the other end trails behind (moves up, less than the mouse, and never back)",
+      bool(np.all(np.diff(path[:, 1]) > 0) and path[-1, 1] < 8.0 and np.all(np.diff(path[:, 0]) > -1e-9)), path[-1])
+
+s = Sketch()                                            # a circle's rim: the radius follows, the centre stays
+k = s.circle((2.0, 1.0), 3.0)
+s.add("coincident", s.end(k, 0), "O")
+r = s.drag(radii={k: 4.5})
+check("drag: a circle's radius", close(s.radius(k), 4.5, 1e-9) and close(pos(s, s.end(k, 0)), [(0, 0)], 1e-12))
+
+s = Sketch()                                            # an arc's end can't be dragged across its other end
+arc = s.arc((0, 0), (5, 0), (0, 5))
+s.add("coincident", s.end(arc, 2), "O")
+s.add("radius", arc, value=5.0)
+s.add("on", s.end(arc, 0), "X")
+r = s.solve()
+r = s.drag({s.end(arc, 1): (5.0, -3.0)})                # past the start, the other way round
+check("drag: an arc's end stops before it crosses the start (no flip), sketch consistent",
+      r["reached"] < 1.0 and 0.0 < s.sweep(arc) < PI and close(np.linalg.norm(pos(s, s.end(arc, 1))), 5.0, 1e-9),
+      (r["reached"], s.sweep(arc)))
+
+
+# --- the core on 3D points: the same rectangle on a tilted plane ------------------------------------
+q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+pl3, nrm, org = Plane(q[:, 0], q[:, 1]), q[:, 2], np.array([0.3, -0.2, 0.5])
+uv = np.array([(0.03, 0.02), (1.9, 0.1), (2.1, 0.9), (-0.1, 1.1)])
+z = np.concatenate([(org + np.outer(uv[:, 0], q[:, 0]) + np.outer(uv[:, 1], q[:, 1])).ravel(), org])
+S = System(z, 12)
+I = [np.arange(3 * k, 3 * k + 3) for k in range(5)]     # 4 corners (unknown), the origin (constant)
+for k in range(4):
+    S.row((0, k), "plane", ss.row_coord(I[k], nrm, float(org @ nrm)))
+for k, a in enumerate((pl3.ey, pl3.ex, pl3.ey, pl3.ex)):
+    S.row((1, k), "hv", ss.row_axis(I[k], I[(k + 1) % 4], a))
+info0 = S.solve()
+S.row((2, 0), "w", ss.row_dist(I[0], I[1], 2.0, pl3.ex))
+S.row((2, 1), "h", ss.row_dist(I[1], I[2], 1.0, pl3.ex))
+S.row((3, 0), "o", ss.row_axis(I[4], I[0], pl3.ex))
+S.row((3, 1), "o", ss.row_axis(I[4], I[0], pl3.ey))
+info = S.solve()
+X3 = S.z[:12].reshape(4, 3)
+loc = np.stack([(X3 - org) @ q[:, 0], (X3 - org) @ q[:, 1], (X3 - org) @ nrm], axis=1)
+check("3D core: a rectangle of 3D points held on a tilted plane: 4 freedoms, then 0, exact",
+      info0["dof"] == 4 and info["dof"] == 0 and info["solved"]
+      and close(loc, [(0, 0, 0), (2, 0, 0), (2, 1, 0), (0, 1, 0)], 1e-13), (info0["dof"], info["dof"]))
+
+
+# --- numbers ------------------------------------------------------------------------------------------
+def timed(fn, n=20):
+    best = 1e9
+    for _ in range(n):
+        t = time.perf_counter()
+        fn()
+        best = min(best, time.perf_counter() - t)
+    return best * 1e3
+
+def edit_solve(record, rid, value):
+    s = Sketch.from_dict(json.loads(record))
+    s.set_value(rid, value)
+    return s.solve()
+
+def chain(n):
+    """n rectangles in a row, each sharing a side with the next: one piece."""
+    s = Sketch()
+    bot = [s.point(1.1 * k, 0.05 * (k % 3)) for k in range(n + 1)]
+    top = [s.point(1.05 * k, 1.0 + 0.04 * (k % 2)) for k in range(n + 1)]
+    for k in range(n + 1):
+        s.add("vertical", s.line(bot[k], top[k]))
+    dims = []
+    for k in range(n):
+        b, t = s.line(bot[k], bot[k + 1]), s.line(top[k], top[k + 1])
+        s.add("horizontal", b); s.add("horizontal", t)
+        dims.append(s.add("length", b, value=1.0))
+    s.add("coincident", bot[0], "O")
+    return s, dims, bot, top
+
+rect_ms = timed(lambda: edit_solve(rect_record, w, 25.0))
+slot_ms = timed(lambda: edit_solve(slot_record, rr, 6.0))
+print(f"INFO rectangle (8 unknowns, 9 rows): dimension edit and solve {rect_ms:.2f} ms")
+print(f"INFO slot (14 unknowns, 14 rows): dimension edit and solve {slot_ms:.2f} ms")
+print(f"INFO rectangle corner drag, one mouse move: {drag_ms:.2f} ms")
+for n in (25, 100):
+    s, dims, bot, top = chain(n)
+    t = time.perf_counter()
+    r = s.solve()
+    first = (time.perf_counter() - t) * 1e3
+    rec = json.dumps(s.to_dict())
+    edit = timed(lambda: edit_solve(rec, dims[n // 2], 1.5), 3)
+    s2 = Sketch.from_dict(json.loads(rec))
+    t = time.perf_counter()
+    rd = s2.drag({top[n]: (s2.points[top[n]][0] + 0.3, s2.points[top[n]][1] + 0.2)}, diagnose=False)
+    dr = (time.perf_counter() - t) * 1e3
+    nu = 2 * len(s.points)
+    print(f"INFO chain of {n} rectangles ({nu} unknowns, {len(s.relations)} relations, one piece): first solve "
+          f"{first:.0f} ms ({r['iterations']} iterations), edit {edit:.0f} ms, drag move {dr:.0f} ms; dof {r['dof']}")
+    check(f"chain of {n}: solved, 1 freedom left (its height)", r["ok"] and r["dof"] == 1 and rd["solved"], r["dof"])
+
+
+# --- the sketch on a curve object (Blender) ---------------------------------------------------------
+try:
+    import bpy
+except ImportError:
+    bpy = None
+if bpy is not None:
+    sys.path.insert(0, ROOT)
+    from mathutils import Euler, Matrix, Vector
+    from blender_nurbs import sketch as sko
+
+    def local_points(obj):
+        return [tuple(round(x, 6) for x in p.co) for sp in obj.data.splines for p in sp.points]
+
+    ctx = bpy.context
+    slot_sk = Sketch.from_dict(json.loads(slot_record))
+    home = sko.new_object(ctx, "SlotHome", slot_sk.copy())
+    moved = sko.new_object(ctx, "SlotMoved", slot_sk.copy())
+    check("object: one closed spline of lines and arcs", len(home.data.splines) == 1 and home.data.splines[0].use_cyclic_u
+          and home.data.splines[0].order_u == 3 and len(home.data.splines[0].points) == 12, len(home.data.splines[0].points))
+    M = Matrix.Translation((3.0, -2.0, 7.0)) @ Euler((0.7, -1.1, 2.3)).to_matrix().to_4x4()
+    moved.matrix_world = M
+    ctx.view_layer.update()
+    ra, rb = sko.solve(home), sko.solve(moved)
+    check("object: moved and turned in space: the same record, to the bit, and nothing re-solved",
+          home.data[sko.PROP] == moved.data[sko.PROP] and rb["iterations"] == 0 and rb["dof"] == 0)
+    ra, rb = sko.set_value(home, rr, 8.0), sko.set_value(moved, rr, 8.0)
+    check("object: a dimension edit gives the same local sketch wherever the object is",
+          home.data[sko.PROP] == moved.data[sko.PROP] and ra == rb and local_points(home) == local_points(moved)
+          and close(sko.load(moved).radius(left), 8.0, 1e-12),
+          (home.data[sko.PROP] == moved.data[sko.PROP], ra == rb, local_points(home) == local_points(moved), sko.load(moved).radius(left)))
+    wB = moved.matrix_world @ Vector((*sko.load(moved).points[SB], 0.0))
+    check("object: world points are the local sketch through the object's matrix",
+          close(sko.to_world(moved, sko.load(moved).points[SB]), wB, 1e-6)
+          and close(M @ Vector(home.data.splines[0].points[0].co[:3]), moved.matrix_world @ Vector(moved.data.splines[0].points[0].co[:3]), 1e-5),
+          (sko.to_world(moved, sko.load(moved).points[SB]), wB))
+    # H / V are the sketch's own axes: the top line is level in the sketch, tilted in the world
+    skm = sko.load(moved)
+    a3, b3 = sko.to_world(moved, skm.points[SA]), sko.to_world(moved, skm.points[SB])
+    xw = np.array(M.to_3x3().col[0])
+    check("object: horizontal is the sketch's X axis, not the world's",
+          close((b3 - a3) / np.linalg.norm(b3 - a3), xw, 1e-6) and abs((b3 - a3)[2]) > 1.0, (b3 - a3, xw))
+    # a drag given in world space
+    free = Sketch()
+    fl = free.line((0, 0), (4, 0))
+    free.add("length", fl, value=4.0)
+    fo = sko.new_object(ctx, "FreeLine", free, world=np.array(M))
+    ctx.view_layer.update()
+    target = np.array(M @ Vector((4.0, 2.0, 0.0)))
+    r = sko.drag(fo, {free.end(fl, 1): target})
+    f2 = sko.load(fo)
+    check("object: a drag in world space", r["solved"] and close(sko.to_world(fo, f2.points[f2.end(fl, 1)]), target, 1e-6)
+          and close(f2.measure(f2.relations[0]["id"]), 4.0, 1e-9))
+    # uniform scale: the dimension shows scaled, typing a value is in world units
+    moved.scale = (2.0, 2.0, 2.0)
+    ctx.view_layer.update()
+    check("object: scaled by 2, the radius dimension shows 16", close(sko.value(moved, rr), 16.0, 1e-9))
+    r = sko.set_value(moved, rr, 10.0)
+    check("object: typing 10 gives a local radius of 5", r["ok"] and close(sko.load(moved).radius(right), 5.0, 1e-12),
+          (r["ok"], sko.load(moved).radius(right), r["problems"]))
+    moved.scale = (2.0, 1.0, 2.0)
+    ctx.view_layer.update()
+    try:
+        sko.solve(moved)
+        refused = False
+    except sko.SketchError as e:
+        refused = "scale" in str(e)
+    check("object: an uneven scale is refused", refused)
+    moved.scale = (1.0, 1.0, 1.0)
+    # arcs that change their sweep get more or fewer CVs: the splines are rebuilt
+    corner = Sketch()
+    c1 = corner.arc((0, 0), (3, 0), (0, 3))
+    corner.add("coincident", corner.end(c1, 2), "O")
+    corner.add("on", corner.end(c1, 0), "X")
+    corner.add("radius", c1, value=3.0)
+    corner.line(corner.end(c1, 1), (-4.0, 3.0))           # a free line on from the arc's end: one spline with it
+    spoke = corner.line(corner.end(c1, 2), corner.end(c1, 1))
+    ca = corner.add("angle", "X", spoke, value=90.0)
+    co = sko.new_object(ctx, "Corner", corner)
+    n0 = [len(sp.points) for sp in co.data.splines]
+    r = sko.set_value(co, ca, 200.0)
+    n1 = [len(sp.points) for sp in co.data.splines]
+    check("object: an arc swung from 90 to 200 degrees gets its extra pieces", r["ok"] and n1[0] > n0[0]
+          and close(sko.load(co).sweep(c1), math.radians(200.0), 1e-10) and close(sko.value(co, ca), 200.0)
+          and close(sko.load(co).measure(ca), 200.0, 1e-9), (n0, n1))
+    # a copy keeps its relations; a saved file opens with the sketch as it was
+    dup = home.copy()
+    dup.data = home.data.copy()
+    ctx.collection.objects.link(dup)
+    r = sko.set_value(dup, ll, 44.0)
+    check("object: a copy has its own relations", r["ok"] and close(sko.load(dup).measure(ll), 44.0)
+          and close(sko.load(home).measure(ll), 20.0))
+    path = os.path.join(tempfile.mkdtemp(), "sketch.blend")
+    rec, pts = home.data[sko.PROP], local_points(home)
+    bpy.ops.wm.save_as_mainfile(filepath=path)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.wm.open_mainfile(filepath=path)
+    home = bpy.data.objects["SlotHome"]
+    r = sko.solve(home)
+    check("file: saved and opened: the same record, splines and report, nothing to re-solve",
+          home.data[sko.PROP] == rec and local_points(home) == pts and r["ok"] and r["dof"] == 0 and r["iterations"] == 0)
+    r = sko.set_value(home, ll, 30.0)
+    check("file: and it still drives", r["ok"] and close(sko.load(home).points[SB], (30.0, 8.0), 1e-12), sko.load(home).points[SB])
+else:
+    print("SKIP object tests (no bpy)")
+
+print("ALL OK" if ok else "SOME FAILED")
+sys.stdout.flush()
+os._exit(0 if ok else 1)
