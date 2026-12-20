@@ -901,9 +901,12 @@ class SketchMixin:
 
     # -- drawing plane ----------------------------------------------------
     def _work(self, context):
-        """The active work plane's frame (O, x, y, n), or None (the World)."""
-        from . import workplanes
-        return workplanes.active_frame(context.scene)
+        """The active work plane's frame (O, x, y, n), or None (the World). A
+        constrained sketch being worked on (active and selected) is the work
+        plane: the tools draw on its plane, along its axes."""
+        from . import sketchui, workplanes
+        sf = sketchui.active_frame(context)
+        return sf if sf is not None else workplanes.active_frame(context.scene)
 
     def _axes(self, context):
         """{X, Y, Z}: the directions the X / Y / Z keys lock to -- the active
@@ -1034,6 +1037,10 @@ class SketchMixin:
         reference, label): the reference (object, ref, END / NEAREST, face) is
         the edge or face a G1 / G2 end at this point follows (T cycles it)."""
         self._hover_cand = None
+        from . import sketchui
+        sf = sketchui.active_frame(context)
+        if sf is not None:                              # a constrained sketch's origin snaps
+            extra = list(extra) + [(np.asarray(sf[0], float), None, "end")]
         P, snap = self._pick(context, event, extra, prev)
         kind = snap[0] if snap is not None else None
         if kind in ("edge", "curve", "mid") and snap[2] is not None:
@@ -2329,6 +2336,7 @@ class NPROTO_OT_draw_line(SketchMixin, bpy.types.Operator):
             bpy.ops.object.mode_set(mode='OBJECT')
         self._edit = _edit_target(context)
         self._lines, self._start, self._lock = [], None, None
+        self._locks = []                # per drawn segment: the lock it was drawn with
         self._arcs, self._arc_mode = [], False      # per segment: its arc's middle, or None (a line)
         self._start_refs = None
         self._seg_start = None          # where the line starts while the start slides (Tangent to both, ...)
@@ -2775,6 +2783,7 @@ class NPROTO_OT_draw_line(SketchMixin, bpy.types.Operator):
         mid = tangent_arc(arc[0], arc[1], P) if arc is not None else None
         self._arc_list().append(mid)
         self._lines.append((np.asarray(a, float), P))
+        self._locks.append(getattr(self, "_lock", None) or "")      # A: parallel / square to a line (kept in a sketch)
         self._seg_start = None
         # typed lines, and every line with Polyline on, chain on from their end
         self._start = next_start(self._lines, P, chain)
@@ -2829,6 +2838,7 @@ class NPROTO_OT_draw_line(SketchMixin, bpy.types.Operator):
             elif self._start is not None and self._lines and np.linalg.norm(self._start - self._lines[-1][1]) <= 1e-9:
                 self._arc_list().pop()
                 self._start = np.asarray(self._lines.pop()[0], float)    # chaining: step back one segment
+                del self._locks[len(self._lines):]
                 self._lock = None
             elif self._start is not None:
                 self._start = None
@@ -2837,6 +2847,7 @@ class NPROTO_OT_draw_line(SketchMixin, bpy.types.Operator):
             elif self._lines:
                 self._arc_list().pop()
                 self._lines.pop()
+                del self._locks[len(self._lines):]
             self._preview(context, self._target(context, event))
         elif event.value == 'PRESS' and event.type in {'X', 'Y', 'Z'} and not self._buf:
             self.axis_key(event)
@@ -2897,6 +2908,7 @@ class NPROTO_OT_draw_line(SketchMixin, bpy.types.Operator):
                 return {'CANCELLED'}
             self.data = json.dumps({"lines": [[list(map(float, a)), list(map(float, b))] for a, b in self._lines],
                                     "arcs": [None if m is None else list(map(float, m)) for m in self._arc_list()],
+                                    "locks": list(getattr(self, "_locks", []))[:len(self._lines)],
                                     "edit": self._edit.name if self._edit else "",
                                     "normal": _plane_normal(self)})
             return self.execute(context)
@@ -2918,6 +2930,10 @@ class NPROTO_OT_draw_line(SketchMixin, bpy.types.Operator):
         arcs = (d.get("arcs") or []) + [None] * len(lines)
         segs = [(np.array(a, float), np.array(b, float), None if m is None else np.array(m, float))
                 for (a, b), m in zip(lines, arcs)]
+        if edit is None:
+            from . import sketchui
+            if sketchui.take_lines(context, self, segs, d.get("locks") or ()):
+                return {'FINISHED'}                 # drawn into the constrained sketch, its snaps kept as relations
         groups = chain_segments(segs) if self.polyline else [[sg] for sg in segs]
         made = []
         for g in groups:

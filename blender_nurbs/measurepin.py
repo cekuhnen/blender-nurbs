@@ -619,6 +619,8 @@ class NPROTO_OT_measure_pin_remove(bpy.types.Operator):
         if not 0 <= self.index < len(sc.nproto_pins):
             return {'CANCELLED'}
         sc.nproto_pins.remove(self.index)
+        from . import sketchui
+        sketchui.prune(sc)                  # a sketch's driving dimension: its relation goes with it
         _redraw()
         return {'FINISHED'}
 

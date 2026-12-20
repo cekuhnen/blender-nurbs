@@ -532,6 +532,11 @@ def _draw():
     gpu.state.depth_mask_set(False)
     try:
         _draw_overlays()
+        from . import sketchui
+        try:
+            sketchui.draw_view(bpy.context)            # constrained sketches: state colours, origin and axes
+        except Exception as exc:
+            print("NURBS sketch overlay:", exc)
     finally:
         gpu.state.depth_mask_set(mask)
 
@@ -927,6 +932,11 @@ def _draw_px():
         measureinfo.draw_px(ctx, region, rv3d, _box)        # after the key hints: it keeps clear of them
     except Exception as exc:
         print("NURBS selection readout:", exc)
+    from . import sketchui
+    try:
+        sketchui.draw_px(ctx, region, rv3d, _box)           # a constrained sketch's relation glyphs
+    except Exception as exc:
+        print("NURBS sketch glyphs:", exc)
     from . import contcheck
     try:
         contcheck.draw_px(ctx, region, rv3d, _box)

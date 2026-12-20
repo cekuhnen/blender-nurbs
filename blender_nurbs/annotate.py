@@ -374,6 +374,9 @@ def anchor(ref):
     if ref.get("t") == "obj":
         obj = _obj(ref)
         return None if obj is None else (_centre(obj), None)
+    if ref.get("sk") is not None:
+        from . import sketchui
+        ref = sketchui.live_ref(ref)                 # on a constrained sketch: it follows the sketch's point / curve
     r = measurepin.resolve(ref)
     if r is None:
         return None
@@ -1092,6 +1095,9 @@ def draw_pin(ctx, region, rv3d, p, d, s):
             return
     st = style_of(ctx.scene, p.style)
     col = COL_STALE if stale else tuple(st["color"])
+    if not stale and d.get("drive"):
+        from . import sketchui
+        col = sketchui.pin_colour(d) or col              # a sketch's driving dimension
     tol = float(getattr(p, "tol", 0.0)) if d.get("kind") == "deviation" else 0.0
     if not stale and tol > 0.0 and ev.get("value") is not None and ev["value"] > tol:
         col = COL_OVER
@@ -1621,8 +1627,10 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
             return
         p = add(context.scene, d, text if text is not None else self._template(d))
         txt, _ = pin_text(context, p)
+        from . import sketchui
+        how = sketchui.adopt(context, p)                # on a constrained sketch: it drives
         bpy.ops.ed.undo_push(message="Annotate")
-        self.report({'INFO'}, f"{p.label}: {txt}")
+        self.report({'INFO'}, f"{p.label}: {txt}" + (f" ({how})" if how else ""))
         self._made += 1
         self._reset()
 
@@ -1895,6 +1903,8 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
                 name = p.label
                 context.scene.nproto_pins.remove(k)
                 HITS.pop(pid, None)
+                from . import sketchui
+                sketchui.prune(context.scene)           # a driving dimension: its relation goes with it
                 bpy.ops.ed.undo_push(message="Remove Annotation")
                 self.report({'INFO'}, f"Removed {name}")
             elif sel:                                  # over nothing, or over one of several selected

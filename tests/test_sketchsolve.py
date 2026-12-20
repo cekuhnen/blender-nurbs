@@ -47,7 +47,9 @@ def all_rows(pl, d, z):
             "angle": ss.row_angle(pl, *P, 0.6), "ptline": ss.row_ptline(pl, P[0], P[1], P[2], 0.1),
             "ptline+r": ss.row_ptline(pl, P[0], P[1], P[2], 0.0, s, -1.0),
             "tan_at": ss.row_tan_at(P[0], P[1], P[2], P[3]), "tan_at shared": ss.row_tan_at(P[2], P[1], P[2], P[3]),
-            "cc": ss.row_cc(P[0], s, P[1], s + 1, 1.0, -1.0, pl.ex), "sin shared": ss.row_sin(pl, P[0], P[2], P[1], P[2])}
+            "cc": ss.row_cc(P[0], s, P[1], s + 1, 1.0, -1.0, pl.ex), "sin shared": ss.row_sin(pl, P[0], P[2], P[1], P[2]),
+            "mid": ss.row_mid(P[0], P[1], P[2], pl.ey), "equal len": ss.row_equal_len(*P), "diff": ss.row_diff(s, s + 1),
+            "sym perp": ss.row_sym_perp(*P), "sym mid": ss.row_sym_mid(pl, *P)}
 
 worst = {}
 for trial in range(20):
@@ -62,7 +64,7 @@ for trial in range(20):
     for name, row in all_rows(pl3, 3, z3).items():
         worst["3D " + name] = max(worst.get("3D " + name, 0.0), fd_error(row, z3))
 bad = {k: v for k, v in worst.items() if v > 2e-8}
-check("gradients match finite differences (14 rows, 2D and 3D)", not bad, f"worst {max(worst.values()):.1e} {bad}")
+check("gradients match finite differences (19 rows, 2D and 3D)", not bad, f"worst {max(worst.values()):.1e} {bad}")
 
 # --- the factorisation: least-norm step, rank, the rows a dependent row leans on ------------------
 A = rng.normal(size=(5, 9))
@@ -435,6 +437,72 @@ check("drag: an arc's end stops before it crosses the start (no flip), sketch co
       r["reached"] < 1.0 and 0.0 < s.sweep(arc) < PI and close(np.linalg.norm(pos(s, s.end(arc, 1))), 5.0, 1e-9),
       (r["reached"], s.sweep(arc)))
 
+
+def more_relations():
+    # --- midpoint, equal, fix, symmetric, lines given as two points -------------------------------------
+    s = Sketch()
+    ln = s.line((0, 0), (4, 0.3)); mp = s.point(1.5, 1.0)
+    s.add("midpoint", mp, ln)
+    r = s.solve()
+    check("midpoint: the point halves the line", r["ok"] and close(s.pos(mp), 0.5 * (s.pos(s.end(ln, 0)) + s.pos(s.end(ln, 1)))), r["dof"])
+    s.drag({s.end(ln, 1): (6, 2)})
+    check("... and stays its middle when an end is dragged", close(s.pos(mp), 0.5 * (s.pos(s.end(ln, 0)) + s.pos(s.end(ln, 1))))
+          and close(s.pos(s.end(ln, 1)), (6, 2)))
+    l2 = s.line((0, 2), (1, 3))
+    s.add("equal", ln, l2)
+    r = s.solve()
+    lens = [float(np.linalg.norm(s.pos(s.end(k, 1)) - s.pos(s.end(k, 0)))) for k in (ln, l2)]
+    check("equal: two lines of one length", r["ok"] and abs(lens[0] - lens[1]) < 1e-12, lens)
+    c1 = s.circle((5, 5), 1.0); c2 = s.circle((8, 5), 2.0)
+    s.add("equal", c1, c2)
+    r = s.solve()
+    check("equal: two circles of one radius (the least change: both 1.5)", r["ok"] and close([s.radius(c1), s.radius(c2)], [1.5, 1.5]))
+    rr = s.add("radius", c1, value=0.75); s.solve()
+    check("... a radius on one sets both", close([s.radius(c1), s.radius(c2)], [0.75, 0.75]))
+    fx = s.point(2.0, -3.0)
+    s.add("fix", fx)
+    r = s.drag({fx: (9, 9)})
+    check("fix: a fixed point does not follow a drag", close(s.pos(fx), (2, -3)), s.pos(fx))
+    check("... and has no freedom", r["free"][fx] == [False, False], r["free"][fx])
+    q1, q2 = s.point(1, 2), s.point(-1.2, 2.5)
+    sy = s.add("symmetric", q1, q2, "Y")
+    r = s.solve()
+    check("symmetric about the Y axis: mirror images (the least change)", r["ok"] and close(s.pos(q1), (1.1, 2.25))
+          and close(s.pos(q2), (-1.1, 2.25)), (s.pos(q1), s.pos(q2)))
+    s.drag({q1: (3, 1)})
+    check("... dragging one moves its twin", close(s.pos(q1), (3, 1)) and close(s.pos(q2), (-3, 1)))
+    ax = s.line((0, -1), (2, 1)); t1, t2 = s.point(2, 0), s.point(0.3, 1.9)
+    s.add("symmetric", t1, t2, ax); r = s.solve()
+    A_, B_ = s.pos(s.end(ax, 0)), s.pos(s.end(ax, 1)); u_ = (B_ - A_) / np.linalg.norm(B_ - A_)
+    m_ = 0.5 * (s.pos(t1) + s.pos(t2)) - A_
+    check("symmetric about a line of the sketch", r["ok"] and abs(float((s.pos(t2) - s.pos(t1)) @ u_)) < 1e-10
+          and abs(float(u_[0] * m_[1] - u_[1] * m_[0])) < 1e-10)
+    dq = s.add("distance", q1, q2, value=4.0); r = s.solve()
+    check("a distance across the twins: 2 on each side", r["ok"] and close(s.pos(q1)[0], 2.0) and close(s.pos(q2)[0], -2.0))
+    s = Sketch()
+    a_, b_, c_ = s.point(0, 0), s.point(3, 0.2), s.point(1, 2)
+    s.add("horizontal", [a_, b_])
+    an_ = s.add("angle", [a_, b_], [a_, c_], value=45.0)
+    ln_ = s.add("length", [a_, c_], value=2.0)
+    r = s.solve()
+    check("lines given as two points: horizontal, angle 45, length 2", r["ok"] and abs(s.pos(b_)[1] - s.pos(a_)[1]) < 1e-12
+          and abs(s.measure(an_) - 45.0) < 1e-9 and abs(float(np.linalg.norm(s.pos(c_) - s.pos(a_))) - 2.0) < 1e-11, r["dof"])
+    check("... kept in the record", Sketch.from_dict(json.loads(json.dumps(s.to_dict()))).to_dict() == s.to_dict())
+
+    # --- check(loose): what depends on older relations, before the sketch is solved -----------------------
+    s = Sketch()
+    A, B, C, D = s.point(0, 0), s.point(4, 0), s.point(4, 2), s.point(0, 2)
+    la, lb, lc, ld = s.line(A, B), s.line(B, C), s.line(C, D), s.line(D, A)
+    for k_, l_ in (("horizontal", la), ("vertical", lb), ("horizontal", lc), ("vertical", ld)):
+        s.add(k_, l_)
+    pp = s.add("perpendicular", la, lb)
+    s.add("length", la, value=5.0)                  # not reached yet: the sketch is not solved
+    rep0, rep1 = s.check(), s.check(loose=True)
+    check("check() names nothing while a relation does not hold yet", rep0["redundant"] == [] and rep0["conflicting"] == [])
+    check("check(loose) names the repeated relation (square to: both are level / upright)",
+          [e["relation"] for e in rep1["problems"]] == [pp], rep1["problems"])
+
+more_relations()
 
 # --- the core on 3D points: the same rectangle on a tilted plane ------------------------------------
 q, _ = np.linalg.qr(rng.normal(size=(3, 3)))

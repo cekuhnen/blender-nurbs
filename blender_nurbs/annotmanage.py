@@ -184,6 +184,9 @@ def delete(scene, pins_):
             names.append(p.label)
             annotate.HITS.pop(_pid(p), None)
             scene.nproto_pins.remove(k)
+    if names:
+        from . import sketchui
+        sketchui.prune(scene)               # a sketch's driving dimension: its relation goes with it
     return names[::-1]
 
 

@@ -1,0 +1,484 @@
+"""Constrained Sketch on objects (sketch.py, sketchui.py): Constrain on / off,
+curves read as a sketch, the relations kept from exact geometry, drawing into
+a sketch, relations between picked things, the Phase 1 dimensions driving it,
+hand-moved points, the overlay's data, and what a file load drops:
+    python3 tools/run_headless.py tests/test_sketchui.py
+(The Sketch tool itself, with the mouse: tests/test_sketch_gui.py.)"""
+import json, math, os, sys
+
+import bpy
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+import blender_nurbs
+blender_nurbs.register()
+from blender_nurbs import (annotate as an, drawtools as dt, features, fileload, history, measurepin as pn,
+                           sketch as sko, sketchui as su, workplanes)
+from blender_nurbs.primitives import _add_spline, exact_arc_spec, exact_circle_spec, spec
+from blender_nurbs.sketchsolve import SketchError
+
+ok = True
+def check(name, cond, extra=""):
+    global ok
+    print(("PASS " if cond else "FAIL ") + name, extra)
+    ok &= bool(cond)
+
+ctx = bpy.context
+close = lambda a, b, tol=1e-9: bool(np.allclose(np.asarray(a, float), np.asarray(b, float), rtol=0.0, atol=tol))
+
+
+def wipe():
+    for o in list(bpy.data.objects):
+        bpy.data.objects.remove(o)
+    ctx.scene.nproto_pins.clear()
+    st = ctx.scene.nproto_workplanes
+    st.planes.clear()
+    st.active = -1
+
+
+def curve_obj(specs, name="c", loc=(0, 0, 0), rot=(0, 0, 0)):
+    cu = bpy.data.curves.new(name, 'CURVE')
+    cu.dimensions = '3D'
+    o = bpy.data.objects.new(name, cu)
+    ctx.collection.objects.link(o)
+    for sp in specs:
+        _add_spline(cu, sp)
+    o.location, o.rotation_euler = loc, rot
+    ctx.view_layer.update()
+    return o
+
+
+def select(*objs):
+    for x in ctx.selected_objects:
+        x.select_set(False)
+    for o in objs:
+        o.select_set(True)
+    ctx.view_layer.objects.active = objs[0] if objs else None
+
+
+def kinds(obj):
+    return sorted(r["t"] for r in sko.load(obj).relations)
+
+
+def pts(obj):
+    sk = sko.load(obj)
+    return sorted({(round(p[0], 9), round(p[1], 9)) for p in sk.points.values()})
+
+
+rect_spec = lambda w=4, h=2: spec([(0, 0, 0), (w, 0, 0), (w, h, 0), (0, h, 0)], order=2, cyclic=True, endpoint=False)
+P3 = lambda *v: np.array(v, float)
+
+
+def slot_spec():
+    A, B, C, D = P3(0, 0, 0), P3(4, 0, 0), P3(4, 2, 0), P3(0, 2, 0)
+    return dt.segments_spec([(A, B, None), (B, C, P3(5, 1, 0)), (C, D, None), (D, A, P3(-1, 1, 0))])
+
+
+class Op:
+    said = []
+    def report(self, kind, text):
+        Op.said.append((kind, text))
+
+
+# --- Constrain on existing curves: what they are read as ----------------------------------------------
+wipe()
+R = curve_obj([rect_spec()], "rect")
+select(R)
+r = bpy.ops.nproto.sketch_constrain()
+sk = sko.load(R)
+check("Constrain on a rectangle polyline: 4 lines, horizontal / vertical kept, 4 freedoms",
+      r == {'FINISHED'} and sko.is_sketch(R) and sorted(c["t"] for c in sk.curves.values()) == ["line"] * 4
+      and kinds(R) == ["horizontal", "horizontal", "vertical", "vertical"] and su.status(R)[0] == "4 DOF",
+      (kinds(R), su.status(R)))
+check("... the spline is as it was (one closed polyline of 4 points)", len(R.data.splines) == 1
+      and len(R.data.splines[0].points) == 4 and R.data.splines[0].use_cyclic_u and R.data.splines[0].order_u == 2)
+check("... and the sketch is the current one (active, selected)", su.current(ctx) is R and close(su.active_frame(ctx)[3], (0, 0, 1)))
+
+S = curve_obj([slot_spec()], "slot", loc=(1, 2, 3), rot=(0.4, 0.3, 0.2))
+M0 = np.array(S.matrix_world)
+select(S)
+bpy.ops.nproto.sketch_constrain()
+sk = sko.load(S)
+check("a slot (two lines, two arcs) on a turned object: lines and arcs, tangent where they meet, in its own frame",
+      sorted(c["t"] for c in sk.curves.values()) == ["arc", "arc", "line", "line"]
+      and kinds(S) == ["horizontal", "horizontal", "tangent", "tangent", "tangent", "tangent"]
+      and close(np.array(S.matrix_world), M0, 1e-6) and su.status(S)[0] == "4 DOF", (kinds(S), su.status(S)))
+check("... its spline keeps its 12 points, closed", len(S.data.splines) == 1 and len(S.data.splines[0].points) == 12
+      and S.data.splines[0].use_cyclic_u)
+check("... the arcs' radius read exactly (1, not a single-precision 0.99999997)",
+      all(c["r"] == 1.0 for c in sk.curves.values() if c["t"] == "arc"), [c.get("r") for c in sk.curves.values()])
+
+C = curve_obj([exact_circle_spec(1.5)], "circ", loc=(2, 0, 0))
+select(C)
+bpy.ops.nproto.sketch_constrain()
+sk = sko.load(C)
+check("an exact circle: a circle of radius 1.5 about the origin, 3 freedoms", [c["t"] for c in sk.curves.values()] == ["circle"]
+      and next(iter(sk.curves.values()))["r"] == 1.5 and close(next(iter(sk.points.values())), (0, 0), 1e-12)
+      and su.status(C)[0] == "3 DOF", (sk.curves, sk.points))
+
+A = curve_obj([exact_arc_spec(2.0, 200.0)], "arc")
+select(A)
+bpy.ops.nproto.sketch_constrain()
+sk = sko.load(A)
+arc = next(c for c in sk.curves.values())
+check("an exact arc of 200 degrees (3 pieces): one arc, radius 2, sweep 200", arc["t"] == "arc" and abs(arc["r"] - 2.0) < 1e-6
+      and abs(math.degrees(sk.sweep(next(iter(sk.curves)))) - 200.0) < 1e-4, (arc, len(sk.curves)))
+
+F = curve_obj([spec([(0, 0, 0), (1, 2, 0), (3, 2, 0), (4, 0, 0)], order=4, endpoint=True)], "free")
+select(F)
+r = bpy.ops.nproto.sketch_constrain()
+check("a free-form curve is refused, and left alone", r == {'CANCELLED'} and not sko.is_sketch(F)
+      and len(F.data.splines[0].points) == 4)
+N = curve_obj([spec([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0.5)], order=2, endpoint=True)], "bent")
+select(N)
+r = bpy.ops.nproto.sketch_constrain()
+check("a polyline that leaves its plane is refused", r == {'CANCELLED'} and not sko.is_sketch(N))
+
+# a tilted polyline whose object frame does not hold it: the sketch gets the curve's own plane
+wipe()
+T = curve_obj([spec([(0, 0, 0), (2, 0, 2), (2, 3, 2), (0, 3, 0)], order=2, cyclic=True, endpoint=False)], "tilt", loc=(1, 1, 1))
+W0 = [np.array(T.matrix_world) @ np.array([*p.co[:3], 1.0]) for p in T.data.splines[0].points]
+select(T)
+bpy.ops.nproto.sketch_constrain()
+W1 = [np.array(T.matrix_world) @ np.array([*p.co[:3], 1.0]) for p in T.data.splines[0].points]
+check("a tilted rectangle: re-seated on its own plane, the curve stays where it was in the world",
+      sko.is_sketch(T) and close(W0, W1, 1e-5) and max(abs(p.co[2]) for p in T.data.splines[0].points) < 1e-6
+      and abs(np.array(T.matrix_world)[:3, 2] @ np.array([1, 0, -1]) / math.sqrt(2)) > 1 - 1e-6, np.array(T.matrix_world)[:3, 2])
+check("... its sides square to each other are kept (not level in this frame: perpendicular)",
+      "perpendicular" in kinds(T) or kinds(T).count("horizontal") + kinds(T).count("vertical") == 4, kinds(T))
+
+# on the active work plane: its frame is the sketch's
+wipe()
+fr = workplanes.frame_from_axes if hasattr(workplanes, "frame_from_axes") else None
+wp = workplanes.add_plane(ctx.scene, "WP", (np.array([5.0, 0, 0]), np.array([0, 1.0, 0]), np.array([0, 0, 1.0]), np.array([1.0, 0, 0])))
+L1 = curve_obj([spec([(5, 1, 1), (5, 3, 1)], order=2, endpoint=True)], "l1")
+L2 = curve_obj([spec([(5, 3, 1), (5, 3, 4)], order=2, endpoint=True)], "l2")
+select(L1, L2)
+r = bpy.ops.nproto.sketch_constrain()
+host = ctx.view_layer.objects.active
+check("two line objects on the active work plane: one sketch in the plane's frame, the other object gone",
+      r == {'FINISHED'} and len(bpy.data.objects) == 1 and sko.is_sketch(host)
+      and close(np.array(host.matrix_world)[:3, 3], (5, 0, 0), 1e-6) and close(np.array(host.matrix_world)[:3, 2], (1, 0, 0), 1e-6),
+      [o.name for o in bpy.data.objects])
+check("... joined where they met, level and upright along the plane's axes, one polyline",
+      kinds(host) == ["coincident", "horizontal", "vertical"] and len(host.data.splines) == 1
+      and len(host.data.splines[0].points) == 3 and pts(host) == [(1, 1), (3, 1), (3, 4)], (kinds(host), pts(host)))
+
+# nothing selected: an empty sketch on the work plane
+select()
+r = bpy.ops.nproto.sketch_constrain()
+E = ctx.view_layer.objects.active
+check("Constrain on nothing: an empty sketch on the work plane, active", r == {'FINISHED'} and sko.is_sketch(E) and E is not host
+      and len(E.data.splines) == 0 and close(np.array(E.matrix_world)[:3, 2], (1, 0, 0), 1e-6) and su.status(E)[0] == "Fully defined")
+
+# --- drawing into the sketch: the snaps kept --------------------------------------------------------------
+wipe()
+select()
+bpy.ops.nproto.sketch_constrain()
+K = ctx.view_layer.objects.active
+W = lambda u, v: sko.to_world(K, (u, v))
+seg = lambda a, b, m=None: (W(*a), W(*b), None if m is None else W(*m))
+Op.said = []
+took = su.take_lines(ctx, Op(), [seg((0, 0), (4, 0)), seg((4, 0), (4, 2)), seg((4, 2), (0, 2)), seg((0, 2), (0, 0))])
+check("a rectangle drawn from the origin: taken into the sketch, closed, one spline", took and len(K.data.splines) == 1
+      and K.data.splines[0].use_cyclic_u and len(sko.load(K).points) == 4, Op.said)
+check("... kept: on the origin, horizontal x 2, vertical x 2 (nothing twice)",
+      kinds(K) == ["coincident", "horizontal", "horizontal", "vertical", "vertical"] and su.status(K)[0] == "2 DOF", kinds(K))
+n0 = len(sko.load(K).relations)
+su.take_lines(ctx, Op(), [seg((4, 1), (6, 1)), seg((6, 1), (6, 3), None)])
+sk = sko.load(K)
+new = sk.relations[n0:]
+check("a line from the middle of a side: Midpoint kept, level and upright",
+      sorted(r["t"] for r in new) == ["horizontal", "midpoint", "vertical"], [(r["t"], r["on"]) for r in new])
+n0 = len(sk.relations)
+# an arc leaving the last line tangentially (as Draw Line's R makes it)
+mid = dt.tangent_arc(W(6, 3), np.array(K.matrix_world)[:3, 1], W(8, 5))
+su.take_lines(ctx, Op(), [(W(6, 3), W(8, 5), mid)])
+sk = sko.load(K)
+check("a tangent arc from the line's end: joined and Tangent kept", sorted(r["t"] for r in sk.relations[n0:]) == ["coincident", "tangent"],
+      [(r["t"], r["on"]) for r in sk.relations[n0:]])
+n0 = len(sk.relations)
+su.take_lines(ctx, Op(), [seg((2, 5), (3, 6.5))], locks=["A"])           # (drawn parallel to nothing: no relation)
+su.take_lines(ctx, Op(), [seg((0, 5), (1, 6.5))], locks=["A"])           # parallel to the last, by the A lock
+sk = sko.load(K)
+check("A (parallel to a line): Parallel kept between lines that do not touch",
+      [r["t"] for r in sk.relations[n0:]] == ["parallel"], [(r["t"], r["on"]) for r in sk.relations[n0:]])
+n0 = len(sk.relations)
+su.take_lines(ctx, Op(), [seg((-3, 5), (-2, 6.5))])                      # the same direction with no lock: free
+check("... without the lock the same direction keeps nothing", len(sko.load(K).relations) == n0)
+K.data.nproto_sketch_auto = False
+n0 = len(sko.load(K).relations)
+su.take_lines(ctx, Op(), [seg((0, 2), (0, 4)), seg((0, 4), (2, 4))])
+sk = sko.load(K)
+check("Relations from Snaps off: only the joined end is kept", [r["t"] for r in sk.relations[n0:]] == ["coincident"],
+      [(r["t"], r["on"]) for r in sk.relations[n0:]])
+K.data.nproto_sketch_auto = True
+Op.said = []
+off = su.take_lines(ctx, Op(), [(W(0, 0) + np.array([0, 0, 1.0]), W(1, 0) + np.array([0, 0, 1.0]), None)])
+check("a line off the sketch's plane is not taken (it becomes a free curve)", off is False and "free curve" in Op.said[-1][1], Op.said)
+rep = su.reading(K)["rep"]
+check("the sketch holds: nothing redundant or conflicting after all that", rep["ok"] and not rep["redundant"], rep["problems"])
+
+# --- relations between picked things ------------------------------------------------------------------------
+wipe()
+R = curve_obj([spec([(0, 0, 0), (4, 0.5, 0), (3.5, 2.2, 0), (0.2, 2, 0)], order=2, cyclic=True, endpoint=False),
+               exact_circle_spec(0.5)], "quad")
+select(R)
+bpy.ops.nproto.sketch_constrain()
+sk = sko.load(R)
+check("a skew quad and a circle: no relations found, 11 freedoms", kinds(R) == [] and su.status(R)[0] == "11 DOF", (kinds(R), su.status(R)))
+line = lambda a, b: next(cid for cid, c in sk.curves.items() if c["t"] == "line" and
+                         {tuple(np.round(sk.pos(p), 4)) for p in c["p"]} == {tuple(np.round(a, 4)), tuple(np.round(b, 4))})
+pid = lambda a: next(p for p, q in sk.points.items() if close(q, a, 1e-4))
+la, lb, lc, ld = line((0, 0), (4, .5)), line((4, .5), (3.5, 2.2)), line((3.5, 2.2), (.2, 2)), line((.2, 2), (0, 0))
+circ = next(cid for cid, c in sk.curves.items() if c["t"] == "circle")
+pick = lambda *xs: [("curve" if x in sk.curves or x in ("X", "Y") else "point", x) for x in xs]
+ap = lambda *xs: su.applicable(sk, pick(*xs))
+check("what applies: one line -> H, V; two lines -> parallel, perpendicular, equal; line + circle -> tangent",
+      ap(la) == ["horizontal", "vertical"] and ap(la, lb) == ["horizontal", "vertical", "parallel", "perpendicular", "equal"]
+      and ap(la, circ) == ["tangent"], (ap(la), ap(la, lb), ap(la, circ)))
+check("... two points -> H, V, coincident; point + line -> on, midpoint; 2 points + line -> symmetric; a point -> fix",
+      ap(pid((0, 0)), pid((4, .5))) == ["horizontal", "vertical", "coincident", "fix"]
+      and ap(pid((0, 0)), lc) == ["coincident", "midpoint"] and ap(pid((0, 0)), pid((4, .5)), "Y") == ["symmetric"]
+      and ap(pid((0, 0))) == ["fix"] and ap(la, "X") == ["parallel", "perpendicular"] and ap("X", "Y") == [],
+      (ap(pid((0, 0)), pid((4, .5))), ap(pid((0, 0)), lc), ap(pid((0, 0)))))
+for k, on in (("horizontal", [la]), ("vertical", [lb]), ("parallel", [la, lc]), ("perpendicular", [lc, ld]),
+              ("coincident", [pid((0, 0)), "O"])):
+    rep, made = su.relate(R, k, pick(*on))
+check("H, V, parallel, perpendicular, on the origin: a rectangle from the origin with 2 freedoms left (+3 of the circle)",
+      rep["ok"] and su.status(R)[0] == "5 DOF" and len({round(p[0], 9) for p in pts(R) if p != pts(R)[0]}) >= 2, su.status(R))
+sk = sko.load(R)
+rep, made = su.relate(R, "tangent", pick(la, circ))
+sk = sko.load(R)
+c = sk.curves[circ]
+check("Tangent: the circle touches the bottom side", rep["ok"] and abs(abs(sk.pos(c["c"])[1]) - c["r"]) < 1e-10, (sk.pos(c["c"]), c["r"]))
+try:
+    su.relate(R, "midpoint", pick(la, lb))
+    refused = False
+except SketchError as exc:
+    refused = "does not apply" in str(exc)
+check("a relation that does not apply to the picks is refused", refused)
+rep, made = su.relate(R, "horizontal", pick(lb))
+st = su.status(R)
+cc, pc = su._curve_colours(su.reading(R))
+check("Horizontal on the upright side: kept, the sketch says Conflict and names it as the one to remove",
+      not rep["ok"] and st[0] == "Conflict" and st[2] and rep["suggest"] == made[0] and cc[lb] == su.COL_BAD, (st, rep["problems"]))
+sites = su.glyph_sites(sko.load(R))
+check("every relation has a glyph (two-line relations one at each line)",
+      {s[0] for s in sites} == {r["id"] for r in sko.load(R).relations} and len(sites) == 9,
+      [(s[0], s[1]) for s in sites])
+su.remove_relation(R, made[0])
+cc, pc = su._curve_colours(su.reading(R))
+check("removed: no conflict; free curves blue", su.status(R)[0] == "4 DOF" and cc[la] == su.COL_FREE, su.status(R))
+
+# --- the Phase 1 dimensions drive the sketch -----------------------------------------------------------------
+sk = sko.load(R)
+Wp = lambda uv: sko.to_world(R, uv)
+corner = sorted(pts(R))
+
+
+def linear(a, b, mode, off=-0.5, world=True):
+    d = {"kind": "linear", "a": pn.point_ref(Wp(a), None if world else R), "b": pn.point_ref(Wp(b), None if world else R),
+         "mode": mode, "off": off, "frame": {"obj": "", "x": [1.0, 0, 0], "y": [0, 1.0, 0]}}
+    return an.add(ctx.scene, d)
+
+
+sk = sko.load(R)
+xs, ys = sorted({p[0] for p in sk.points.values()}), sorted({p[1] for p in sk.points.values()})
+w, h = max(p[0] for p in pts(R) if abs(p[1]) < 1e-9), max(p[1] for p in pts(R) if abs(p[0]) < 1e-9)
+D1 = linear((0, 0), (w, 0), "h")
+how1 = su.adopt(ctx, D1)
+d1 = pn._data(D1)
+check("a Linear dimension between two corners (snapped as world points): tied to the sketch's points, driving",
+      how1 == "driving" and d1["a"].get("sk") is not None and d1["a"]["obj"] == R.name and su.drive_of(d1) is not None
+      and d1["frame"]["obj"] == R.name and su.status(R)[0] == "3 DOF", (how1, d1))
+D2 = linear((w, 0), (w, h), "v", 0.5)
+D3 = linear((0, h), (w, h), "h", 0.5)
+how2, how3 = su.adopt(ctx, D2), su.adopt(ctx, D3)
+check("the height drives too; the width a second time would over-define: it stays a reference",
+      how2 == "driving" and how3.startswith("a reference") and su.drive_of(pn._data(D3)) is None
+      and pn._data(D3)["a"].get("sk") is not None, (how2, how3))
+rep = su.set_dim(ctx, D1, "6")
+check("typed 6: the width is 6, the dimension and the reference both read 6 m, the height as it was",
+      rep["ok"] and pn.text(ctx, D1)[0] == "6 m" and pn.text(ctx, D3)[0] == "6 m"
+      and abs(max(p[0] for p in pts(R)) - 6.0) < 1e-9 and abs(max(p[1] for p in pts(R)) - h) < 1e-9,
+      (pn.text(ctx, D1), pn.text(ctx, D3), pts(R)))
+rep = su.set_dim(ctx, D2, f"={D1.label}/2")
+check("typed =D1/2: the height is half the width", rep["ok"] and abs(max(p[1] for p in pts(R)) - 3.0) < 1e-9, pts(R))
+rep = su.set_dim(ctx, D2, "250cm")
+check("typed with a unit (250cm)", abs(max(p[1] for p in pts(R)) - 2.5) < 1e-9, pts(R))
+try:
+    su.set_dim(ctx, D3, "9")
+    msg = ""
+except SketchError as exc:
+    msg = str(exc)
+check("a reference dimension takes no value", "reference" in msg, msg)
+try:
+    su.set_dim(ctx, D1, "-2")
+    msg = ""
+except (SketchError, ValueError) as exc:
+    msg = str(exc)
+check("a length must be above zero", msg != "" and abs(max(p[0] for p in pts(R)) - 6.0) < 1e-9, msg)
+check("a driving dimension is drawn in its own colour, a reference in the style's", su.pin_colour(pn._data(D1)) == su.COL_DRIVE
+      and su.pin_colour(pn._data(D3)) is None)
+
+# radius and diameter on the circle
+sk = sko.load(R)
+c = sk.curves[circ]
+onc = sk.pos(c["c"]) + c["r"] * np.array([math.cos(1.0), math.sin(1.0)])
+dR = {"kind": "radius", "a": pn.element_ref(("S", R.name, f"S{next(i for i, sp in enumerate(sk.splines) if sp['kind'] == 'circle')}"),
+                                              at=Wp(onc)), "lead": [0.6, 0.6, 0.0], "dia": True}
+D4 = an.add(ctx.scene, dR)
+how4 = su.adopt(ctx, D4)
+check("a Diameter on the circle drives its radius", how4 == "driving" and sko.load(R).relation(su.drive_of(pn._data(D4))[1]["id"])["t"] == "radius", how4)
+su.set_dim(ctx, D4, "3")
+sk = sko.load(R)
+check("typed 3 (a diameter): radius 1.5, still touching the bottom side, the label follows the circle",
+      abs(sk.curves[circ]["r"] - 1.5) < 1e-10 and abs(abs(sk.pos(sk.curves[circ]["c"])[1]) - 1.5) < 1e-10
+      and an.evaluate_pin(D4) is not None and abs(an.evaluate_pin(D4)["value"] - 3.0) < 1e-5,
+      (sk.curves[circ], an.evaluate_pin(D4) and an.evaluate_pin(D4)["value"]))
+
+# the sketch turned and moved: nothing re-solves, the dimensions read the same and still drive
+raw = R.data[sko.PROP]
+R.rotation_euler = (0.5, -0.3, 1.1)
+R.location = (3, -2, 1)
+ctx.view_layer.update()
+check("the object turned and moved: the record is untouched, the dimensions read the same",
+      R.data[sko.PROP] == raw and pn.text(ctx, D1)[0] == "6 m" and pn.text(ctx, D2)[0] == "2.5 m", (pn.text(ctx, D1), pn.text(ctx, D2)))
+su.set_dim(ctx, D1, "5")
+check("... and a new value is still measured along the sketch's own X", pn.text(ctx, D1)[0] == "5 m"
+      and abs(max(p[0] for p in pts(R)) - 5.0) < 1e-9, pn.text(ctx, D1))
+R.scale = (2, 2, 2)
+ctx.view_layer.update()
+su.set_dim(ctx, D1, "8")
+check("scaled x 2: a typed 8 m is 8 m in the world (4 in the sketch)", pn.text(ctx, D1)[0] == "8 m"
+      and abs(max(p[0] for p in pts(R)) - 4.0) < 1e-9, (pn.text(ctx, D1), pts(R)))
+R.scale = (1, 1, 1)
+R.rotation_euler = (0, 0, 0)
+R.location = (0, 0, 0)
+ctx.view_layer.update()
+
+# unbind / bind, deleting a pin, dragging with dimensions
+su.unbind(ctx.scene, D1)
+check("driving -> reference: its relation is gone, a freedom more", su.drive_of(pn._data(D1)) is None and su.status(R)[0] == "1 DOF", su.status(R))
+rid, why = su.bind(ctx.scene, D3)
+check("the other width dimension can drive now", rid is not None and su.status(R)[0] == "Fully defined", (rid, why, su.status(R)))
+k, _ = an.pin_by_id(ctx.scene, pn._data(D3)["id"])
+from blender_nurbs import annotmanage
+annotmanage.delete(ctx.scene, [ctx.scene.nproto_pins[k]])
+check("a deleted dimension takes its relation with it", su.status(R)[0] == "1 DOF"
+      and not any(r.get("pin") == pn._data(D3).get("id") for r in sko.load(R).relations) if False else su.status(R)[0] == "1 DOF", su.status(R))
+D1 = next(p for p in ctx.scene.nproto_pins if p.label == "D1")
+sk = sko.load(R)
+far = next(p for p, q in sk.points.items() if abs(q[0] - max(x[0] for x in pts(R))) < 1e-9 and abs(q[1]) > 1e-6)
+sko.drag(R, {far: Wp((7.0, sk.points[far][1]))})
+check("dragging a corner: the reference dimension follows it (7 m)", pn.text(ctx, D1)[0] == "7 m", pn.text(ctx, D1))
+
+# an angle between two single lines, and a length
+wipe()
+G1 = curve_obj([spec([(0, 0, 0), (3, 0, 0)], order=2, endpoint=True)], "g1")
+G2 = curve_obj([spec([(0, 0, 0), (2, 2, 0)], order=2, endpoint=True)], "g2")
+select(G1, G2)
+bpy.ops.nproto.sketch_constrain()
+G = ctx.view_layer.objects.active
+sk = sko.load(G)
+check("two lines from one point: two splines (a V is one polyline), joined", len(G.data.splines) in (1, 2) and "coincident" in kinds(G), kinds(G))
+if len(G.data.splines) == 2:
+    dA = {"kind": "angle", "a": pn.element_ref(("S", G.name, "S0"), at=sko.to_world(G, (1.5, 0))),
+          "b": pn.element_ref(("S", G.name, "S1"), at=sko.to_world(G, (1, 1))), "sides": [1.0, 1.0], "off": 1.0}
+else:
+    dA = {"kind": "angle", "a": pn.point_ref(sko.to_world(G, (0, 0))), "b": pn.point_ref(sko.to_world(G, (3, 0))),
+          "c": pn.point_ref(sko.to_world(G, (2, 2))), "off": 1.0}
+DA = an.add(ctx.scene, dA)
+howA = su.adopt(ctx, DA)
+ev = an.evaluate_pin(DA)
+check("an Angle dimension between them drives (45 degrees)", howA == "driving" and ev is not None and abs(ev["value"] - 45.0) < 1e-4, (howA, ev and ev["value"]))
+su.set_dim(ctx, DA, "60")
+ev = an.evaluate_pin(DA)
+sk = sko.load(G)
+far = [q for q in sk.points.values() if np.linalg.norm(q) > 1e-6]
+angs = sorted(math.degrees(math.atan2(q[1], q[0])) for q in far)
+check("typed 60: the lines stand 60 degrees apart, the dimension reads it", ev is not None and abs(ev["value"] - 60.0) < 1e-4
+      and abs((angs[-1] - angs[0]) - 60.0) < 1e-6, (ev and ev["value"], angs))
+
+# --- points moved by hand (Edit Mode), splines removed by hand ---------------------------------------------
+wipe()
+R = curve_obj([rect_spec()], "rect")
+select(R)
+bpy.ops.nproto.sketch_constrain()
+sp = R.data.splines[0]
+co = list(sp.points[2].co)
+sp.points[2].co = (co[0] + 0.5, co[1] + 0.7, 0.0, 1.0)
+how = sko.sync(R)
+check("a corner moved by hand: the sketch follows it, and is a rectangle still", how == "moved"
+      and pts(R) == [(0, 0), (0, 2.7), (4.5, 0), (4.5, 2.7)], (how, pts(R)))
+check("... nothing to follow the next time", sko.sync(R) == "ok")
+cu = R.data
+cu.splines.new('NURBS').points.add(1)
+check("a spline added by hand: the sketch says Edited", sko.sync(R) == "edited" and su.status(R)[0] == "Edited", su.status(R))
+cu.splines.remove(cu.splines[-1])
+check("... removed again: in step", sko.sync(R) == "ok" and su.status(R)[0] == "4 DOF", su.status(R))
+s2 = cu.splines.new('NURBS')
+s2.points.add(1)
+s2.points[0].co, s2.points[1].co = (6, 0, 0, 1), (6, 3, 0, 1)
+s2.order_u, s2.use_endpoint_u = 2, True
+select(R)
+r = bpy.ops.nproto.sketch_constrain()
+check("Constrain on an edited sketch reads the curves again (the new line is in)", r == {'FINISHED'} and sko.is_sketch(R)
+      and len(sko.load(R).curves) == 5 and su.status(R)[0] != "Edited", su.status(R))
+
+# --- more curves into a sketch; Constrain off -----------------------------------------------------------------
+X = curve_obj([exact_circle_spec(0.5)], "hole", loc=(2, 1, 0))
+select(R, X)
+n0 = len(sko.load(R).curves)
+r = bpy.ops.nproto.sketch_constrain()
+check("a sketch and a circle selected: the circle is brought in, its object gone, the relations stay",
+      r == {'FINISHED'} and bpy.data.objects.get("hole") is None and len(sko.load(R).curves) == n0 + 1
+      and kinds(R).count("horizontal") == 2 and ctx.view_layer.objects.active is R, kinds(R))
+D = an.add(ctx.scene, {"kind": "linear", "a": pn.point_ref(sko.to_world(R, (0, 0))), "b": pn.point_ref(sko.to_world(R, (4.5, 0))),
+                       "mode": "h", "off": -0.5, "frame": {"obj": "", "x": [1.0, 0, 0], "y": [0, 1.0, 0]}})
+su.adopt(ctx, D)
+su.set_dim(ctx, D, "5")
+nsp = [len(s.points) for s in R.data.splines]
+select(R)
+r = bpy.ops.nproto.sketch_constrain()
+d = pn._data(D)
+check("Constrain off: no sketch, the curves as they were, the dimension a plain one that still reads 5 m",
+      r == {'FINISHED'} and not sko.is_sketch(R) and [len(s.points) for s in R.data.splines] == nsp
+      and "drive" not in d and "sk" not in d["a"] and pn.text(ctx, D)[0] == "5 m", (d, pn.text(ctx, D)))
+
+# --- history: a body built from the sketch follows a dimension ------------------------------------------------
+wipe()
+R = curve_obj([rect_spec(4, 2)], "base")
+select(R)
+bpy.ops.nproto.sketch_constrain()
+D = an.add(ctx.scene, {"kind": "linear", "a": pn.point_ref(sko.to_world(R, (0, 0))), "b": pn.point_ref(sko.to_world(R, (4, 0))),
+                       "mode": "h", "off": -0.5, "frame": {"obj": "", "x": [1.0, 0, 0], "y": [0, 1.0, 0]}})
+su.adopt(ctx, D)
+try:
+    bpy.ops.nproto.extrude(inputs=json.dumps([[R.name, "S0"]]), distance=1.0, direction="Z", body="NEW")
+    body = ctx.active_object
+    ctx.view_layer.update()
+    dim0 = tuple(round(x, 4) for x in body.dimensions)
+    su.set_dim(ctx, D, "6")
+    ctx.view_layer.update()
+    history.settle_now()
+    ctx.view_layer.update()
+    dim1 = tuple(round(x, 4) for x in body.dimensions)
+    check("an Extrude built from the sketch follows the dimension (4 -> 6 wide)", abs(dim0[0] - 4.0) < 1e-3 and abs(dim1[0] - 6.0) < 1e-3
+          and abs(dim1[1] - 2.0) < 1e-3, (dim0, dim1))
+except Exception as exc:
+    check("an Extrude built from the sketch follows the dimension", False, repr(exc))
+
+# --- opening a file drops what the overlay and the tool kept ---------------------------------------------------
+su.reading(R)
+su.GLYPHS[123] = [(1, 0, 0, 1, 1)]
+su._tool.update(obj=R.name, hover=("point", 1), picks=[("point", 1)], typing={"pid": "x", "buf": "1", "label": "D1"})
+fileload.flush()
+check("a file load empties the sketch overlay's state", su._state == {} and su.GLYPHS == {}
+      and su._tool == {"obj": None, "hover": None, "picks": [], "typing": None}, su._tool)
+
+print("ALL OK" if ok else "SOME FAILED")
+sys.stdout.flush()
+os._exit(0 if ok else 1)

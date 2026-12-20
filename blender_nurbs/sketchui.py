@@ -1,0 +1,1512 @@
+"""Constrained Sketch in the 3D view (docs/SKETCH_SOLVER.md; the solver is
+sketchsolve.py, the sketch on a curve object sketch.py).
+
+Constrain turns the selected planar curves into one sketch -- or starts an
+empty one on the active work plane -- and Constrain again switches it off:
+the curves stay, the relations go. Free sketching stays the default.
+
+While a sketch is the active, selected object:
+  * the drawing tools draw on its plane, and Draw Line draws into it, keeping
+    the relations its snaps made (Relations from Snaps on the sketch);
+  * it shows its origin and X / Y axes, a glyph next to each relation, and its
+    state by colour: free curves blue, fully defined ones dark, what
+    conflicts red with the relation to remove marked;
+  * the header shows the freedoms still open;
+  * the Phase 1 dimensions (annotate.py: Linear, Radius, Angle, Length)
+    placed on it drive it. One that would over-define it stays a reference.
+
+The Sketch tool (nproto.sketch_edit) drags points and curves, adds relations
+between picked things, removes a relation by a click on its glyph, and takes
+a typed value on a click on a driving dimension (Ctrl-click: reference).
+
+Module state: the overlay's reading of each sketch (_state), the glyphs on
+screen (GLYPHS) and the running tool's hover / picks (_tool); fileload.py
+empties them when a file is opened."""
+
+import json
+import math
+
+import bpy
+import numpy as np
+
+from . import sketch as sko
+from .sketchsolve import DIMENSIONS, SketchError
+
+COL_FREE = (0.30, 0.62, 1.0, 1.0)
+COL_FIXED = (0.03, 0.03, 0.03, 1.0)
+COL_BAD = (1.0, 0.25, 0.2, 1.0)
+COL_WARN = (1.0, 0.6, 0.15, 1.0)
+COL_HOT = (1.0, 0.9, 0.3, 1.0)
+COL_PICK = (1.0, 0.5, 0.1, 1.0)
+COL_DRIVE = (0.96, 0.96, 0.96, 1.0)
+COL_X = (1.0, 0.2, 0.32, 0.85)
+COL_Y = (0.55, 0.86, 0.0, 0.85)
+GLYPH_BG = (0.10, 0.10, 0.10, 0.88)
+GLYPH_FG = (0.92, 0.92, 0.92, 1.0)
+POINT_PX, CURVE_PX = 10.0, 7.0
+FIND_TOL = 1e-4             # of the sketch's size: a dimension's anchor on a sketch point / curve
+
+LABELS = {"coincident": "\u25cf", "on": "on", "horizontal": "H", "vertical": "V", "parallel": "//",
+          "perpendicular": "\u22a5", "tangent": "T", "midpoint": "M", "equal": "=", "fix": "Fix",
+          "symmetric": "Sym"}
+NAMES = {"coincident": "Coincident", "on": "On Curve", "horizontal": "Horizontal", "vertical": "Vertical",
+         "parallel": "Parallel", "perpendicular": "Perpendicular", "tangent": "Tangent", "midpoint": "Midpoint",
+         "equal": "Equal", "fix": "Fix", "symmetric": "Symmetric", "distance": "Distance", "length": "Length",
+         "angle": "Angle", "radius": "Radius"}
+KEYS = {"H": "horizontal", "V": "vertical", "C": "coincident", "P": "parallel", "N": "perpendicular",
+        "T": "tangent", "E": "equal", "M": "midpoint", "F": "fix", "S": "symmetric"}
+
+_state = {}                 # object name -> {"raw", "sk", "rep", "lines"}: the overlay's reading of a sketch
+GLYPHS = {}                 # region pointer -> [(relation id, x0, y0, x1, y1)]
+_tool = {"obj": None, "hover": None, "picks": [], "typing": None}
+
+
+# --------------------------------------------------------------------------
+# Which sketch, and its state
+# --------------------------------------------------------------------------
+
+def current(context):
+    """The sketch being worked on: the active object, selected, in Object
+    Mode, with Constrain on. None otherwise."""
+    if getattr(context, "mode", 'OBJECT') != 'OBJECT':
+        return None
+    try:
+        obj = context.view_layer.objects.active
+    except AttributeError:
+        return None
+    if obj is None or not sko.is_sketch(obj):
+        return None
+    try:
+        return obj if obj.select_get() else None
+    except RuntimeError:
+        return None
+
+
+def frame(obj):
+    """(O, x, y, n) of the sketch's plane in the world, unit axes."""
+    M = sko.matrix(obj)
+    ax = M[:3, :3] / np.maximum(np.linalg.norm(M[:3, :3], axis=0), 1e-300)
+    return M[:3, 3].copy(), ax[:, 0].copy(), ax[:, 1].copy(), ax[:, 2].copy()
+
+
+def active_frame(context):
+    """The current sketch's plane as a work plane frame, or None."""
+    obj = current(context)
+    return None if obj is None else frame(obj)
+
+
+def reading(obj):
+    """{"sk", "rep" (the solver's report, None when it can't be read),
+    "lines": curve id -> (k, 2) points, "step": do the splines still fit}."""
+    raw = obj.data.get(sko.PROP)
+    shape = tuple((len(s.points), s.order_u, bool(s.use_cyclic_u)) for s in obj.data.splines)
+    e = _state.get(obj.name)
+    if e is None or e["raw"] != raw or e["shape"] != shape:
+        e = {"raw": raw, "shape": shape, "sk": None, "rep": None, "lines": {}, "step": True, "error": ""}
+        try:
+            sk = sko.load(obj)
+            e["sk"] = sk
+            e["lines"] = {cid: sko.polyline(sk, cid) for cid in sk.curves}
+            e["step"] = sko.in_step(obj, sk) or not sk.curves
+            e["rep"] = sk.check()
+        except Exception as exc:
+            e["error"] = str(exc)
+        _state[obj.name] = e
+    return e
+
+
+def status(obj):
+    """(text, icon, alert) for the header and the panel."""
+    e = reading(obj)
+    rep = e["rep"]
+    if not e["step"]:
+        return "Edited", 'ERROR', True
+    if rep is None:
+        return "Sketch", 'ERROR', True
+    if rep["conflicting"] or rep["unsolved"]:
+        return "Conflict", 'ERROR', True
+    extra = f" · {len(rep['redundant'])} redundant" if rep["redundant"] else ""
+    if rep["dof"] == 0:
+        return "Fully defined" + extra, 'CHECKMARK', False
+    return f"{rep['dof']} DOF" + extra, 'CON_KINEMATIC', False
+
+
+def _redraw():
+    for win in bpy.context.window_manager.windows:
+        for area in win.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
+
+# --------------------------------------------------------------------------
+# Constrain on / off
+# --------------------------------------------------------------------------
+
+def _plain_curves(objs):
+    return [o for o in objs if o.type == 'CURVE' and not sko.is_sketch(o)]
+
+
+def constrain_on(context, objs, active):
+    """Turn curve objects into one sketch on `active`. Returns (object,
+    report, kept relations). Raises SketchError with the reason it can't."""
+    from . import features, workplanes
+    for o in objs:
+        if features.history_inputs(o):
+            raise SketchError(f"{o.name} is built from other objects (its history): constrain the curves it is built from")
+        if o is not active and features.users_of(o):
+            raise SketchError(f"{o.name} is used by {features.users_of(o)[0].name}: constrain it on its own")
+        if o is not active and o.data.users > 1:
+            raise SketchError(f"{o.name} shares its curve with another object")
+    if active.data.users > 1:
+        raise SketchError(f"{active.name} shares its curve with another object: make it single-user first")
+    rep, kept = sko.constrain(objs, active, workplanes.active_frame(context.scene))
+    features.clear_history(active)                       # a circle's radius is the sketch's now
+    for o in objs:
+        if o is not active:
+            bpy.data.objects.remove(o, do_unlink=True)
+    return active, rep, kept
+
+
+def new_sketch(context):
+    """An empty sketch on the active work plane (the world's XY plane with the World active)."""
+    from . import workplanes
+    from .sketchsolve import Sketch
+    wf = workplanes.active_frame(context.scene)
+    F = np.eye(4)
+    if wf is not None:
+        F[:3, 0], F[:3, 1], F[:3, 2], F[:3, 3] = wf[1], wf[2], wf[3], wf[0]
+    obj = sko.new_object(context, "Sketch", Sketch(), F)
+    obj.data["nproto_sketch_n"] = [0.0, 0.0, 1.0]
+    for o in context.selected_objects:
+        o.select_set(False)
+    obj.select_set(True)
+    context.view_layer.objects.active = obj
+    return obj
+
+
+class NPROTO_OT_sketch_constrain(bpy.types.Operator):
+    """Constrain: turn the selected planar curves (lines, polylines, arcs, circles) into one sketch whose \
+relations and dimensions hold -- or, with no curve selected, start an empty sketch on the active work plane. \
+With a sketch and more curves selected: bring them into it. On a sketch alone: switch it off again (the \
+curves stay, the relations go)"""
+    bl_idname = "nproto.sketch_constrain"
+    bl_label = "Constrain"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        act = context.view_layer.objects.active
+        sel = list(context.selected_objects)
+        if act is not None and act.select_get() and sko.is_sketch(act) and len(_plain_curves(sel)) == 0:
+            e = reading(act)
+            detach(context.scene, act)
+            if not e["step"]:                           # edited by hand: read the curves again
+                sko.release(act)
+                try:
+                    _, rep, kept = constrain_on(context, [act], act)
+                except SketchError as exc:
+                    self.report({'WARNING'}, f"Constrain off ({exc})")
+                    return {'FINISHED'}
+                self.report({'INFO'}, f"Sketch read again: {kept} relation(s) kept, {status(act)[0]}")
+                return {'FINISHED'}
+            n = len(e["sk"].relations) if e["sk"] is not None else 0
+            sko.release(act)
+            _state.pop(act.name, None)
+            self.report({'INFO'}, f"Constrain off: the curves stay, {n} relation(s) dropped")
+            return {'FINISHED'}
+        curves = _plain_curves(sel)
+        sketches = [o for o in sel if sko.is_sketch(o)]
+        if curves and sketches:                         # more curves into the sketch
+            if len(sketches) > 1:
+                self.report({'WARNING'}, "Several sketches are selected: select one, and the curves to bring into it")
+                return {'CANCELLED'}
+            host = sketches[0]
+            try:
+                from . import features
+                for o in curves:
+                    if features.history_inputs(o) or features.users_of(o) or o.data.users > 1:
+                        raise SketchError(f"{o.name} is used elsewhere (history, or a shared curve): it stays as it is")
+                if sko.sync(host) == "edited":
+                    raise SketchError(f"{host.name} was edited by hand: Constrain it on its own first, to read it again")
+                rep, new, kept = sko.absorb(host, curves)
+            except SketchError as exc:
+                self.report({'WARNING'}, str(exc))
+                return {'CANCELLED'}
+            for o in curves:
+                bpy.data.objects.remove(o, do_unlink=True)
+            for o in context.selected_objects:
+                o.select_set(False)
+            host.select_set(True)
+            context.view_layer.objects.active = host
+            self.report({'INFO'}, f"{host.name}: {len(new)} curve(s) brought in, {len(kept)} relation(s) kept, {status(host)[0]}")
+            return {'FINISHED'}
+        if not curves:
+            obj = new_sketch(context)
+            self.report({'INFO'}, f"{obj.name}: an empty sketch on the active work plane; draw into it")
+            return {'FINISHED'}
+        active = act if act in curves else curves[0]
+        try:
+            obj, rep, kept = constrain_on(context, curves, active)
+        except SketchError as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        for o in context.selected_objects:
+            o.select_set(False)
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
+        self.report({'INFO'}, f"{obj.name}: constrained, {kept} relation(s) kept, {status(obj)[0]}")
+        return {'FINISHED'}
+
+
+# --------------------------------------------------------------------------
+# Relations between picked things
+# --------------------------------------------------------------------------
+
+def _split(sk, picks):
+    pts = [i for t, i in picks if t == "point"]
+    cvs = [i for t, i in picks if t == "curve"]
+    lines = [c for c in cvs if c in ("X", "Y") or sk.curves[c]["t"] == "line"]
+    rounds = [c for c in cvs if c not in lines]
+    return pts, lines, rounds
+
+
+def relations_for(sk, kind, picks):
+    """[(kind, on)] the relation `kind` means on the picked things ([("point",
+    id | "O") | ("curve", id | "X" | "Y")]); empty when it does not apply."""
+    pts, lines, rounds = _split(sk, picks)
+    own = [c for c in lines if c not in ("X", "Y")]
+    real = [p for p in pts if p != "O"]
+    n = (len(pts), len(lines), len(rounds))
+    if kind in ("horizontal", "vertical"):
+        if own and not pts and not rounds and len(own) == len(lines):
+            return [(kind, [c]) for c in own]
+        if n == (2, 0, 0) and real:
+            return [(kind, sorted(pts, key=lambda p: p == "O"))]
+    elif kind == "coincident":
+        if n == (2, 0, 0) and real:
+            return [("coincident", sorted(pts, key=lambda p: p == "O"))]
+        if len(real) == 1 and len(pts) == 1 and len(lines) + len(rounds) == 1:
+            return [("on", [real[0], (lines + rounds)[0]])]
+        if n == (0, 0, 2):
+            return [("coincident", [sk.curves[rounds[1]]["c"], sk.curves[rounds[0]]["c"]])]
+    elif kind in ("parallel", "perpendicular"):
+        if n == (0, 2, 0) and own:
+            return [(kind, sorted(lines, key=lambda c: c in ("X", "Y")))]
+    elif kind == "tangent":
+        if n == (0, 1, 1) and own:
+            return [("tangent", [own[0], rounds[0]])]
+        if n == (0, 0, 2):
+            return [("tangent", list(rounds))]
+    elif kind == "equal":
+        if n == (0, 2, 0) and len(own) == 2:
+            return [("equal", list(own))]
+        if n == (0, 0, 2):
+            return [("equal", list(rounds))]
+    elif kind == "midpoint":
+        if n == (1, 1, 0) and real and own:
+            return [("midpoint", [real[0], own[0]])]
+    elif kind == "fix":
+        if real and len(real) == len(pts) and not lines and not rounds:
+            return [("fix", [p]) for p in real]
+    elif kind == "symmetric":
+        if n == (2, 1, 0) and len(real) == 2:
+            return [("symmetric", [real[0], real[1], lines[0]])]
+    return []
+
+
+def applicable(sk, picks):
+    """The relation kinds that apply to the picks, in KEYS' order."""
+    return [k for k in KEYS.values() if relations_for(sk, k, picks)]
+
+
+def relate(obj, kind, picks):
+    """Add the relation `kind` on the picks and solve. Returns (report, new
+    relation ids); raises SketchError when it does not apply."""
+    sk = sko.load(obj)
+    todo = relations_for(sk, kind, picks)
+    if not todo:
+        raise SketchError(f"{NAMES.get(kind, kind)} does not apply to what is picked")
+    made = [sk.add(k, *on) for k, on in todo]
+    return sko._finish(obj, sk, sk.solve()), made
+
+
+def remove_relation(obj, rid):
+    """Remove a relation (a driving dimension: its pin becomes a reference) and solve."""
+    sk = sko.load(obj)
+    sk.remove(rid)
+    return sko._finish(obj, sk, sk.solve())
+
+
+# --------------------------------------------------------------------------
+# Driving dimensions: the Phase 1 pins
+# --------------------------------------------------------------------------
+
+def _pins(scene):
+    return list(getattr(scene, "nproto_pins", []))
+
+
+def _pin_data(p):
+    from . import measurepin
+    return measurepin._data(p)
+
+
+def _find_point(sk, uv, tol):
+    best = None
+    for p, q in sk.points.items():
+        d = float(np.abs(np.asarray(q, float) - uv).max())
+        if d <= tol and (best is None or d < best[0]):
+            best = (d, p)
+    if best is None and float(np.abs(uv).max()) <= tol:
+        return "O"
+    return None if best is None else best[1]
+
+
+def _find_curve(sk, uv, tol, kinds):
+    best = None
+    for cid, c in sk.curves.items():
+        if c["t"] not in kinds:
+            continue
+        if c["t"] == "line":
+            A, B = sk.pos(c["p"][0]), sk.pos(c["p"][1])
+            d = B - A
+            L2 = float(d @ d)
+            t = min(1.0, max(0.0, float((uv - A) @ d) / L2)) if L2 > 0 else 0.0
+            dist = float(np.linalg.norm(uv - (A + t * d)))
+        else:
+            C = sk.pos(c["c"])
+            dist = abs(float(np.linalg.norm(uv - C)) - c["r"])
+        if dist <= tol and (best is None or dist < best[0]):
+            best = (dist, cid)
+    return None if best is None else best[1]
+
+
+def _pin_sketch(d):
+    """The sketch object every anchor of the annotation data d is on, or None."""
+    names = {r["obj"] for k in ("a", "b", "c") for r in [d.get(k)] if r and r.get("obj")}
+    if len(names) != 1:
+        return None
+    obj = bpy.data.objects.get(next(iter(names)))
+    return obj if sko.is_sketch(obj) else None
+
+
+def drive_of(d):
+    """(sketch object, relation) a dimension pin (its data d) drives, or None."""
+    dr = d.get("drive")
+    if not dr:
+        return None
+    obj = bpy.data.objects.get(dr.get("obj", ""))
+    if obj is None or not sko.is_sketch(obj):
+        return None
+    sk = reading(obj)["sk"]
+    if sk is None:
+        return None
+    rel = next((r for r in sk.relations if r["id"] == dr.get("rid") and r.get("pin") == d.get("id")), None)
+    return None if rel is None else (obj, rel)
+
+
+def _nearest_on(sk, cid, q):
+    """The point of curve cid nearest the (u, v) point q."""
+    c = sk.curves[cid]
+    q = np.asarray(q, float)
+    if c["t"] == "line":
+        A, B = sk.pos(c["p"][0]), sk.pos(c["p"][1])
+        d = B - A
+        L2 = float(d @ d)
+        return A + (min(1.0, max(0.0, float((q - A) @ d) / L2)) if L2 > 0 else 0.0) * d
+    C = sk.pos(c["c"])
+    w = q - C
+    n = float(np.linalg.norm(w))
+    w = w / n if n > 0 else np.array([1.0, 0.0])
+    if c["t"] == "arc":
+        S = sk.pos(c["s"]) - C
+        t = math.atan2(S[0] * w[1] - S[1] * w[0], float(S @ w)) % (2.0 * math.pi)
+        sw = sk.sweep(cid)
+        if t > sw:
+            return sk.pos(c["e"]) if t - sw < 2.0 * math.pi - t else sk.pos(c["s"])
+    return C + c["r"] * w
+
+
+def live_ref(ref):
+    """An annotation anchor tied to a sketch point / curve ("sk": its id),
+    with its stored local point brought to where that is now. The ref as it
+    is when the sketch or the thing is gone."""
+    obj = bpy.data.objects.get(ref.get("obj") or "")
+    if obj is None or not sko.is_sketch(obj):
+        return ref
+    sk = reading(obj)["sk"]
+    i = ref["sk"]
+    if sk is None:
+        return ref
+    if ref.get("t") == "point":
+        if i != "O" and i not in sk.points:
+            return ref
+        q = sk.pos(i)
+        return dict(ref, co=[float(q[0]), float(q[1]), 0.0])
+    if i not in sk.curves or ref.get("at") is None:
+        return ref
+    q = _nearest_on(sk, i, ref["at"][:2])
+    return dict(ref, at=[float(q[0]), float(q[1]), 0.0])
+
+
+def attach(scene, p, prefer=None):
+    """Tie the anchors of the annotation pin p to the sketch points / curves
+    they sit on, so it follows the sketch (a point snapped in the world that
+    is a sketch's point becomes that sketch's; `prefer`: the sketch tried
+    first). Returns the sketch object, or None when p is not on one sketch."""
+    from . import annotate
+    d = _pin_data(p)
+    refs = [(slot, d[slot]) for slot in ("a", "b", "c") if d.get(slot)]
+    named = {r["obj"] for _, r in refs if r.get("obj")}
+    if len(named) > 1 or not refs:
+        return None
+    world = {slot: annotate.anchor(r) for slot, r in refs}
+    if any(w is None for w in world.values()):
+        return None
+    if named:
+        hosts = [bpy.data.objects.get(next(iter(named)))]
+    else:
+        hosts = ([prefer] if prefer is not None else []) + [o for o in scene.objects if o is not prefer]
+    for obj in hosts:
+        if obj is None or not sko.is_sketch(obj):
+            continue
+        try:
+            sk = sko.load(obj)
+        except Exception:
+            continue
+        Mi = np.linalg.inv(sko.matrix(obj))
+        tol = FIND_TOL * float(sk.size())
+        found = {}
+        for slot, ref in refs:
+            q = Mi[:3, :3] @ np.asarray(world[slot][0], float) + Mi[:3, 3]
+            if abs(q[2]) > tol or ref.get("t") not in ("point", "L"):
+                continue
+            i = ref.get("sk") if ref.get("sk") is not None else \
+                _find_point(sk, q[:2], tol) if ref["t"] == "point" else _find_curve(sk, q[:2], tol, ("line", "arc", "circle"))
+            if i is not None:
+                found[slot] = (i, q)
+        if not named and len(found) < len(refs):
+            continue                                    # world points: all of them on this sketch, or it is not its
+        for slot, ref in refs:
+            if slot not in found:
+                continue
+            i, q = found[slot]
+            ref["sk"] = i
+            if ref["t"] == "point":
+                ref["obj"], ref["co"] = obj.name, [float(q[0]), float(q[1]), 0.0]
+        fr = d.get("frame")
+        if fr and not fr.get("obj") and found:          # measured along the sketch's axes, wherever it is turned
+            d["frame"] = dict(fr, obj=obj.name, x=[float(x) for x in annotate.vec_local(obj, fr["x"])],
+                              y=[float(x) for x in annotate.vec_local(obj, fr["y"])])
+        annotate.set_data(p, d)
+        return obj if _pin_sketch(d) is obj else None
+    return None
+
+
+def detach(scene, obj):
+    """Constrain goes off: the annotations on obj keep where they are now
+    (plain local points again) and none drives."""
+    from . import annotate
+    for p in _pins(scene):
+        d = _pin_data(p)
+        hit = False
+        for slot in ("a", "b", "c"):
+            ref = d.get(slot)
+            if ref and ref.get("sk") is not None and ref.get("obj") == obj.name:
+                ref = live_ref(ref)
+                del ref["sk"]
+                d[slot] = ref
+                hit = True
+        if d.get("drive", {}).get("obj") == obj.name:
+            del d["drive"]
+            hit = True
+        if hit:
+            annotate.set_data(p, d)
+
+
+def _candidate(obj, sk, d):
+    """(kind, on, more) of the relation the annotation data d (its anchors
+    attached) would be on the sketch, or (None, why not)."""
+    from . import annotate
+    kind = d.get("kind")
+    sid = lambda slot, t: (d.get(slot) or {}).get("sk") if (d.get(slot) or {}).get("t") == t else None
+    ctype = lambda cid: sk.curves[cid]["t"] if cid in sk.curves else None
+    if kind == "linear":
+        pa, pb = sid("a", "point"), sid("b", "point")
+        if pa is None or pb is None or pa == pb:
+            return None, "its ends are not points of the sketch"
+        if pa == "O":
+            pa, pb = pb, pa
+        if d.get("mode") == "aligned":
+            return ("distance", [pa, pb], {}), ""
+        n, h, v = annotate._frame(d)
+        ax = h if d.get("mode") == "h" else v
+        O, X, Y, N = frame(obj)
+        if abs(float(ax @ X)) > 1.0 - 1e-6:
+            return ("distance", [pa, pb], {"axis": "x"}), ""
+        if abs(float(ax @ Y)) > 1.0 - 1e-6:
+            return ("distance", [pa, pb], {"axis": "y"}), ""
+        return None, "it is not measured along the sketch's X or Y"
+    if kind == "radius":
+        cid = sid("a", "L")
+        if ctype(cid) not in ("arc", "circle"):
+            return None, "it is not on an arc or circle of the sketch"
+        return ("radius", [cid], {}), ""
+    if kind == "length":
+        cid = sid("a", "L")
+        if ctype(cid) != "line":
+            return None, "only a line's length can drive"
+        if any(len(sp["curves"]) > 1 for sp in (sk.splines or []) if any(c == cid for c, _ in sp["curves"])):
+            return None, "it measures the whole chain, not one line"
+        return ("length", [cid], {}), ""
+    if kind == "angle":
+        if d.get("c") is not None:
+            ids = [sid(s, "point") for s in ("a", "b", "c")]
+            if None in ids or "O" in ids or len(set(ids)) < 3:
+                return None, "its points are not points of the sketch"
+            return ("angle", [[ids[0], ids[1]], [ids[0], ids[2]]], {}), ""
+        la, lb = sid("a", "L"), sid("b", "L")
+        A, B = annotate.anchor(d.get("a")), annotate.anchor(d.get("b"))
+        if ctype(la) != "line" or ctype(lb) != "line" or la == lb or A is None or B is None \
+                or A[1] is None or B[1] is None or "d" not in A[1] or "d" not in B[1]:
+            return None, "its sides are not two lines of the sketch"
+        s1, s2 = d.get("sides", (1.0, 1.0))
+        M = sko.matrix(obj)
+        rev = []
+        for cid, dw in ((la, s1 * np.asarray(A[1]["d"], float)), (lb, s2 * np.asarray(B[1]["d"], float))):
+            a, b = (sk.pos(q) for q in sk.curves[cid]["p"])
+            rev.append(int(float((M[:3, :2] @ (b - a)) @ dw) < 0.0))
+        return ("angle", [la, lb], {"rev": rev}), ""
+    return None, "this kind of dimension does not drive"
+
+
+def bind(scene, p):
+    """Make the dimension pin p drive its sketch. Returns (relation id, "") or
+    (None, why it stays a reference)."""
+    from . import annotate
+    obj = attach(scene, p)
+    if obj is None:
+        return None, "not on one sketch"
+    d = _pin_data(p)
+    try:
+        sko.unit(obj)
+        sk = sko.load(obj)
+        cand, why = _candidate(obj, sk, d)
+        if cand is None:
+            return None, why
+        kind, on, more = cand
+        rid = sk.add(kind, *on, value=1.0, **more)
+        v = sk.measure(rid)
+        if kind != "angle" and not v > 0.0:
+            return None, "it measures nothing"
+        sk.set_value(rid, v)
+        rep = sk.check(loose=True)
+    except SketchError as exc:
+        return None, str(exc)
+    if any(e["relation"] == rid for e in rep["problems"]):
+        return None, "it would over-define the sketch"
+    sk.relation(rid)["pin"] = d.get("id")
+    sko.save(obj, sk)
+    d["drive"] = {"obj": obj.name, "rid": rid}
+    annotate.set_data(p, d)
+    return rid, ""
+
+
+def unbind(scene, p):
+    """A driving dimension back to a reference: its relation is removed."""
+    from . import annotate
+    d = _pin_data(p)
+    dr = drive_of(d)
+    if dr is not None:
+        remove_relation(dr[0], dr[1]["id"])
+    if "drive" in d:
+        del d["drive"]
+        annotate.set_data(p, d)
+
+
+def adopt(context, p):
+    """A dimension just placed: on a sketch it drives (a message for the
+    user, or "" when it is not on a sketch)."""
+    if attach(context.scene, p, current(context)) is None \
+            or _pin_data(p).get("kind") not in ("linear", "radius", "angle", "length"):
+        return ""
+    rid, why = bind(context.scene, p)
+    return "driving" if rid is not None else f"a reference: {why}"
+
+
+def prune(scene):
+    """Remove the dimension relations whose pin is gone (the pin was deleted)."""
+    ids = {_pin_data(p).get("id") for p in _pins(scene)}
+    for obj in scene.objects:
+        if not sko.is_sketch(obj):
+            continue
+        try:
+            sk = sko.load(obj)
+        except Exception:
+            continue
+        gone = [r["id"] for r in sk.relations if r.get("pin") and r["pin"] not in ids]
+        if gone:
+            for rid in gone:
+                sk.remove(rid)
+            sko._finish(obj, sk, sk.solve())
+
+
+def dim_text(context, p):
+    """What a driving dimension's value field starts with."""
+    from . import annotate
+    d = _pin_data(p)
+    ev = annotate.evaluate_pin(p)
+    if ev is None or ev.get("value") is None:
+        return ""
+    return annotate.fmt_value(context, float(ev["value"]), ev["unit"], -1)
+
+
+def set_dim(context, p, text):
+    """Give the driving dimension pin p the typed value (a number in the
+    scene's unit, with units, arithmetic, or a pinned measurement: =M1) and
+    solve. Returns the solver's report; raises SketchError / ValueError."""
+    from . import drawtools, measurefield, movetool
+    d = _pin_data(p)
+    dr = drive_of(d)
+    if dr is None:
+        raise SketchError(f"{p.label} is a reference dimension (Ctrl-click makes it drive)")
+    obj, rel = dr
+    if rel["t"] == "angle":
+        v = measurefield.single(context, text, "ANGLE")
+        if v is None:
+            v = movetool.parse_angle(text.strip().lstrip("="))
+        if v is None:
+            raise ValueError(f"'{text}' is no angle")
+    else:
+        v = drawtools.parse_length(context, text)
+        if rel["t"] == "radius" and d.get("dia"):
+            v *= 0.5
+        if not v > 0.0:
+            raise ValueError("a length above zero")
+    old = rel["value"]
+    rep = sko.set_value(obj, rel["id"], v)
+    if not rep["solved"] or rel["id"] in rep["unsolved"] or rel["id"] in rep["conflicting"]:
+        sk = sko.load(obj)
+        sk.set_value(rel["id"], old)
+        sko._finish(obj, sk, sk.solve())
+        raise SketchError(f"No solution with {text.strip()}: {p.label} keeps its value")
+    return rep
+
+
+def pin_colour(d):
+    """The colour a dimension pin is drawn in when it drives a sketch, else None."""
+    dr = drive_of(d)
+    if dr is None:
+        return None
+    rep = reading(dr[0])["rep"]
+    if rep is not None and (dr[1]["id"] in rep["conflicting"] or dr[1]["id"] in rep["unsolved"]):
+        return COL_BAD
+    return COL_DRIVE
+
+
+class NPROTO_OT_sketch_dim_value(bpy.types.Operator):
+    """Type a driving dimension's value: a number, with units, arithmetic, or a pinned measurement (=M1)"""
+    bl_idname = "nproto.sketch_dim_value"
+    bl_label = "Dimension Value"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    pin: bpy.props.StringProperty(options={'HIDDEN'})
+    value: bpy.props.StringProperty(name="Value")
+
+    def invoke(self, context, event):
+        from . import annotate
+        k, p = annotate.pin_by_id(context.scene, self.pin)
+        if p is None:
+            return {'CANCELLED'}
+        self.value = dim_text(context, p)
+        return context.window_manager.invoke_props_dialog(self, width=220)
+
+    def execute(self, context):
+        from . import annotate
+        k, p = annotate.pin_by_id(context.scene, self.pin)
+        if p is None:
+            return {'CANCELLED'}
+        try:
+            set_dim(context, p, self.value)
+        except (SketchError, ValueError) as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        _redraw()
+        return {'FINISHED'}
+
+
+class NPROTO_OT_sketch_dim_drive(bpy.types.Operator):
+    """Switch a dimension between driving the sketch and a reference that only measures it"""
+    bl_idname = "nproto.sketch_dim_drive"
+    bl_label = "Driving / Reference"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    pin: bpy.props.StringProperty(options={'HIDDEN'})
+
+    def execute(self, context):
+        from . import annotate
+        k, p = annotate.pin_by_id(context.scene, self.pin)
+        if p is None:
+            return {'CANCELLED'}
+        if drive_of(_pin_data(p)) is not None:
+            unbind(context.scene, p)
+            self.report({'INFO'}, f"{p.label}: a reference dimension")
+        else:
+            rid, why = bind(context.scene, p)
+            if rid is None:
+                self.report({'WARNING'}, f"{p.label} stays a reference: {why}")
+                return {'CANCELLED'}
+            self.report({'INFO'}, f"{p.label}: driving")
+        _redraw()
+        return {'FINISHED'}
+
+
+class NPROTO_OT_sketch_remove_relation(bpy.types.Operator):
+    """Remove this relation from the sketch"""
+    bl_idname = "nproto.sketch_remove_relation"
+    bl_label = "Remove Relation"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    rid: bpy.props.IntProperty(options={'HIDDEN'})
+
+    def execute(self, context):
+        obj = current(context)
+        if obj is None:
+            return {'CANCELLED'}
+        try:
+            remove_relation(obj, self.rid)
+        except SketchError as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        _redraw()
+        return {'FINISHED'}
+
+
+class NPROTO_OT_sketch_solve(bpy.types.Operator):
+    """Solve the sketch again: points moved by hand in Edit Mode are followed as far as the relations allow"""
+    bl_idname = "nproto.sketch_solve"
+    bl_label = "Solve Sketch"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        obj = current(context)
+        if obj is None:
+            return {'CANCELLED'}
+        try:
+            how = sko.sync(obj)
+            if how == "edited":
+                self.report({'WARNING'}, "Curves were added or removed by hand: Constrain reads them again")
+                return {'CANCELLED'}
+            prune(context.scene)
+            rep = sko.solve(obj)
+        except SketchError as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        self.report({'INFO'}, status(obj)[0] + (" (hand-moved points followed)" if how == "moved" else ""))
+        return {'FINISHED'}
+
+
+# --------------------------------------------------------------------------
+# Drawing into the sketch (Draw Line)
+# --------------------------------------------------------------------------
+
+def take_lines(context, op, segs, locks=()):
+    """Draw Line's segments [(a, b, mid | None)] go into the current sketch
+    when they lie on its plane. Returns True when they did."""
+    obj = current(context)
+    if obj is None or not segs:
+        return False
+    try:
+        how = sko.sync(obj)
+        if how == "edited":
+            op.report({'WARNING'}, f"{obj.name} was edited by hand: Constrain reads it again. Drawn as a free curve")
+            return False
+        O, X, Y, N = frame(obj)
+        P = np.array([q for a, b, m in segs for q in ((a, b) if m is None else (a, b, m))], float)
+        size = max(float(np.ptp(P, axis=0).max()), float(sko.load(obj).size()))
+        if float(np.abs((P - O) @ N).max()) > 1e-6 * size:
+            op.report({'INFO'}, f"Not on {obj.name}'s plane: drawn as a free curve")
+            return False
+        auto = bool(getattr(obj.data, "nproto_sketch_auto", True))
+        wide = [i for i, lk in enumerate(locks) if lk in ("A", "-A")]
+        rep, new, kept = sko.add_segments(obj, segs, auto, wide)
+    except SketchError as exc:
+        op.report({'WARNING'}, f"{exc}. Drawn as a free curve")
+        return False
+    sk = sko.load(obj)
+    names = sorted({NAMES[sk.relation(r)["t"]] for r in kept})
+    op.report({'INFO'}, f"{obj.name}: {len(new)} curve(s)" + (f", kept {', '.join(names)}" if names else "")
+              + f" · {status(obj)[0]}")
+    _redraw()
+    return True
+
+
+# --------------------------------------------------------------------------
+# The overlay
+# --------------------------------------------------------------------------
+
+def _world(M, uv):
+    uv = np.asarray(uv, float).reshape(-1, 2)
+    return uv @ M[:3, :2].T + M[:3, 3]
+
+
+def _axis_len(e):
+    sk = e["sk"]
+    pts = [np.abs(np.asarray(p, float)).max() for p in sk.points.values()] if sk and sk.points else []
+    r = [np.abs(sk.pos(c["c"])).max() + c["r"] for c in sk.curves.values() if c["t"] != "line"] if sk else []
+    return 1.15 * max(pts + r + [0.0]) or 1.0
+
+
+def _curve_colours(e):
+    """curve id -> colour, point id -> colour, by the sketch's state."""
+    sk, rep = e["sk"], e["rep"]
+    cc, pc = {}, {}
+    if rep is None:
+        return {c: COL_FREE for c in sk.curves}, {}
+    bad = set(rep["conflicting"]) | set(rep["unsolved"])
+    red_c, red_p = set(), set()
+    for r in sk.relations:
+        if r["id"] in bad:
+            for o in r["on"]:
+                for x in (o if isinstance(o, list) else [o]):
+                    (red_c if x in sk.curves else red_p).add(x)
+    red_c |= {c for c in bad if c in sk.curves}                     # an arc that can't close
+    for cid, c in sk.curves.items():
+        cc[cid] = COL_BAD if cid in red_c else COL_FREE if rep["state"].get(cid) == "free" else COL_FIXED
+        for p in ([c["c"]] if c["t"] != "line" else []) + sko._curve_points(sk, cid):
+            free = any(rep["free"].get(p, (True, True)))
+            pc[p] = COL_BAD if p in red_p else COL_FREE if free else COL_FIXED
+    return cc, pc
+
+
+def draw_view(ctx):
+    """POST_VIEW: the selected sketches in their state colours; the current
+    one with its origin and axes, and the Sketch tool's hover and picks."""
+    import gpu
+    from . import draw
+    if getattr(ctx, "mode", 'OBJECT') != 'OBJECT':
+        return
+    sp = ctx.space_data
+    if sp is None or not getattr(sp.overlay, "show_overlays", True):
+        return
+    cur = current(ctx)
+    objs = [o for o in ctx.selected_objects if sko.is_sketch(o)]
+    if not objs:
+        return
+    gpu.state.depth_test_set('NONE')
+    gpu.state.blend_set('ALPHA')
+    try:
+        for obj in objs:
+            e = reading(obj)
+            if e["sk"] is None:
+                continue
+            M = sko.matrix(obj)
+            if obj is cur:
+                L = _axis_len(e)
+                draw._draw_lines(_world(M, [(-L, 0), (L, 0)]), COL_X, 1.5)
+                draw._draw_lines(_world(M, [(0, -L), (0, L)]), COL_Y, 1.5)
+            if not e["step"]:
+                continue
+            cc, pc = _curve_colours(e)
+            by = {}
+            for cid, uv in e["lines"].items():
+                W = _world(M, uv)
+                by.setdefault(cc.get(cid, COL_FREE), []).append(np.stack([W[:-1], W[1:]], axis=1).reshape(-1, 3))
+            for col, segs in by.items():
+                draw._draw_lines(np.vstack(segs), col, 2.5)
+            pts = {}
+            for p, col in pc.items():
+                pts.setdefault(col, []).append(e["sk"].points[p])
+            for col, uv in pts.items():
+                draw._draw_points(_world(M, uv), col, 7.0)
+            if obj is cur:
+                draw._draw_points(_world(M, [(0.0, 0.0)]), (1.0, 1.0, 1.0, 1.0), 9.0)
+                if _tool["obj"] == obj.name:
+                    for what, col, w in [(h, COL_PICK, 4.0) for h in _tool["picks"]] + \
+                            ([(_tool["hover"], COL_HOT, 4.0)] if _tool["hover"] else []):
+                        _draw_thing(e, M, what, col, w)
+    finally:
+        gpu.state.depth_test_set('LESS_EQUAL')
+
+
+def _draw_thing(e, M, what, col, width):
+    from . import draw
+    sk = e["sk"]
+    t, i = what[0], what[1]
+    if t == "point" and (i == "O" or i in sk.points):
+        draw._draw_points(_world(M, [sk.pos(i)]), col, 11.0)
+    elif t == "curve":
+        if i in ("X", "Y"):
+            L = _axis_len(e)
+            uv = [(-L, 0), (L, 0)] if i == "X" else [(0, -L), (0, L)]
+        elif i in e["lines"]:
+            uv = e["lines"][i]
+        else:
+            return
+        W = _world(M, uv)
+        draw._draw_lines(np.stack([W[:-1], W[1:]], axis=1).reshape(-1, 3), col, width)
+
+
+def glyph_sites(sk, unit=1.0):
+    """[(relation id, label, (u, v) anchor)] of the relations' glyphs (a
+    relation between two things shows one at each)."""
+    out = []
+    mid = lambda ref: None if ref in ("X", "Y") else \
+        0.5 * (sk.pos(ref[0]) + sk.pos(ref[1])) if isinstance(ref, list) else \
+        0.5 * (sk.pos(sk.curves[ref]["p"][0]) + sk.pos(sk.curves[ref]["p"][1])) if sk.curves[ref]["t"] == "line" else \
+        sk.pos(sk.curves[ref]["c"]) + sk.curves[ref]["r"] * np.array([math.sqrt(0.5), math.sqrt(0.5)])
+    site = lambda ref: mid(ref) if (isinstance(ref, list) or ref in sk.curves or ref in ("X", "Y")) else sk.pos(ref)
+    for r in sk.relations:
+        t, on, rid = r["t"], r["on"], r["id"]
+        if t in DIMENSIONS:
+            if r.get("pin"):
+                continue                                # its pin is its handle
+            v = r["value"] if t == "angle" else r["value"] * unit
+            lab = (f"{v:.4g}\u00b0" if t == "angle" else f"R {v:.4g}" if t == "radius" else f"{v:.4g}")
+            ats = [a for a in (site(o) for o in on) if a is not None]
+            out.append((rid, lab, np.mean(ats, axis=0)))
+            continue
+        lab = LABELS.get(t, t)
+        if t in ("coincident", "on", "midpoint", "fix"):
+            out.append((rid, "O" if t == "coincident" and on[1] == "O" else lab, sk.pos(on[0])))
+        elif t == "symmetric":
+            out += [(rid, lab, sk.pos(on[0])), (rid, lab, sk.pos(on[1]))]
+        elif t in ("horizontal", "vertical") and len(on) == 2:
+            out.append((rid, lab, 0.5 * (sk.pos(on[0]) + sk.pos(on[1]))))
+        elif t == "tangent":
+            a, b = on
+            if isinstance(a, list) or a in ("X", "Y") or sk.curves[a]["t"] == "line":
+                A, B = sk._seg(a)
+                u = (B - A) / (np.linalg.norm(B - A) or 1.0)
+                C = sk.pos(sk.curves[b]["c"])
+                out.append((rid, lab, A + float((C - A) @ u) * u))
+            else:
+                C1, C2 = sk.pos(sk.curves[a]["c"]), sk.pos(sk.curves[b]["c"])
+                d = C2 - C1
+                n = float(np.linalg.norm(d)) or 1.0
+                s = r.get("signs", [1, 1])
+                out.append((rid, lab, C1 + s[0] * sk.curves[a]["r"] * d / n))
+        else:
+            for o in on:
+                m = mid(o)
+                if m is not None:
+                    out.append((rid, lab, m))
+    return out
+
+
+def draw_px(ctx, region, rv3d, box):
+    """POST_PIXEL: the current sketch's relation glyphs (clickable in the
+    Sketch tool), and the value being typed."""
+    import blf
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+    from mathutils import Vector
+    rp = region.as_pointer()
+    GLYPHS.pop(rp, None)
+    obj = current(ctx)
+    sp = ctx.space_data
+    if obj is None or sp is None or not getattr(sp.overlay, "show_overlays", True):
+        return
+    e = reading(obj)
+    sk, rep = e["sk"], e["rep"]
+    if sk is None or not e["step"]:
+        return
+    try:
+        unit = sko.unit(obj)
+    except SketchError:
+        unit = 1.0
+    s = getattr(ctx.preferences.system, "ui_scale", 1.0) or 1.0
+    M = sko.matrix(obj)
+    font = 0
+    blf.size(font, 11 * s)
+    bad = set(rep["conflicting"]) | set(rep["unsolved"]) if rep else set()
+    red = set(rep["redundant"]) if rep else set()
+    suggest = rep["suggest"] if rep else None
+    hover = _tool["hover"] if _tool["obj"] == obj.name else None
+    used, hits = {}, []
+    for rid, lab, uv in glyph_sites(sk, unit):
+        q = location_3d_to_region_2d(region, rv3d, Vector(_world(M, [uv])[0]))
+        if q is None:
+            continue
+        w, h = blf.dimensions(font, lab)
+        w, h = max(w, 8 * s) + 6 * s, 15 * s
+        cell = (int(q[0] // (10 * s)), int(q[1] // (10 * s)))
+        k = used.get(cell, 0)
+        used[cell] = k + w + 2 * s
+        x0, y0 = q[0] + 9 * s + k, q[1] + 8 * s
+        hot = hover == ("glyph", rid)
+        bg = COL_BAD if rid in bad else COL_WARN if rid in red else GLYPH_BG
+        if rid == suggest and (bad or red):
+            box(x0 - 2 * s, y0 - 2 * s, w + 4 * s, h + 4 * s, (1.0, 1.0, 1.0, 0.95))     # the one to remove
+        elif hot:
+            box(x0 - 2 * s, y0 - 2 * s, w + 4 * s, h + 4 * s, COL_HOT)
+        box(x0, y0, w, h, bg)
+        blf.color(font, *((0.0, 0.0, 0.0, 1.0) if rid in bad or rid in red else GLYPH_FG))
+        blf.position(font, x0 + 3 * s, y0 + 4 * s, 0)
+        blf.draw(font, lab)
+        hits.append((rid, x0, y0, x0 + w, y0 + h))
+    GLYPHS[rp] = hits
+
+
+def glyph_at(region, x, y):
+    for rid, x0, y0, x1, y1 in reversed(GLYPHS.get(region.as_pointer(), [])):
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            return rid
+    return None
+
+
+def header(layout, context):
+    """The freedoms still open, in the 3D view's header (a click starts the Sketch tool)."""
+    obj = current(context)
+    if obj is None:
+        return
+    text, icon, alert = status(obj)
+    row = layout.row(align=True)
+    row.alert = alert
+    row.operator("nproto.sketch_edit", text=text, icon=icon)
+
+
+# --------------------------------------------------------------------------
+# The Sketch tool
+# --------------------------------------------------------------------------
+
+class NPROTO_OT_sketch_edit(bpy.types.Operator):
+    """Sketch: drag points and curves of the constrained sketch, pick things and add relations between them \
+(H, V, C, P, N, T, E, M, F, S), click a relation's glyph to remove it, click a driving dimension to type its \
+value (Ctrl-click: driving / reference)"""
+    bl_idname = "nproto.sketch_edit"
+    bl_label = "Sketch Relations"
+    bl_options = {'REGISTER'}
+
+    @classmethod
+    def poll(cls, context):
+        return current(context) is not None
+
+    # -- the view ------------------------------------------------------------
+    def _win(self, context):
+        area = context.area
+        region = next((r for r in area.regions if r.type == 'WINDOW'), context.region) if area else context.region
+        rv3d = getattr(area.spaces.active, "region_3d", None) if area else None
+        return region, rv3d or context.region_data
+
+    def _mouse(self, context, event):
+        region, _ = self._win(context)
+        return np.array([event.mouse_x - region.x, event.mouse_y - region.y], float)
+
+    def _obj(self):
+        return bpy.data.objects.get(self._name)
+
+    def _px(self, context, W):
+        from bpy_extras.view3d_utils import location_3d_to_region_2d
+        from mathutils import Vector
+        region, rv3d = self._win(context)
+        out = []
+        for P in np.asarray(W, float).reshape(-1, 3):
+            q = location_3d_to_region_2d(region, rv3d, Vector(P))
+            out.append((np.nan, np.nan) if q is None else (q[0], q[1]))
+        return np.array(out, float)
+
+    def _on_plane(self, context, mouse):
+        """The world point under the mouse on the sketch's plane, or None."""
+        from bpy_extras import view3d_utils
+        region, rv3d = self._win(context)
+        O, X, Y, N = frame(self._obj())
+        o = np.array(view3d_utils.region_2d_to_origin_3d(region, rv3d, mouse), float)
+        d = np.array(view3d_utils.region_2d_to_vector_3d(region, rv3d, mouse), float)
+        den = float(d @ N)
+        if abs(den) < 1e-12:
+            return None
+        return o + d * float((O - o) @ N) / den
+
+    def _ui(self, context):
+        return getattr(context.preferences.system, "ui_scale", 1.0) or 1.0
+
+    # -- what is under the mouse ---------------------------------------------
+    def _hover_at(self, context, event):
+        from . import annotate
+        obj = self._obj()
+        region, _ = self._win(context)
+        m = self._mouse(context, event)
+        s = self._ui(context)
+        pid = annotate.hit_at(region, m[0], m[1])
+        if pid:
+            k, p = annotate.pin_by_id(context.scene, pid)
+            if p is not None and _pin_sketch(_pin_data(p)) is obj:
+                return ("pin", pid)
+        rid = glyph_at(region, m[0], m[1])
+        if rid is not None:
+            return ("glyph", rid)
+        e = reading(obj)
+        sk = e["sk"]
+        if sk is None:
+            return None
+        M = sko.matrix(obj)
+        ids = sorted({p for cid in sk.curves for p in sko._curve_points(sk, cid)}
+                     | {c["c"] for c in sk.curves.values() if c["t"] != "line"}) + ["O"]
+        if ids:
+            px = self._px(context, _world(M, [sk.pos(p) for p in ids]))
+            d = np.linalg.norm(px - m, axis=1)
+            d[np.isnan(d)] = np.inf
+            k = int(np.argmin(d))
+            if d[k] <= POINT_PX * s:
+                return ("point", ids[k])
+        best = None
+        L = _axis_len(e)
+        lines = list(e["lines"].items()) + [("X", np.array([(-L, 0.0), (L, 0.0)])), ("Y", np.array([(0.0, -L), (0.0, L)]))]
+        for cid, uv in lines:
+            px = self._px(context, _world(M, uv))
+            if np.isnan(px).any():
+                continue
+            a, b = px[:-1], px[1:]
+            ab = b - a
+            t = np.clip(((m - a) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-12), 0.0, 1.0)
+            dist = float(np.linalg.norm(a + t[:, None] * ab - m, axis=1).min())
+            lim = CURVE_PX * s * (0.8 if cid in ("X", "Y") else 1.0)
+            if dist <= lim and (best is None or dist < best[0] - (2.0 if cid in ("X", "Y") else 0.0)):
+                best = (dist, cid)
+        return ("curve", best[1]) if best else None
+
+    # -- the hints -----------------------------------------------------------
+    def _update(self, context, event=None):
+        from . import hints
+        obj = self._obj()
+        if obj is None:
+            return
+        e = reading(obj)
+        sk = e["sk"]
+        state = [status(obj)[0]]
+        ty = _tool["typing"]
+        if ty is not None:
+            state.append(f"{ty['label']} = {ty['buf']}|   (Enter: apply, Esc: leave)")
+        elif self._drag is not None and self._drag["moved"]:
+            state.append("dragging")
+        elif _tool["picks"]:
+            ok = applicable(sk, _tool["picks"]) if sk else []
+            state.append(f"{len(_tool['picks'])} picked" + (": " + ", ".join(NAMES[k] for k in ok) if ok else ""))
+        else:
+            state.append("drag a point or curve; click to pick")
+        ok = set(applicable(sk, _tool["picks"])) if sk and _tool["picks"] else set()
+        rows = [("Relation", [hints.key(k, NAMES[v], on=(v in ok) if _tool["picks"] else None) for k, v in KEYS.items()]),
+                ("Edit", [hints.key("LMB drag", "move"), hints.key("click", "pick / a glyph: remove it"),
+                          hints.key("click", "a driving dimension: type its value"),
+                          hints.key("Ctrl click", "dimension: driving / reference"),
+                          hints.key("X", "remove the relation under the mouse"),
+                          hints.toggle("A", "relations from snaps", bool(getattr(obj.data, "nproto_sketch_auto", True))),
+                          hints.key("Esc", "drop the picks / done")])]
+        hints.show(context, f"Sketch · {obj.name}", state, rows,
+                   [("MOUSE_LMB", "Drag / pick"), ("MOUSE_RMB", "Done"), ("EVENT_ESC", "Done")])
+        _redraw()
+
+    # -- start and end -------------------------------------------------------
+    def invoke(self, context, event):
+        if context.area is None or context.area.type != 'VIEW_3D':
+            self.report({'WARNING'}, "Sketch: run it in a 3D View")
+            return {'CANCELLED'}
+        obj = current(context)
+        if obj is None:
+            self.report({'WARNING'}, "Select a constrained sketch first (Constrain makes one)")
+            return {'CANCELLED'}
+        try:
+            sko.unit(obj)
+            how = sko.sync(obj)
+            if how == "edited":
+                self.report({'WARNING'}, "Curves were added or removed by hand: Constrain reads them again")
+                return {'CANCELLED'}
+            prune(context.scene)
+            sko.solve(obj)
+        except SketchError as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        self._name = obj.name
+        self._drag = None
+        _tool.update(obj=obj.name, hover=None, picks=[], typing=None)
+        context.window_manager.modal_handler_add(self)
+        self._update(context, event)
+        return {'RUNNING_MODAL'}
+
+    def _end(self, context):
+        from . import hints
+        _tool.update(obj=None, hover=None, picks=[], typing=None)
+        hints.clear(context)
+        _redraw()
+
+    # -- actions -------------------------------------------------------------
+    def _say(self, obj):
+        text, icon, alert = status(obj)
+        rep = reading(obj)["rep"]
+        if rep and (rep["conflicting"] or rep["unsolved"]) and rep["suggest"]:
+            sk = reading(obj)["sk"]
+            try:
+                text += f": remove the marked {NAMES[sk.relation(rep['suggest'])['t']]}"
+            except SketchError:
+                pass
+        return text
+
+    def _relation(self, context, kind):
+        obj = self._obj()
+        try:
+            rep, made = relate(obj, kind, _tool["picks"])
+        except SketchError as exc:
+            self.report({'WARNING'}, str(exc))
+            return
+        _tool["picks"] = []
+        bpy.ops.ed.undo_push(message=f"Sketch {NAMES[kind]}")
+        self.report({'WARNING'} if not rep["ok"] or rep["redundant"] else {'INFO'}, f"{NAMES[kind]} · {self._say(obj)}")
+
+    def _remove(self, context, rid):
+        obj = self._obj()
+        sk = reading(obj)["sk"]
+        try:
+            name = NAMES[sk.relation(rid)["t"]]
+            remove_relation(obj, rid)
+        except SketchError as exc:
+            self.report({'WARNING'}, str(exc))
+            return
+        bpy.ops.ed.undo_push(message="Remove Sketch Relation")
+        self.report({'INFO'}, f"Removed {name} · {self._say(obj)}")
+
+    def _press(self, context, event):
+        from . import annotate
+        h = self._hover_at(context, event)
+        _tool["hover"] = h
+        if h is None:
+            _tool["picks"] = []
+            return
+        if h[0] == "pin":
+            k, p = annotate.pin_by_id(context.scene, h[1])
+            if p is None:
+                return
+            driving = drive_of(_pin_data(p)) is not None
+            if event.ctrl:
+                if driving:
+                    unbind(context.scene, p)
+                    self.report({'INFO'}, f"{p.label}: a reference dimension")
+                else:
+                    rid, why = bind(context.scene, p)
+                    self.report({'INFO'} if rid is not None else {'WARNING'},
+                                f"{p.label}: driving" if rid is not None else f"{p.label} stays a reference: {why}")
+                bpy.ops.ed.undo_push(message="Sketch Dimension")
+            elif driving:
+                _tool["typing"] = {"pid": h[1], "buf": "", "label": p.label}
+            else:
+                self.report({'INFO'}, f"{p.label} is a reference dimension: Ctrl-click makes it drive")
+            return
+        if h[0] == "glyph":
+            self._remove(context, h[1])
+            return
+        obj = self._obj()
+        sk = reading(obj)["sk"]
+        P = self._on_plane(context, self._mouse(context, event))
+        d = {"what": h, "mouse": self._mouse(context, event), "moved": False, "P0": P}
+        if h[0] == "curve" and h[1] in sk.curves and sk.curves[h[1]]["t"] == "line":
+            M = sko.matrix(obj)
+            d["ends"] = {p: _world(M, [sk.pos(p)])[0] for p in sk.curves[h[1]]["p"]}
+        self._drag = d
+
+    def _drag_move(self, context, event):
+        d = self._drag
+        m = self._mouse(context, event)
+        if not d["moved"]:
+            if float(np.linalg.norm(m - d["mouse"])) < 4.0 * self._ui(context):
+                return
+            d["moved"] = True
+        t, i = d["what"]
+        if i in ("O", "X", "Y"):
+            return
+        P = self._on_plane(context, m)
+        if P is None:
+            return
+        obj = self._obj()
+        try:
+            if t == "point":
+                sko.drag_quiet(obj, {i: P})
+            elif "ends" in d and d["P0"] is not None:
+                sko.drag_quiet(obj, {p: W + (P - d["P0"]) for p, W in d["ends"].items()})
+            else:
+                sk = reading(obj)["sk"]
+                C = _world(sko.matrix(obj), [sk.pos(sk.curves[i]["c"])])[0]
+                r = float(np.linalg.norm(P - C))
+                if r > 0.0:
+                    sko.drag_quiet(obj, None, {i: r})
+        except SketchError as exc:
+            self.report({'WARNING'}, str(exc))
+            self._drag = None
+
+    def _release(self, context, event):
+        d, self._drag = self._drag, None
+        if d is None:
+            return
+        if d["moved"]:
+            bpy.ops.ed.undo_push(message="Drag Sketch")
+            return
+        if d["what"] in _tool["picks"]:
+            _tool["picks"].remove(d["what"])
+        else:
+            if not event.shift and len(_tool["picks"]) >= 3:
+                _tool["picks"] = []
+            _tool["picks"].append(d["what"])
+
+    def _type(self, context, event):
+        from . import annotate
+        ty = _tool["typing"]
+        if event.value != 'PRESS':
+            return
+        if event.type in {'RET', 'NUMPAD_ENTER'}:
+            _tool["typing"] = None
+            k, p = annotate.pin_by_id(context.scene, ty["pid"])
+            if p is None or not ty["buf"].strip():
+                return
+            try:
+                set_dim(context, p, ty["buf"])
+            except (SketchError, ValueError) as exc:
+                self.report({'WARNING'}, str(exc))
+                return
+            bpy.ops.ed.undo_push(message="Sketch Dimension")
+            self.report({'INFO'}, f"{p.label} = {ty['buf'].strip()} · {self._say(self._obj())}")
+        elif event.type in {'ESC', 'RIGHTMOUSE'}:
+            _tool["typing"] = None
+        elif event.type == 'BACK_SPACE':
+            ty["buf"] = ty["buf"][:-1]
+        elif event.unicode and event.unicode.isprintable():
+            ty["buf"] += event.unicode
+
+    def modal(self, context, event):
+        from .drawtools import PASS_KEYS
+        from .ops import PickMixin
+        from . import hints
+        obj = self._obj()
+        if obj is None or current(context) is not obj:
+            self._end(context)
+            return {'CANCELLED'}
+        if _tool["typing"] is not None:
+            if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE', 'TIMER'}:
+                return {'PASS_THROUGH'} if event.type == 'INBETWEEN_MOUSEMOVE' else {'RUNNING_MODAL'}
+            self._type(context, event)
+            self._update(context, event)
+            return {'RUNNING_MODAL'}
+        if event.type in PASS_KEYS:
+            return {'PASS_THROUGH'}
+        if self._drag is None and event.type in {'LEFTMOUSE', 'RIGHTMOUSE', 'MOUSEMOVE'} \
+                and not PickMixin._in_view(context, event):
+            return {'PASS_THROUGH'}
+        if hints.handle(event):
+            return {'RUNNING_MODAL'}
+        if event.type == 'MOUSEMOVE':
+            if self._drag is not None:
+                self._drag_move(context, event)
+            else:
+                _tool["hover"] = self._hover_at(context, event)
+            self._update(context, event)
+        elif event.type == 'LEFTMOUSE' and event.value == 'PRESS':
+            self._press(context, event)
+            self._update(context, event)
+        elif event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
+            if self._drag is not None:
+                self._drag_move(context, event)
+            self._release(context, event)
+            _tool["hover"] = self._hover_at(context, event)
+            self._update(context, event)
+        elif event.value == 'PRESS' and event.type in {'X', 'DEL'}:
+            h = self._hover_at(context, event)
+            if h and h[0] == "glyph":
+                self._remove(context, h[1])
+            self._update(context, event)
+        elif event.value == 'PRESS' and event.type == 'A' and not _tool["picks"] and not event.ctrl:
+            obj.data.nproto_sketch_auto = not obj.data.nproto_sketch_auto
+            self._update(context, event)
+        elif event.value == 'PRESS' and event.type in KEYS and not (event.ctrl or event.alt or event.oskey):
+            if _tool["picks"]:
+                self._relation(context, KEYS[event.type])
+            self._update(context, event)
+        elif event.value == 'PRESS' and event.type in {'ESC', 'RIGHTMOUSE', 'RET', 'NUMPAD_ENTER'}:
+            if self._drag is not None:
+                self._drag = None
+            elif _tool["picks"] and event.type == 'ESC':
+                _tool["picks"] = []
+                self._update(context, event)
+                return {'RUNNING_MODAL'}
+            self._end(context)
+            return {'FINISHED'}
+        return {'RUNNING_MODAL'}
+
+
+# --------------------------------------------------------------------------
+# The panel
+# --------------------------------------------------------------------------
+
+class VIEW3D_PT_nproto_sketch(bpy.types.Panel):
+    """Constrained Sketch: relations and driving dimensions on planar curves"""
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "NURBS Proto"
+    bl_label = "Constrained Sketch"
+    bl_order = 8
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        from . import annotate
+        lay = self.layout
+        obj = current(context)
+        lay.operator("nproto.sketch_constrain", text="Constrain", icon='CON_KINEMATIC', depress=obj is not None)
+        if obj is None:
+            col = lay.column(align=True)
+            col.label(text="Select planar curves, or nothing")
+            col.label(text="for a sketch on the work plane")
+            return
+        text, icon, alert = status(obj)
+        row = lay.row()
+        row.alert = alert
+        row.label(text=text, icon=icon)
+        e = reading(obj)
+        if not e["step"]:
+            lay.label(text="Curves were edited: Constrain reads them again")
+            return
+        lay.prop(obj.data, "nproto_sketch_auto")
+        col = lay.column(align=True)
+        col.operator("nproto.sketch_edit", text="Relations / Drag", icon='RESTRICT_SELECT_OFF')
+        col.operator("nproto.draw_line", text="Draw Line", icon='IPO_LINEAR')
+        col.operator("nproto.sketch_solve", icon='FILE_REFRESH')
+        row = lay.row(align=True)
+        row.operator("nproto.annotate", text="Linear").kind = 'LINEAR'
+        row.operator("nproto.annotate", text="Radius").kind = 'RADIUS'
+        row.operator("nproto.annotate", text="Angle").kind = 'ANGLE'
+        sk, rep = e["sk"], e["rep"]
+        dims = [(p, _pin_data(p)) for p in _pins(context.scene)]
+        dims = [(p, d) for p, d in dims if _pin_sketch(d) is obj and d.get("kind") in ("linear", "radius", "angle", "length")]
+        if dims:
+            box = lay.box()
+            box.label(text="Dimensions")
+            for p, d in dims:
+                row = box.row(align=True)
+                driving = drive_of(d) is not None
+                row.operator("nproto.sketch_dim_drive", text="", depress=driving,
+                             icon='DRIVER' if driving else 'DRIVER_DISTANCE').pin = d.get("id", "")
+                sub = row.row(align=True)
+                sub.enabled = driving
+                sub.operator("nproto.sketch_dim_value", text=f"{p.label}   {annotate.pin_text(context, p)[0]}").pin = d.get("id", "")
+        if rep is not None and rep["problems"] and sk is not None:
+            box = lay.box()
+            box.label(text="To remove", icon='ERROR')
+            for pr in rep["problems"][:8]:
+                rel = next((r for r in sk.relations if r["id"] == pr["relation"]), None)
+                if rel is None:
+                    continue
+                row = box.row(align=True)
+                row.label(text=f"{NAMES.get(rel['t'], rel['t'])} ({pr['kind']})")
+                row.operator("nproto.sketch_remove_relation", text="", icon='X').rid = rel["id"]
+
+
+classes = (NPROTO_OT_sketch_constrain, NPROTO_OT_sketch_edit, NPROTO_OT_sketch_dim_value, NPROTO_OT_sketch_dim_drive,
+           NPROTO_OT_sketch_remove_relation, NPROTO_OT_sketch_solve, VIEW3D_PT_nproto_sketch)
+
+
+def register():
+    bpy.types.Curve.nproto_sketch_auto = bpy.props.BoolProperty(
+        name="Relations from Snaps", default=True,
+        description="Keep the relations the drawing tools' snaps make in this sketch (end on end, on a curve, "
+                    "midpoint, horizontal, vertical, perpendicular, tangent, parallel); off: only the ends you "
+                    "join stay joined")
+
+
+def unregister():
+    if hasattr(bpy.types.Curve, "nproto_sketch_auto"):
+        del bpy.types.Curve.nproto_sketch_auto

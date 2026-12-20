@@ -18,12 +18,12 @@ from bpy.app.handlers import persistent
 from . import (anamesh, blendedit, brep_mesh, contlabels, cvnudge, cvs, curvejoin, curveoffset, curvetools, diagnostics, draw,
                drawtools, extend, facetex, feature_ui, flow, pattern, features, hints, history, isocombs, isodetach, jobs, loft_rails, loftslide, merge, ops, patch, refit, repick,
                scanfit, scanpatch, sections, smoothcv, snapframes, snapping, square, steps, store, subd_brep, subsel, surfoffset, flange, network, railrevolve, measure, measureinfo, measurepair, measurepin, annotate, sweeps,
-               symmetry, unroll, workplanes)
+               symmetry, unroll, workplanes, sketchui)
 
 # overlays and tool flags with a fixed shape: put back to how they start
 _SHAPED = (cvnudge.overlay, draw.pick_overlay, draw.sketch_overlay, draw.ghost, contlabels.hover, ops.GIZMO,
            loftslide.hover, loftslide.DRAG, features.EDGE_RANGES,
-           measure.OVERLAY)
+           measure.OVERLAY, sketchui._tool)
 _DEFAULTS = [copy.deepcopy(d) for d in _SHAPED]
 
 
@@ -49,7 +49,7 @@ def _emptied():
         scanfit._SCANS, scanfit._SAMPLERS, scanfit.DEV_CACHE, scanfit.DEV_BATCHES, scanfit.STATS,
         extend._EDGE_CACHE, curvetools.DEVIATION, smoothcv.INFO, blendedit._frames, isodetach._trim_cache, pattern._BUILD_CACHE, symmetry._last,
         facetex._cache, facetex.LAST, measureinfo._cache, measureinfo._errors, measureinfo._cost, measureinfo._seen,
-        measurepair._world, measureinfo._pairs, measurepin._cache, measurepin._last, annotate._cache, annotate._last, annotate.HITS, annotate._dev, annotate._bvh,
+        measurepair._world, measureinfo._pairs, measurepin._cache, measurepin._last, annotate._cache, annotate._last, annotate.HITS, annotate._dev, annotate._bvh, sketchui._state, sketchui.GLYPHS,
         subsel._valid, subsel._ftris, subsel._epts, subsel._stepf, subsel._stepe, subsel._mtris, subsel._cpoly,
     )
 
