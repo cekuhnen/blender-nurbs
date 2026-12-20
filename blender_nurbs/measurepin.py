@@ -31,7 +31,7 @@ import uuid
 import numpy as np
 
 import bpy
-from bpy.props import BoolProperty, CollectionProperty, FloatProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 
 from . import store
 
@@ -63,6 +63,10 @@ class NPROTO_PG_measure_pin(bpy.types.PropertyGroup):
                          description="An annotation's text: <> is its value, {name} its object, {D1} another's value")
     style: StringProperty(name="Style", default="", update=lambda s, c: _redraw(),
                           description="The annotation style it is drawn with")
+    collection: PointerProperty(type=bpy.types.Collection, name="Collection", update=lambda s, c: _redraw(),
+                                description="The collection it belongs to: it shows and hides with it")
+    select: BoolProperty(name="Select", default=False, update=lambda s, c: _redraw(),
+                         description="Selected (Select by Type, a click on its label or row)")
 
 
 def _redraw():
@@ -133,6 +137,8 @@ def add(scene, a, b=None, diameter=False, label="", comb=False):
     c = "C" if comb else "M"
     n = 1 + max([int(q.label[1:]) for q in scene.nproto_pins if q.label[:1] == c and q.label[1:].isdigit()] or [0])
     p.label = label or f"{c}{n}"
+    from . import annotmanage
+    annotmanage.assign(scene, p, _objects(d))
     _redraw()
     return p
 
@@ -159,6 +165,11 @@ def _okey(obj):
         return None
     if store.is_nurbs(obj):
         return ("N", obj.get(store.PROP_REV, 0), tuple(np.round(_M(obj), 12).ravel()))
+    if obj.type == 'MESH':                          # a point snapped on a mesh
+        from . import annotate
+        return annotate.okey(obj)
+    if obj.type != 'CURVE':
+        return ("O", tuple(np.round(_M(obj), 12).ravel()))
     return measureinfo._key(obj)
 
 
@@ -358,12 +369,13 @@ def draw_px(ctx, region, rv3d, box):
     def q2(P):
         return location_3d_to_region_2d(region, rv3d, tuple(float(x) for x in P))
 
-    from . import annotate
+    from . import annotate, annotmanage
     rp = region.as_pointer()
     for k in [k for k, v in annotate.HITS.items() if v[0] == rp]:
         del annotate.HITS[k]                         # drawn again below (hidden ones: gone)
+    vis = annotmanage.collection_vis(ctx.view_layer)
     for p in pins(sc):
-        if not p.visible:
+        if not annotmanage.shown(p, vis):
             continue
         d = _data(p)
         pid = d.get("id", p.data)
@@ -416,13 +428,26 @@ def draw_px(ctx, region, rv3d, box):
         if q is None:
             continue
         txt = f"{p.label}  {label(ctx, m, d.get('dia', False))}" + ("  (stale)" if stale else "")
-        w, h = blf.dimensions(font, txt)
-        x, y = q.x + 10 * s, q.y + 8 * s
-        box(x - 5 * s, y - 5 * s, w + 10 * s, h + 10 * s, hints.COL_BG)
-        blf.color(font, *col)
-        blf.position(font, x, y, 0)
-        blf.draw(font, txt)
+        _label(p, pid, txt, q, col, box, font, s, region)
     gpu.state.blend_set('NONE')
+
+
+def _label(p, pid, txt, q, col, box, font, s, region):
+    """A reading's or comb's label beside q, outlined when selected; its box in
+    annotate.HITS (a click there selects it)."""
+    import blf
+    from . import annotate, hints
+    blf.size(font, hints.SIZE * s)                  # an annotation drawn before may have set its own
+    w, h = blf.dimensions(font, txt)
+    x, y = q.x + 10 * s, q.y + 8 * s
+    x0, y0, x1, y1 = x - 5 * s, y - 5 * s, x + w + 5 * s, y + h + 5 * s
+    box(x0, y0, x1 - x0, y1 - y0, hints.COL_BG)
+    if p.select:
+        annotate.outline(region, x0, y0, x1, y1, s)
+    blf.color(font, *col)
+    blf.position(font, x, y, 0)
+    blf.draw(font, txt)
+    annotate.HITS[pid] = (region.as_pointer(), x0, y0, x1, y1)
 
 
 def _draw_comb(ctx, p, d, pid, q2, line, flat, box, font, s, region):
@@ -471,12 +496,7 @@ def _draw_comb(ctx, p, d, pid, q2, line, flat, box, font, s, region):
     flat.uniform_float("color", col)
     bt.draw(flat)
     txt = f"{p.label}  {comb_text(ctx, c)}" + ("  (stale)" if stale else "")
-    w, h = blf.dimensions(font, txt)
-    x, y = q.x + 10 * s, q.y + 8 * s
-    box(x - 5 * s, y - 5 * s, w + 10 * s, h + 10 * s, hints.COL_BG)
-    blf.color(font, *col)
-    blf.position(font, x, y, 0)
-    blf.draw(font, txt)
+    _label(p, pid, txt, q, col, box, font, s, region)
 
 
 # --------------------------------------------------------------------------
@@ -500,30 +520,50 @@ def draw_panel(col, context):
     else:
         box.label(text="P in Measure pins a reading here, K a comb; Annotate adds dimensions and notes")
         return
-    for k, p in enumerate(sc.nproto_pins):
+    from . import annotmanage
+    annotmanage.draw_tools(box, context)
+    vis = annotmanage.collection_vis(context.view_layer)
+    gs = annotmanage.groups(sc)
+    heads = len(gs) > 1 or gs[0][0] is not None
+    for c, items in gs:
+        on = annotmanage.group_header(box, c, len(items), vis) if heads else True
+        for k, p in items:
+            _row(box, context, k, p, on, heads)
+
+
+def _row(box, context, k, p, on, indent):
+    """One pin's row (its eye, its select arrow: a click selects it, Shift adds; name and value)
+    and, while it shows, its text, style and comb / deviation settings."""
+    sc = context.scene
+    r = box.row(align=True)
+    if indent:
+        r.separator(factor=1.5)
+    r.prop(p, "visible", text="", emboss=False, icon='HIDE_OFF' if p.visible else 'HIDE_ON')
+    op = r.operator("nproto.annot_click", text="", icon='RESTRICT_SELECT_OFF' if p.select else 'RESTRICT_SELECT_ON',
+                    emboss=p.select, depress=p.select)
+    op.index = k
+    txt, stale = text(context, p)
+    sub = r.row(align=True)
+    sub.alert = stale
+    sub.active = on and p.visible
+    sub.label(text=f"{p.label}  {txt}" + ("  (stale)" if stale else ""))
+    op = r.operator("nproto.measure_pin_remove", text="", icon='X', emboss=False)
+    op.index = k
+    if _data(p).get("kind") and p.visible:
         r = box.row(align=True)
-        r.prop(p, "visible", text="", emboss=False, icon='HIDE_OFF' if p.visible else 'HIDE_ON')
-        txt, stale = text(context, p)
-        sub = r.row(align=True)
-        sub.alert = stale
-        sub.label(text=f"{p.label}  {txt}" + ("  (stale)" if stale else ""))
-        op = r.operator("nproto.measure_pin_remove", text="", icon='X', emboss=False)
-        op.index = k
-        if _data(p).get("kind") and p.visible:
+        r.separator(factor=2.0)
+        r.prop(p, "text", text="")
+        if len(getattr(sc, "nproto_annot_styles", ())) > 1:
+            r.prop_search(p, "style", sc, "nproto_annot_styles", text="")
+    if (is_comb(p) or _data(p).get("kind") == "deviation") and p.visible:
+        r = box.row(align=True)
+        r.separator(factor=2.0)
+        r.prop(p, "comb_scale")
+        r.prop(p, "comb_samples")
+        if not is_comb(p):
             r = box.row(align=True)
             r.separator(factor=2.0)
-            r.prop(p, "text", text="")
-            if len(getattr(sc, "nproto_annot_styles", ())) > 1:
-                r.prop_search(p, "style", sc, "nproto_annot_styles", text="")
-        if (is_comb(p) or _data(p).get("kind") == "deviation") and p.visible:
-            r = box.row(align=True)
-            r.separator(factor=2.0)
-            r.prop(p, "comb_scale")
-            r.prop(p, "comb_samples")
-            if not is_comb(p):
-                r = box.row(align=True)
-                r.separator(factor=2.0)
-                r.prop(p, "tol")
+            r.prop(p, "tol")
 
 
 def header(layout, context):
@@ -535,9 +575,11 @@ def header(layout, context):
 
 
 def copy_lines(context):
-    """One line a pin: its name, value, and (stale)."""
+    """One line a pin (the selected ones, if any): its name, value, and (stale)."""
     out = []
-    for p in pins(context.scene):
+    ps = pins(context.scene)
+    sel = [p for p in ps if p.select]
+    for p in sel or ps:
         txt, stale = text(context, p)
         out.append(f"{p.label}: {txt}" + (" (stale)" if stale else ""))
     return out
@@ -576,7 +618,7 @@ class NPROTO_OT_measure_pin_clear(bpy.types.Operator):
 
 
 class NPROTO_OT_measure_pin_copy(bpy.types.Operator):
-    """Copy every pinned measurement to the clipboard, one a line"""
+    """Copy the pinned measurements and annotations to the clipboard, one a line (the selected ones, if any)"""
     bl_idname = "nproto.measure_pin_copy"
     bl_label = "Copy Measurements"
     bl_options = {'REGISTER'}

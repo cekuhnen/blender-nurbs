@@ -772,6 +772,8 @@ def add(scene, d, text="<>", style=""):
     c = "D" if d["kind"] in DIM_KINDS else "N"
     n = 1 + max([int(q.label[1:]) for q in scene.nproto_pins if q.label[:1] == c and q.label[1:].isdigit()] or [0])
     p.label = f"{c}{n}"
+    from . import annotmanage
+    annotmanage.assign(scene, p, _objects(d))
     measurepin._redraw()
     return p
 
@@ -784,12 +786,27 @@ def set_data(p, d):
 # Drawing
 # --------------------------------------------------------------------------
 
-def draw_shape(region, rv3d, ev, txt, col, st, s, hit=None, dot=False, dev=(1.0, 0.0)):
+def outline(region, x0, y0, x1, y1, s):
+    """A selected label's frame (Blender's selected orange)."""
+    import gpu
+    from gpu_extras.batch import batch_for_shader
+    from .annotmanage import COL_SEL
+    line = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+    c = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    bt = batch_for_shader(line, 'LINES', {"pos": [c[0], c[1], c[1], c[2], c[2], c[3], c[3], c[0]]})
+    line.bind()
+    line.uniform_float("color", COL_SEL)
+    line.uniform_float("lineWidth", 2.0 * s)
+    line.uniform_float("viewportSize", (region.width, region.height))
+    bt.draw(line)
+
+
+def draw_shape(region, rv3d, ev, txt, col, st, s, hit=None, dot=False, dev=(1.0, 0.0), sel=False):
     """Draw one annotation's evaluation (POST_PIXEL): lines with a dark rim,
     extension lines with their gap and overshoot, arrows, centre marks and
     the text on a dark box (a Name: on a box in its colour). hit: the key
     its label's box is recorded under in HITS. dev: a deviation's needle
-    scale and tolerance (0: none)."""
+    scale and tolerance (0: none). sel: selected (its label framed)."""
     import blf
     import gpu
     from bpy_extras.view3d_utils import location_3d_to_region_2d
@@ -874,6 +891,8 @@ def draw_shape(region, rv3d, ev, txt, col, st, s, hit=None, dot=False, dev=(1.0,
     flat.bind()
     flat.uniform_float("color", bg)
     bt.draw(flat)
+    if sel:
+        outline(region, x0, y0, x1, y1, s)
     blf.color(font, *((0.05, 0.05, 0.05, 1.0) if dot else col))
     blf.position(font, x, y, 0)
     blf.draw(font, txt)
@@ -925,7 +944,7 @@ def draw_pin(ctx, region, rv3d, p, d, s):
         col = COL_OVER
     txt = text_of(ctx, d, p.text, ev, p.label, st) + ("  (stale)" if stale else "")
     draw_shape(region, rv3d, ev, txt, col, st, s, hit=pid, dot=bool(ev.get("dot")),
-               dev=(float(p.comb_scale), tol))
+               dev=(float(p.comb_scale), tol), sel=bool(p.select))
 
 
 def hit_at(region, x, y):
@@ -1166,7 +1185,7 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
         self._stage = "pick"            # pick / place / text
         self._typed = ""
         self._edit = None               # the pin id whose text is typed (an existing one)
-        self._drag = None               # (pin id, its data before the drag)
+        self._drag = None               # [pin id, its data before the drag, mouse at the press, moved]
         self._made = 0
         if _tool["handle"] is None:
             _tool["handle"] = bpy.types.SpaceView3D.draw_handler_add(_draw_tool, (), 'WINDOW', 'POST_PIXEL')
@@ -1461,12 +1480,23 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
         return hit_at(region, m[0], m[1])
 
     def _drag_move(self, context, event):
-        pid, d0 = self._drag
+        """Move the pressed label with the mouse, once it has gone 4 px (a
+        click alone only selects it)."""
+        pid, d0, m0, moved = self._drag
         k, p = pin_by_id(context.scene, pid)
         if p is None:
             self._drag = None
             return
+        if not moved:
+            m = self._mouse(context, event)
+            if (m[0] - m0[0]) ** 2 + (m[1] - m0[1]) ** 2 < 16.0 * self._ui_scale(context) ** 2:
+                return
+            self._drag[3] = True
         set_data(p, self._place(context, event, d0))
+
+    @staticmethod
+    def _ui_scale(context):
+        return getattr(context.preferences.system, "ui_scale", 1.0) or 1.0
 
     # -- loop -----------------------------------------------------------------------
     def _status(self, context):
@@ -1487,8 +1517,10 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
         rows = [("Kind", [hints.key("M", f"next kind ({k})")] +
                  ([hints.key("B", "a new datum")] if self.kind == "ORDINATE" and self._datum is not None else [])),
                 ("Edit", [hints.key("LMB drag", "move a label"), hints.key("E", "edit its text"),
-                          hints.key("X", "remove it"), hints.key("Backspace", "drop the last pick"),
+                          hints.key("X", "remove it (or the selected)"), hints.key("Backspace", "drop the last pick"),
                           hints.key("Esc", "done")]),
+                ("Select", [hints.key("click", "a label"), hints.key("Shift click", "add / take away"),
+                            hints.key("A", "all shown"), hints.key("Alt A", "none")]),
                 ("Snap", self.snap_hints())]
         hints.show(context, f"Annotate · {k}", state, rows, MOUSE)
 
@@ -1516,18 +1548,26 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
                 return
             self._commit(context)
             return
+        from . import annotmanage, measurepin
         if not self._picks:
             pid = self._hover_pin(context, event)
             if pid is not None:
                 k, p = pin_by_id(context.scene, pid)
                 if p is not None:
-                    from . import measurepin
-                    self._drag = (pid, measurepin._data(p))
+                    annotmanage.click(context.scene, pid, extend=event.shift)
+                    d = measurepin._data(p)
+                    if not event.shift and d.get("kind") in KIND_SET:
+                        self._drag = [pid, d, tuple(self._mouse(context, event)), False]
+                    else:                                   # Shift, or a reading or comb: select only
+                        bpy.ops.ed.undo_push(message="Select Annotation")
                     return
         tg = self._target(context, event)
         if self.kind == "DEVIATION":
             tg = self._dev_target(context, event, tg)
         if tg is None:
+            if not self._picks and annotmanage.selected(context.scene, False):
+                annotmanage.deselect_all(context.scene)     # a click on nothing: deselect
+                bpy.ops.ed.undo_push(message="Deselect Annotations")
             return
         if self._take(context, tg):
             self._draft = self._base(context)
@@ -1582,8 +1622,9 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
             return {'RUNNING_MODAL'}
         if event.type == 'LEFTMOUSE' and event.value == 'RELEASE' and self._drag is not None:
             self._drag_move(context, event)
+            moved = self._drag is not None and self._drag[3]
             self._drag = None
-            bpy.ops.ed.undo_push(message="Move Annotation")
+            bpy.ops.ed.undo_push(message="Move Annotation" if moved else "Select Annotation")
             self._update(context, event)
         elif event.type in REFRESH_KEYS or self.snap_key(context, event):
             self._update(context, event)
@@ -1594,22 +1635,37 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
             self.kind = ORDER[(ORDER.index(self.kind) + 1) % len(ORDER)]
             self._reset()
             self._update(context, event)
+        elif event.value == 'PRESS' and event.type == 'A' and self._stage == "pick" and not self._picks:
+            from . import annotmanage
+            if event.alt:
+                annotmanage.deselect_all(context.scene)
+            else:
+                annotmanage.select_type(context, "ALL")
+            bpy.ops.ed.undo_push(message="Select Annotations")
+            self._update(context, event)
         elif event.value == 'PRESS' and event.type == 'E' and self._stage == "pick" and not self._picks:
             pid = self._hover_pin(context, event)
             k, p = pin_by_id(context.scene, pid) if pid else (None, None)
-            if p is not None:
+            from . import measurepin
+            if p is not None and measurepin._data(p).get("kind") in KIND_SET:
                 self._edit, self._typed, self._orig, self._stage = pid, p.text, p.text, "text"
                 p.text = self._typed + "|"
             self._update(context, event)
         elif event.value == 'PRESS' and event.type in {'X', 'DEL'} and self._stage == "pick" and not self._picks:
+            from . import annotmanage
             pid = self._hover_pin(context, event)
             k, p = pin_by_id(context.scene, pid) if pid else (None, None)
-            if p is not None:
+            sel = annotmanage.selected(context.scene)
+            if p is not None and not (p.select and len(sel) > 1):
                 name = p.label
                 context.scene.nproto_pins.remove(k)
                 HITS.pop(pid, None)
                 bpy.ops.ed.undo_push(message="Remove Annotation")
                 self.report({'INFO'}, f"Removed {name}")
+            elif sel:                                  # over nothing, or over one of several selected
+                names = annotmanage.delete(context.scene, sel)
+                bpy.ops.ed.undo_push(message="Remove Annotations")
+                self.report({'INFO'}, "Removed " + ", ".join(names))
             self._update(context, event)
         elif event.value == 'PRESS' and event.type == 'BACK_SPACE':
             if self._stage == "place":

@@ -344,6 +344,105 @@ check("the top face against a wide scan above it: 0.1, below the scan (-)", clos
 bpy.data.objects.remove(Sb); ctx.view_layer.update()
 check("the scan deleted: stale", T(DV5)[1], T(DV5))
 
+# --- collections, visibility, select by type ---------------------------------------------------------------------
+from blender_nurbs import annotmanage as am
+sc = ctx.scene
+Parts = bpy.data.collections.new("Parts"); sc.collection.children.link(Parts)
+Sub = bpy.data.collections.new("Sub"); Parts.children.link(Sub)
+bpy.ops.mesh.primitive_cube_add(location=(60.0, 0, 0)); Cu = ctx.active_object
+for c_ in list(Cu.users_collection):
+    c_.objects.unlink(Cu)
+Sub.objects.link(Cu)
+pa = an.add(sc, {"kind": "note", "a": pn.point_ref([60.0, 0, 1], Cu), "lead": [0, 0, 1]}, text="lid")
+NA = pa.label
+pb = an.add(sc, {"kind": "linear", "a": pn.point_ref([59.0, -1, 1], Cu), "b": pn.point_ref([61.0, -1, 1], Cu),
+                 "frame": {"obj": Cu.name, "x": [1.0, 0, 0], "y": [0, 1.0, 0]}, "mode": "h", "off": -0.3})
+DA = pb.label
+pr = pn.add(sc, pn.point_ref([60.0, 0, 1], Cu), pn.point_ref([60.0, 0, -1], Cu))
+MA = pr.label
+pc = pn.add(sc, pn.element_ref(("S", Ca.name, "S0")), comb=True)
+CA = pc.label
+P_ = lambda lab: next(q for q in sc.nproto_pins if q.label == lab)
+check("a new annotation goes in its object's collection (Sub)", P_(NA).collection == Sub and P_(DA).collection == Sub
+      and P_(MA).collection == Sub, [P_(x).collection for x in (NA, DA, MA)])
+check("... a dimension on the box: the box's collection", P_(D1).collection in Bx.users_collection
+      or P_(D1).collection is None, P_(D1).collection)
+vis = lambda lab: am.shown(P_(lab), view_layer=ctx.view_layer)
+check("all shown at first", vis(NA) and vis(DA) and vis(D1))
+Sub.nproto_annot_show = False
+check("Sub's Annotations eye off: its annotations hidden, the cube not",
+      not vis(NA) and not vis(DA) and vis(D1) and not Cu.hide_get() and Cu.visible_get())
+Sub.nproto_annot_show = True
+Parts.nproto_annot_show = False
+check("the parent's eye off: hidden too (inherited)", not vis(NA) and vis(D1))
+Parts.nproto_annot_show = True
+lc = ctx.view_layer.layer_collection.children["Parts"].children["Sub"]
+lc.hide_viewport = True
+check("Sub hidden in the Outliner: its annotations go with its objects", not vis(NA) and not vis(DA))
+lc.hide_viewport = False
+ctx.view_layer.layer_collection.children["Parts"].exclude = True
+check("Parts excluded from the view layer: hidden", not vis(NA))
+ctx.view_layer.layer_collection.children["Parts"].exclude = False
+lc = ctx.view_layer.layer_collection.children["Parts"].children["Sub"]
+check("back on: shown", vis(NA) and vis(DA))
+
+n_dims = sum(1 for q in sc.nproto_pins if am.pin_type(q) in an.DIM_KINDS)
+bpy.ops.nproto.annot_select(type="DIMENSIONS")
+sel = [q.label for q in sc.nproto_pins if q.select]
+check("Select Dimensions: every dimension, nothing else", len(sel) == n_dims and DA in sel and NA not in sel
+      and MA not in sel, sel)
+bpy.ops.nproto.annot_select(type="NOTE", extend=True)
+check("Notes added (Extend)", P_(NA).select and P_(DA).select)
+bpy.ops.nproto.annot_select(type="LINEAR")
+sel = [q.label for q in sc.nproto_pins if q.select]
+check("Select Linear: only linear dimensions", sel and all(am.pin_type(P_(x)) == "linear" for x in sel)
+      and D1 in sel and DA in sel and NA not in sel, sel)
+bpy.ops.nproto.annot_select(type="READING")
+check("Select Measurements: the plain reading", [q.label for q in sc.nproto_pins if q.select] == [MA])
+bpy.ops.nproto.annot_select(type="COMB")
+check("Select Combs", [q.label for q in sc.nproto_pins if q.select] == [CA])
+bpy.ops.nproto.annot_select(type="STALE")
+st_ = [q.label for q in sc.nproto_pins if q.select]
+check("Select Stale: the deviation on the deleted scan", DV5 in st_ and D1 not in st_, st_)
+Sub.nproto_annot_show = False
+bpy.ops.nproto.annot_select(type="ALL")
+check("Select All skips hidden ones", not P_(NA).select and not P_(DA).select and P_(D1).select)
+bpy.ops.nproto.annot_select(type="ALL", skip_hidden=False)
+check("... unless Skip Hidden is off", P_(NA).select and P_(DA).select)
+bpy.ops.nproto.annot_select(type="ALL", skip_hidden=False)
+n0 = len(sc.nproto_pins)
+bpy.ops.nproto.annot_edit(action="DELETE")
+check("Delete skips hidden: Sub's three stay, the rest go", n0 > 3 and
+      [q.label for q in sc.nproto_pins] == [NA, DA, MA], [q.label for q in sc.nproto_pins])
+bpy.ops.ed.undo_push(message="test")
+Sub.nproto_annot_show = True
+am.click(sc, pn._data(P_(NA))["id"])
+check("a click selects one alone", [q.label for q in sc.nproto_pins if q.select] == [NA])
+am.click(sc, pn._data(P_(DA))["id"], extend=True)
+check("Shift adds", P_(NA).select and P_(DA).select)
+am.click(sc, pn._data(P_(NA))["id"], extend=True)
+check("Shift again takes it away", not P_(NA).select and P_(DA).select)
+bpy.ops.nproto.annot_edit(action="HIDE")
+check("Hide: its eye off, deselected, not shown", not P_(DA).visible and not P_(DA).select and not vis(DA))
+bpy.ops.nproto.annot_edit(action="REVEAL")
+check("Show All: back, and selected", P_(DA).visible and P_(DA).select and vis(DA))
+Other = bpy.data.collections.new("Drawing"); sc.collection.children.link(Other)
+bpy.ops.nproto.annot_move(collection="Drawing")
+check("Move to Collection: it follows that one now", P_(DA).collection == Other and vis(DA))
+Other.nproto_annot_show = False
+check("... hidden with it, the note in Sub still shown", not vis(DA) and vis(NA))
+Other.nproto_annot_show = True
+bpy.ops.nproto.annot_move(collection="")
+check("... and to the Scene Collection: always shown", P_(DA).collection is None and vis(DA))
+P_(DA).collection = Other
+P_(DA).select = False
+P_(NA).select = True
+lines = pn.copy_lines(ctx)
+check("Copy with a selection: only the selected", len(lines) == 1 and lines[0].startswith(NA + ":"), lines)
+gs = am.groups(sc)
+check("the panel groups them by collection", [(c.name, [q.label for _, q in it]) for c, it in gs]
+      == [("Sub", [NA, MA]), ("Drawing", [DA])], [(c.name if c else "", len(it)) for c, it in gs])
+
 # --- saved with the file -------------------------------------------------------------------------------------
 path = os.path.join(tempfile.mkdtemp(), "annot.blend")
 bpy.ops.wm.save_as_mainfile(filepath=path)
@@ -353,6 +452,9 @@ ctx = bpy.context
 got = [(q.label, pn.text(ctx, q)[0]) for q in ctx.scene.nproto_pins if not pn.text(ctx, q)[1]]
 check("saved and opened: the same annotations and texts", got == want, (got, want))
 check("styles saved", [s.name for s in ctx.scene.nproto_annot_styles] == ["Default", "Engineering"])
+sv = {q.label: (q.collection.name if q.collection else "", q.select) for q in ctx.scene.nproto_pins}
+check("collections and selection saved", sv.get(NA) == ("Sub", True) and sv.get(DA) == ("Drawing", False), sv)
+check("a collection's Annotations eye saved", bpy.data.collections["Sub"].nproto_annot_show is True)
 
 print("ALL OK" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)

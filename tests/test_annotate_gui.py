@@ -4,7 +4,9 @@ a Linear dimension across two top corners placed below them (horizontal,
 "lid"; the first dimension's label dragged further out; E over the note
 adds "x" to its text; X over the vertical dimension removes it. Then a
 radius, an angle and a volume are added and the view turned, for the
-screenshots:
+screenshots; labels are clicked and Shift+clicked to select them, moved to
+a collection and hidden with its Annotations eye, A / Alt+A select all /
+none, and X over nothing removes the selection:
     python3 tools/run_headless.py tests/test_annotate_gui.py
 The background run writes an empty .blend, starts a GUI Blender with
 --enable-event-simulate on it, and reads back what that run found."""
@@ -325,14 +327,72 @@ def gui():
         r3.view_distance = 9.0
         area.tag_redraw(); yield 0.8
         shot("3_turned_view")
+
+        # --- select by clicking labels, a collection's eye, A / Alt+A, X on the selection ---------------------
+        Parts = bpy.data.collections.new("Parts"); ctx.scene.collection.children.link(Parts)
+        byl = lambda lab: next((p for p in pins() if p.label == lab), None)
+        kinds = {pn._data(p).get("kind"): p.label for p in pins()}
+        R, Nm, Vo, An = kinds["radius"], kinds["dot"], kinds["volume"], kinds["angle"]
+        empty = (region.x + 40, region.y + 40)
+        move(empty)
+        with over():
+            bpy.ops.nproto.annotate('INVOKE_DEFAULT', kind='LINEAR')
+        yield 0.3
+        area.tag_redraw(); yield 0.4
+        q = label_px(byl(R)); data0 = byl(R).data
+        if q is not None:
+            move(q); yield 0.2
+            click(); yield 0.3
+        sel = lambda: sorted(p.label for p in pins() if p.select)
+        check("a click on a label selects it alone and leaves it where it was", sel() == [R] and byl(R).data == data0,
+              (q, sel()))
+        q = label_px(byl(Nm))
+        if q is not None:
+            move(q); yield 0.2
+            click(shift=True); yield 0.3
+        check("Shift+click adds the name", sel() == sorted([R, Nm]), sel())
+        with over():
+            bpy.ops.nproto.annot_move(collection="Parts")
+        area.tag_redraw(); yield 0.4
+        check("Move to Collection: both in Parts", byl(R).collection == Parts and byl(Nm).collection == Parts)
+        shot("7_selected")
+        Parts.nproto_annot_show = False
+        area.tag_redraw(); yield 0.4
+        check("Parts' Annotations eye off: those two gone from the view, the rest drawn",
+              label_px(byl(R)) is None and label_px(byl(Nm)) is None and label_px(byl(Vo)) is not None)
+        Parts.nproto_annot_show = True
+        area.tag_redraw(); yield 0.4
+        move(empty); yield 0.2
+        key('A'); yield 0.3
+        check("A selects every shown one", sel() == sorted(p.label for p in pins()), sel())
+        key('A', alt=True); yield 0.3
+        check("Alt+A none", sel() == [], sel())
+        for lab in (Vo, An):
+            q = label_px(byl(lab))
+            if q is not None:
+                move(q); yield 0.2
+                click(shift=True); yield 0.3
+        check("Shift+click two labels", sel() == sorted([Vo, An]), sel())
+        n0 = len(pins())
+        move(empty); yield 0.2
+        key('X'); yield 0.3
+        check("X over nothing removes the selection", len(pins()) == n0 - 2 and byl(Vo) is None and byl(An) is None,
+              [p.label for p in pins()])
+        key('ESC'); yield 0.3
+        from blender_nurbs import annotmanage as am
+        am.click(ctx.scene, pn._data(byl(R))["id"])
         # --- the sidebar: Annotate, the style's settings, the Measurements list ---------------------------
         from blender_nurbs import ui
-        drew = []
+        drew, drew2, mode = [], [], ["analyze"]
 
         class NPROTO_PT_annot_test(bpy.types.Panel):
             bl_space_type, bl_region_type, bl_category, bl_label = 'VIEW_3D', 'UI', "Item", "Analyze (test)"
 
             def draw(self, context):
+                if mode[0] == "list":                   # the Measurements list alone, for its picture
+                    pn.draw_panel(self.layout.column(), context)
+                    drew2.append(1)
+                    return
                 ui.draw_analyze(self.layout.column(), context)
                 drew.append(1)
         bpy.utils.register_class(NPROTO_PT_annot_test)
@@ -349,6 +409,14 @@ def gui():
         shot("4_sidebar")
         check("the sidebar is open and drawn", sp.show_region_ui and ureg.width > 50, (sp.show_region_ui, ureg.width))
         check("the test panel drew", drew, drew)
+        mode[0] = "list"
+        for a in win.screen.areas:
+            a.tag_redraw()
+        yield 1.0
+        shot("8_list")
+        yield 0.5
+        shot("8_list")                                  # (the first can still show the last frame)
+        check("the Measurements list drew, grouped by collection", drew2, drew2)
         texts = {p.label: pn.text(ctx, p) for p in pins()}
         check("all annotations read, none stale", all(not s and t for t, s in texts.values()), texts)
         check("the box's height dimension: 1 m", any(t == "1 m" for t, s in texts.values()), texts)
