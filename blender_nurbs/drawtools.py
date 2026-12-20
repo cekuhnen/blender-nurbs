@@ -2783,6 +2783,7 @@ class NPROTO_OT_draw_line(SketchMixin, bpy.types.Operator):
         mid = tangent_arc(arc[0], arc[1], P) if arc is not None else None
         self._arc_list().append(mid)
         self._lines.append((np.asarray(a, float), P))
+        self._locks = getattr(self, "_locks", None) or []
         self._locks.append(getattr(self, "_lock", None) or "")      # A: parallel / square to a line (kept in a sketch)
         self._seg_start = None
         # typed lines, and every line with Polyline on, chain on from their end
@@ -2838,7 +2839,7 @@ class NPROTO_OT_draw_line(SketchMixin, bpy.types.Operator):
             elif self._start is not None and self._lines and np.linalg.norm(self._start - self._lines[-1][1]) <= 1e-9:
                 self._arc_list().pop()
                 self._start = np.asarray(self._lines.pop()[0], float)    # chaining: step back one segment
-                del self._locks[len(self._lines):]
+                del (getattr(self, "_locks", None) or [])[len(self._lines):]
                 self._lock = None
             elif self._start is not None:
                 self._start = None
@@ -2847,7 +2848,7 @@ class NPROTO_OT_draw_line(SketchMixin, bpy.types.Operator):
             elif self._lines:
                 self._arc_list().pop()
                 self._lines.pop()
-                del self._locks[len(self._lines):]
+                del (getattr(self, "_locks", None) or [])[len(self._lines):]
             self._preview(context, self._target(context, event))
         elif event.value == 'PRESS' and event.type in {'X', 'Y', 'Z'} and not self._buf:
             self.axis_key(event)

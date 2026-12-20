@@ -172,12 +172,13 @@ def moved_points(obj, sk):
     for s, w in zip(obj.data.splines, want):
         co = np.empty(len(s.points) * 4, np.float32)
         s.points.foreach_get("co", co)
-        co = co.reshape(-1, 4)[:, :2].astype(float)
+        co = co.reshape(-1, 4)[:, :2]
         exp = np.array(w["points"], np.float32).astype(float)
         tol = 1e-6 * max(1.0, float(np.abs(exp).max()))
-        for k in np.nonzero(np.abs(co - exp).max(axis=1) > tol)[0]:
+        for k in np.nonzero(np.abs(co.astype(float) - exp).max(axis=1) > tol)[0]:
             if w["ids"][k] is not None:
-                out[w["ids"][k]] = (float(co[k, 0]), float(co[k, 1]))
+                # the shortest numbers that give these single-precision values (2.7, not 2.70000005)
+                out[w["ids"][k]] = (float(str(co[k, 0])), float(str(co[k, 1])))
     return out
 
 
@@ -528,17 +529,17 @@ def infer(sk, new=None, tol_rel=DRAWN_TOL, frame=False, wide=(), only=None):
     ends = {cid: _curve_points(sk, cid) for cid in sk.curves}
     own = {p for cid in new for p in ends[cid]}
     centres = {sk.curves[cid]["c"] for cid in new if sk.curves[cid]["t"] != "line"}
-    # joined ends and shared centres
+    # joined ends, shared centres, a centre on an end
     pts = sorted({p for cid in sk.curves for p in ends[cid]})
     cts = sorted({c["c"] for c in sk.curves.values() if c["t"] != "line"})
-    for group, mine in ((pts, own), (cts, centres)):
-        for p in sorted(mine):
-            for q in group:
-                if q == p or (q in mine and q > p) or root[p] == root[q]:
-                    continue
-                if float(np.abs(sk.pos(p) - sk.pos(q)).max()) <= tol:
-                    add("coincident", max(p, q), min(p, q))
-                    root = sk.joints()
+    mine = own | centres
+    for p in sorted(mine):
+        for q in sorted(set(pts) | set(cts)):
+            if q == p or (q in mine and q > p) or root[p] == root[q]:
+                continue
+            if float(np.abs(sk.pos(p) - sk.pos(q)).max()) <= tol:
+                add("coincident", max(p, q), min(p, q))
+                root = sk.joints()
     onto = {}                       # point class -> curves it lies on by an "on" / "midpoint" kept here
     touching = lambda p, cid: any(root[p] == root[q] for q in ends[cid])
     for p in sorted(own):

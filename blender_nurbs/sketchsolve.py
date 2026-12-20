@@ -554,7 +554,8 @@ class System:
           dof         unknowns - rank
           free        per unknown: still free
           dependent   [(row, "redundant" | "conflict", [the rows it leans on])]
-          unsolved    the rows that were being moved in pieces that failed
+          unsolved    the rows that were being moved in pieces that failed (step off:
+                      the rows that do not hold where the system is)
           reached     the smallest share of the way any piece got (drags)
           pieces, iterations, substeps"""
         targets = dict(targets or {})
@@ -596,6 +597,10 @@ class System:
             fac = _Factor(J)
             info["dof"] += len(p["cols"]) - fac.rank
             info["free"][p["cols"]] = fac.free() > FREE_TOL
+            if not step and any(abs(v) > HOLD_TOL for v in r):
+                # only looking: the rows that do not hold where the sketch is (a relation it could not reach)
+                info["solved"] = False
+                info["unsolved"] += [row for row, v in zip(p["rows"], r) if abs(v) > HOLD_TOL]
             held = step and ok or not step and (loose or all(abs(r[i]) <= HOLD_TOL for i in fac.indep))
             if not held:
                 continue            # (rows that don't hold yet can't be told redundant from conflicting)

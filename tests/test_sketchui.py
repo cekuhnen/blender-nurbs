@@ -75,6 +75,10 @@ def slot_spec():
     return dt.segments_spec([(A, B, None), (B, C, P3(5, 1, 0)), (C, D, None), (D, A, P3(-1, 1, 0))])
 
 
+def moved_spec(sp, dx, dy):
+    return dict(sp, points=[(p[0] + dx, p[1] + dy) + tuple(p[2:]) for p in sp["points"]])
+
+
 class Op:
     said = []
     def report(self, kind, text):
@@ -223,7 +227,7 @@ check("the sketch holds: nothing redundant or conflicting after all that", rep["
 # --- relations between picked things ------------------------------------------------------------------------
 wipe()
 R = curve_obj([spec([(0, 0, 0), (4, 0.5, 0), (3.5, 2.2, 0), (0.2, 2, 0)], order=2, cyclic=True, endpoint=False),
-               exact_circle_spec(0.5)], "quad")
+               moved_spec(exact_circle_spec(0.5), 2.0, 1.2)], "quad")
 select(R)
 bpy.ops.nproto.sketch_constrain()
 sk = sko.load(R)
@@ -361,14 +365,16 @@ ctx.view_layer.update()
 
 # unbind / bind, deleting a pin, dragging with dimensions
 su.unbind(ctx.scene, D1)
-check("driving -> reference: its relation is gone, a freedom more", su.drive_of(pn._data(D1)) is None and su.status(R)[0] == "1 DOF", su.status(R))
+check("driving -> reference: its relation is gone, a freedom more", su.drive_of(pn._data(D1)) is None and su.status(R)[0] == "2 DOF", su.status(R))
 rid, why = su.bind(ctx.scene, D3)
-check("the other width dimension can drive now", rid is not None and su.status(R)[0] == "Fully defined", (rid, why, su.status(R)))
-k, _ = an.pin_by_id(ctx.scene, pn._data(D3)["id"])
+check("the other width dimension can drive now (the circle still slides along its side: 1 freedom)", rid is not None
+      and su.status(R)[0] == "1 DOF", (rid, why, su.status(R)))
+gone = pn._data(D3)["id"]
+k, _ = an.pin_by_id(ctx.scene, gone)
 from blender_nurbs import annotmanage
 annotmanage.delete(ctx.scene, [ctx.scene.nproto_pins[k]])
-check("a deleted dimension takes its relation with it", su.status(R)[0] == "1 DOF"
-      and not any(r.get("pin") == pn._data(D3).get("id") for r in sko.load(R).relations) if False else su.status(R)[0] == "1 DOF", su.status(R))
+check("a deleted dimension takes its relation with it", su.status(R)[0] == "2 DOF"
+      and not any(r.get("pin") == gone for r in sko.load(R).relations), su.status(R))
 D1 = next(p for p in ctx.scene.nproto_pins if p.label == "D1")
 sk = sko.load(R)
 far = next(p for p, q in sk.points.items() if abs(q[0] - max(x[0] for x in pts(R))) < 1e-9 and abs(q[1]) > 1e-6)
@@ -397,10 +403,10 @@ check("an Angle dimension between them drives (45 degrees)", howA == "driving" a
 su.set_dim(ctx, DA, "60")
 ev = an.evaluate_pin(DA)
 sk = sko.load(G)
-far = [q for q in sk.points.values() if np.linalg.norm(q) > 1e-6]
-angs = sorted(math.degrees(math.atan2(q[1], q[0])) for q in far)
+dirs = [sk.pos(c["p"][1]) - sk.pos(c["p"][0]) for c in sk.curves.values()]
+cosa = abs(float(dirs[0] @ dirs[1])) / float(np.linalg.norm(dirs[0]) * np.linalg.norm(dirs[1]))
 check("typed 60: the lines stand 60 degrees apart, the dimension reads it", ev is not None and abs(ev["value"] - 60.0) < 1e-4
-      and abs((angs[-1] - angs[0]) - 60.0) < 1e-6, (ev and ev["value"], angs))
+      and abs(math.degrees(math.acos(cosa)) - 60.0) < 1e-9, (ev and ev["value"], math.degrees(math.acos(cosa))))
 
 # --- points moved by hand (Edit Mode), splines removed by hand ---------------------------------------------
 wipe()
@@ -447,6 +453,46 @@ d = pn._data(D)
 check("Constrain off: no sketch, the curves as they were, the dimension a plain one that still reads 5 m",
       r == {'FINISHED'} and not sko.is_sketch(R) and [len(s.points) for s in R.data.splines] == nsp
       and "drive" not in d and "sk" not in d["a"] and pn.text(ctx, D)[0] == "5 m", (d, pn.text(ctx, D)))
+
+# --- the shape tools draw into the current sketch too -------------------------------------------------------------
+wipe()
+select()
+bpy.ops.nproto.sketch_constrain()
+K = ctx.view_layer.objects.active
+K.location, K.rotation_euler = (1, 2, 0.5), (0.3, 0.2, 0.1)
+ctx.view_layer.update()
+from mathutils import Matrix
+from blender_nurbs.feature_ui import primitive_params
+MK = np.array(K.matrix_world)
+at = lambda u, v: (Matrix(MK.tolist()) @ Matrix.Translation((u, v, 0))).copy()
+T = at(1.5, 1.0)
+r = bpy.ops.nproto.draw_rectangle(data=json.dumps({"matrix": [list(row) for row in T], "op": "prim_rectangle", "name": "NURBS Rectangle",
+                                                   "params": primitive_params("prim_rectangle", width=3.0, depth=2.0, corner=0.0)}),
+                                  width=3.0, depth=2.0, corner=0.0)
+sk = sko.load(K)
+check("Rectangle with a sketch current (a turned one): drawn into it (no new object), level and upright sides kept, the sketch still current",
+      r == {'FINISHED'} and len(bpy.data.objects) == 1 and sorted(c["t"] for c in sk.curves.values()) == ["line"] * 4
+      and kinds(K) == ["horizontal", "horizontal", "vertical", "vertical"] and su.current(ctx) is K
+      and close(pts(K), [(0, 0), (0, 2), (3, 0), (3, 2)], 1e-6), (len(bpy.data.objects), kinds(K), pts(K)))
+T = at(3.0, 2.0)
+r = bpy.ops.nproto.draw_circle(data=json.dumps({"matrix": [list(row) for row in T]}), radius=0.5)
+sk = sko.load(K)
+circ = [c for c in sk.curves.values() if c["t"] == "circle"]
+check("Circle centred on a corner: a circle of the sketch, its centre joined to the corner",
+      r == {'FINISHED'} and len(bpy.data.objects) == 1 and len(circ) == 1 and abs(circ[0]["r"] - 0.5) < 1e-6
+      and kinds(K).count("coincident") == 1 and len(K.data.splines) == 2, (kinds(K), circ))
+T = at(8.0, 1.0)
+r = bpy.ops.nproto.draw_slot(data=json.dumps({"matrix": [list(row) for row in T], "op": "prim_slot", "name": "NURBS Slot",
+                                              "params": primitive_params("prim_slot", length=2.0, width=1.0)}), length=2.0, width=1.0)
+sk = sko.load(K)
+check("Slot: two lines and two arcs of the sketch, tangent where they meet",
+      r == {'FINISHED'} and len(bpy.data.objects) == 1 and sum(c["t"] == "arc" for c in sk.curves.values()) == 2
+      and kinds(K).count("tangent") == 4 and su.reading(K)["rep"]["ok"], (kinds(K), su.status(K)))
+select()
+T = at(0.0, 0.0)
+bpy.ops.nproto.draw_circle(data=json.dumps({"matrix": [list(row) for row in T]}), radius=0.5)
+check("with no sketch current the Circle tool makes its own object as before", len(bpy.data.objects) == 2
+      and not sko.is_sketch(ctx.view_layer.objects.active))
 
 # --- history: a body built from the sketch follows a dimension ------------------------------------------------
 wipe()

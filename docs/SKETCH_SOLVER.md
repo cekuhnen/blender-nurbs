@@ -1,13 +1,14 @@
-# Constrained Sketch: solver design (Phase 2, milestone 1)
+# Constrained Sketch: solver and UI design (Phase 2)
 
 Phase 2 of the dimensions proposal: an opt-in Constrained Sketch with our own
 solver. Free sketching stays the default; a sketch only gets relations when
 the user switches Constrain on for it. This note covers the data model, the
-solver and what milestone 1 builds. The UI is the next milestone.
+solver (milestone 1) and the UI on top of it (milestone 2, at the end).
 
 Code: `blender_nurbs/sketchsolve.py` (pure numpy: core, relations, the
 planar sketch model), `blender_nurbs/sketch.py` (the record on a curve
-object), `tests/test_sketchsolve.py`.
+object, reading curves as a sketch), `blender_nurbs/sketchui.py` (the UI),
+`tests/test_sketchsolve.py`, `tests/test_sketchui.py`.
 
 ## Decisions this builds on
 
@@ -132,6 +133,15 @@ direction, `cross(a, b)` the plane's signed area, `C, r` a centre and radius:
 | tangent, line and circle | `cross(u, C - A) - s r = 0`, `s` the stored side |
 | tangent, two circles | `|C2 - C1| - (s1 r1 + s2 r2) = 0`, signs by mode (outside, 2 in 1, 1 in 2) |
 | tangent where the two share a point P | line: `(P - C) . u = 0`; circles: `cross(P - C1, P - C2) = 0` |
+| midpoint: point at a line's middle | `cross(u, P - A) = 0`, `(P - (A + B)/2) . u = 0` |
+| equal, two lines | `|B1 - A1| - |B2 - A2| = 0` |
+| equal, two arcs or circles | `r1 - r2 = 0` |
+| fix | `P.x = x0`, `P.y = y0` (the place it had) |
+| symmetric: P, Q about a line | `(Q - P) . u = 0`, `cross(u, (P + Q)/2 - A) = 0` |
+
+A line can also be given as two points `[p, q]` in horizontal, vertical,
+parallel, perpendicular, length, angle, distance and on, so two points can
+be level with no line between them.
 
 Three choices matter:
 
@@ -266,9 +276,13 @@ confirm at a slightly moved state before reporting.
   origin and axes as targets.
 - `sketch.py`: the record on a curve object, writing the splines, solving
   an object, the scale rule.
-- Not yet: NURBS curves (G0 to G2 ends, rigid or scalable), equal,
-  symmetric, midpoint, fix, variables, references to other objects, 3D
-  relations (2b), all UI.
+- Added with the UI: midpoint, equal, fix, symmetric, lines given as two
+  points; `check(loose=True)` (names relations that depend on older ones
+  before the sketch is solved; used when a dimension is tried); a guard
+  that a line keeps a length (level and upright at once would otherwise
+  "hold" on a line shrunk to a point).
+- Not yet: NURBS curves (G0 to G2 ends, rigid or scalable), variables,
+  references to other objects, 3D relations (2b).
 
 ## Numbers (milestone 1, numpy, Apple Silicon)
 
@@ -297,31 +311,197 @@ A piece is dense in the prototype, so cost grows with the cube of a piece's
 size: fine to a few hundred unknowns per piece, the reason for the sparse
 C++ port beyond that.
 
-## Next milestone: the UI
+## Milestone 2: the UI
 
-In this order, each usable on its own:
+Code: `blender_nurbs/sketchui.py` (operators, overlay, the dimensions),
+the object-level functions in `sketch.py`, hooks in `drawtools.py`,
+`drawshapes.py`, `annotate.py` and `draw.py`. Tests: `tests/test_sketchui.py`
+(headless), `tests/test_sketch_gui.py` (a second Blender with simulated mouse
+and keys; not in CI).
 
-1. **Constrain toggle.** On a work plane: a new sketch object in the plane's
-   frame that the drawing tools draw into. On selected planar curves: join
-   them into one object, re-seat its frame on their plane, recognise lines,
-   polylines, exact arcs and circles (the forms the tools write); other
-   splines stay free. Off again: the curves stay, the record goes. Header
-   counter with the freedoms left; curves coloured free / fully defined /
-   conflicting from `state` and `problems`.
-2. **Dragging.** A modal drag on a point, a line's body or a circle's rim
-   calling `drag` per mouse move; Esc restores. Then "the splines win":
-   points moved with Blender's own tools are taken as drag targets.
-3. **Relations from snaps.** The drawing tools already know what a click
-   snapped to: End / Vertex / Close -> coincident, Edge / On Curve -> on,
-   Perpendicular and Tangent -> the same, A / Shift+A -> parallel /
-   perpendicular, a 0 or 90 degree lock -> horizontal / vertical. A
-   per-sketch toggle (remembered) switches keeping off. Glyphs in the
-   overlay next to each relation: hover shows its members, X deletes,
-   the suggested one of a conflict is marked.
-4. **Driving dimensions** (after the annotations branch is merged): a Phase 1
-   Linear / Aligned / Radius / Angle / Length pin whose anchors are in a
-   sketch becomes a relation with a value; click the value to type a number
-   or `=M1`; Ctrl-click makes it a reference again. A dimension that would
-   conflict is placed as a reference, with a note.
-5. With these: equal, midpoint, symmetric about an axis or line, fix.
-   Then NURBS curve ends (G0 to G2), variables, references to other objects.
+### The current sketch
+
+There is no "sketch mode" and no scene-level state. The **current sketch** is
+the active object when it is selected, in Object Mode, and carries a record.
+While one is current:
+
+- the drawing tools and Annotate work on its plane and along its axes
+  (`SketchMixin._work` returns the sketch's frame in place of the work plane);
+- its origin is a snap point, drawn with its X and Y axis lines;
+- Draw Line, Rectangle, Circle, Arc, Slot and Polygon draw into it;
+- the header shows its state, and the overlay its colours and glyphs.
+
+Selecting something else is all it takes to leave it.
+
+### Constrain
+
+`nproto.sketch_constrain` (Create Curves > Draw, and the
+Constrained Sketch panel), by what is selected:
+
+| Selected | Result |
+|---|---|
+| nothing | an empty sketch on the active work plane (the world's XY plane at the origin when the World is active), made current |
+| plain curve objects | one sketch object: the active curve's object keeps its name and history, the others are joined into it |
+| one sketch and plain curves | the curves are brought into the sketch (`sketch.absorb`); its relations stay |
+| one sketch, in step | Constrain off: the record goes, the curves stay as they are, dimensions become plain annotations at their last places |
+| one sketch whose splines were edited by hand | the curves are read again |
+
+**What is read** (`sketch.read_curves`): POLY and order-2 NURBS splines as
+lines; order-3 NURBS splines with Bezier knots as 3-CV pieces, each a line
+(collinear) or a circle arc; consecutive arc pieces about one centre are one
+arc, a full closed run a circle. These are the forms our own tools write
+(Draw Line, Rectangle, Slot, Circle, Arc, Polygon). A free-form spline, or
+curves that leave the plane, refuse the whole Constrain with a message;
+nothing is changed. NURBS curves in a sketch are a later milestone.
+
+Two traps that cost time here:
+
+- **The arc's centre comes from its points, not from its weight.** The
+  weight is a float32 `cos(half sweep)`; a centre computed from it is off in
+  the 8th digit and a radius of 1.5 read as 1.49999994. The centre is where
+  the radius at the first point (square to its tangent leg) meets the
+  bisector; the weight is only checked.
+- **Coordinates are read as the shortest decimal of the float32** (`2.7`,
+  not `2.700000048`) when the sketch keeps the object's own frame, so the
+  record holds the numbers the user typed.
+
+**Which frame** (`sketch.frame_for`): the active work plane when the curves
+lie on it; else the active object's own XY plane when they lie in it (the
+object is not moved); else a plane fitted to the points, X along the first
+line, the object's origin dropped onto it. The curves stay where they are in
+the world in every case.
+
+### Relations kept from geometry
+
+`sketch.infer` looks at new curves against the whole sketch and adds what is
+*exactly* there. The tolerance is `DRAWN_TOL` 1e-9 of the sketch's size for
+curves drawn with snaps (doubles), `READ_TOL` 1e-5 for existing curves
+(float32). Kept:
+
+- ends that meet, shared centres, a centre on an end: coincident;
+- an end on another line or arc: on, or midpoint when it is the middle;
+- a line along the sketch's X or Y: horizontal, vertical;
+- a line and an arc, or two arcs, that meet tangentially: tangent;
+- two lines that meet at a right angle and are not already level / upright:
+  perpendicular;
+- parallel only for lines drawn with Draw Line's **A** lock (two lines that
+  happen to run the same way keep nothing);
+- a point on the sketch's origin.
+
+Not kept: 15 degree steps other than level and upright (an angle dimension
+does that), equal lengths, points on the axes.
+
+After adding, the sketch is solved, and every new relation that `solve`
+reports as redundant, conflicting or unsolved is taken out again, newest
+first. So a rectangle keeps horizontal x 2 and vertical x 2 and not four
+perpendiculars on top, and the freedom count stays honest.
+
+`Curve.nproto_sketch_auto` ("Relations from Snaps", the panel, **A** in the
+Sketch tool) switches this off per sketch: then only joined ends are kept.
+
+### Colours, glyphs, the counter
+
+`sketchui.reading(obj)` caches the loaded sketch, `check()` and the display
+polylines per object, keyed on the raw record and the splines' shape.
+
+- Curves and points: **blue** with freedoms left, **near-black** when every
+  unknown of theirs is fixed, **red** in a conflict. A piece counts as fixed
+  from the solver's `free` mask, so half a sketch can already be dark.
+- Header (viewport, Analyze area) and panel: `N DOF`, `Fully defined`,
+  `Conflict`, `Edited` (splines changed by hand: Constrain reads them
+  again), plus `· n redundant`.
+- One glyph per relation at its curve (two-curve relations at both), stacked
+  when several sit on one curve: ● coincident, `on`, H, V, //, ⊥, T, M, =,
+  Fix, Sym. Red: conflicting or not reachable; orange: redundant; a white
+  frame marks the one the solver suggests removing.
+
+A relation that the solver cannot reach (horizontal on a side that is held
+upright) is **kept**, not refused: the sketch says Conflict and marks it.
+`check()` therefore reports rows that do not hold as `unsolved` even when it
+does not step.
+
+### The Sketch tool
+
+`nproto.sketch_edit` (Relations). Hover priority: a dimension's label, a
+glyph, a point, a curve or axis.
+
+| Input | Does |
+|---|---|
+| drag a point | it follows the mouse, the rest moves as little as possible (`drag`) |
+| drag a line / an arc or circle | both ends follow / the radius follows |
+| click a point, curve, axis | picks it (again: unpicks) |
+| H V C P N T E M F S | horizontal, vertical, coincident / on, parallel, perpendicular, tangent, equal, midpoint, fix, symmetric between the picks; the hint panel lights the ones that apply |
+| click a glyph, or X over one | removes that relation |
+| click a driving dimension's label | type a value, Enter |
+| Ctrl-click a dimension's label | driving / reference |
+| A (nothing picked) | relations from snaps on / off |
+| Esc | drops the picks, then ends; right click and Enter end |
+
+Each change is its own undo step. View navigation passes through.
+
+### Drawing into the sketch
+
+- **Draw Line** hands its segments to `sketchui.take_lines` with the lock
+  used for each (`A` matters). New points placed on each other exactly share
+  one id, so a closed polyline is closed in the record with no extra
+  relation.
+- **Rectangle, Circle, Arc, Slot, Polygon** make their object as always and
+  `sketchui.take_object` brings it into the sketch when it lies on the
+  plane. The shape's own object (and its editable primitive parameters) is
+  gone then: later size changes are drags or dimensions.
+- A curve drawn off the plane, or a free-form one (CV Curve), stays a free
+  curve object and says so.
+
+### Driving dimensions are the Phase 1 pins
+
+No second dimension system. A pin placed on a sketch (`sketchui.adopt`, from
+`annotate._commit`):
+
+1. Its anchors are tied to the sketch (`attach`): `"sk": point id | "O" |
+   curve id` in the anchor ref. Phase 1's point picks on curve corners are
+   world points with no object, so `attach` matches them to sketch points by
+   position, preferring the current sketch. `annotate.anchor` asks
+   `sketchui.live_ref` for the live position, so the dimension follows drags
+   and solves. A Linear pin's frame is rebased to the sketch, so horizontal
+   stays the sketch's X when the object is turned.
+2. A relation with the measured value is tried (`bind`): Linear h / v ->
+   distance along an axis, Aligned -> distance, Radius / Diameter -> radius,
+   Angle (two lines, or three points) -> angle, Length (of one line) ->
+   length. The relation stores `"pin"`, the pin `"drive": {obj, rid}`.
+3. When it would over-define the sketch (`check(loose=True)` names it), it
+   is removed again and the pin stays a **reference**: it still follows, it
+   just does not drive. The report says which it became.
+
+`set_dim` takes what a length or angle field takes: a number, a unit
+(`250cm`), a pin's name (`=D1/2`). A value the sketch cannot reach is put
+back with a message. Typed expressions are evaluated once; they are not kept
+as live links (variables are a later milestone). Deleting a pin removes its
+relation (`prune`, called from all three delete paths).
+
+Units and scale: values are world lengths; `sketch.py` divides by the
+object's uniform scale, so a typed 8 m is 8 m on a sketch scaled x 2.
+
+### Points moved by hand
+
+"The splines win": `sketch.sync(obj)` compares the splines with what the
+record would write. Same shape, points elsewhere -> `"moved"`: those points
+become a drag, so the relations hold again and the rest follows. Another
+shape -> `"edited"`: the state says so and Constrain reads the curves again.
+It runs at the start of every sketch action and from the panel's Solve; it
+does not run on every depsgraph update, so there is no live solving during an
+Edit Mode drag yet.
+
+### File load
+
+`fileload.py` empties `sketchui._state` and `GLYPHS` and resets `_tool`.
+
+### Not built
+
+- NURBS curves in a sketch (G0 to G2 ends), variables and live expressions,
+  references to other objects' geometry, 3D relations (2b).
+- CV Curve and the Ellipse do not draw into a sketch.
+- Arc length as a driving dimension; an Angle between two segments of one
+  polyline through Phase 1's edge picks (three points work).
+- Live solve while dragging CVs in Edit Mode.
+- The fixed colour is near-black as the proposal says; on Blender's dark
+  theme it is low in contrast and may want a theme-aware colour.

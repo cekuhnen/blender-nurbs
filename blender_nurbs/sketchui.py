@@ -678,7 +678,11 @@ def set_dim(context, p, text):
         if v is None:
             raise ValueError(f"'{text}' is no angle")
     else:
-        v = drawtools.parse_length(context, text)
+        v = measurefield.single(context, text, "LENGTH")        # a pinned measurement alone: exactly its value
+        if v is None:
+            v = drawtools.parse_length(context, text)
+            if context.scene.unit_settings.system != 'NONE':
+                v = float(str(np.float32(v)))                   # Blender's unit parser is single precision: 250cm is 2.5
         if rel["t"] == "radius" and d.get("dia"):
             v *= 0.5
         if not v > 0.0:
@@ -837,6 +841,29 @@ def take_lines(context, op, segs, locks=()):
     names = sorted({NAMES[sk.relation(r)["t"]] for r in kept})
     op.report({'INFO'}, f"{obj.name}: {len(new)} curve(s)" + (f", kept {', '.join(names)}" if names else "")
               + f" · {status(obj)[0]}")
+    _redraw()
+    return True
+
+
+def take_object(context, op, obj):
+    """A curve object a shape tool (Circle, Arc, Rectangle, Slot, Polygon)
+    just made goes into the current sketch when it lies on its plane and is
+    made of lines and arcs. Returns True when it did (obj is gone then)."""
+    host = current(context)
+    if host is None or obj is None or obj is host or obj.type != 'CURVE':
+        return False
+    try:
+        if sko.sync(host) == "edited":
+            return False
+        rep, new, kept = sko.absorb(host, [obj])
+    except SketchError as exc:
+        op.report({'INFO'}, f"{host.name}: {exc}. Drawn as a free curve")
+        return False
+    bpy.data.objects.remove(obj, do_unlink=True)
+    sk = sko.load(host)
+    names = sorted({NAMES[sk.relation(r)["t"]] for r in kept})
+    op.report({'INFO'}, f"{host.name}: {len(new)} curve(s)" + (f", kept {', '.join(names)}" if names else "")
+              + f" · {status(host)[0]}")
     _redraw()
     return True
 

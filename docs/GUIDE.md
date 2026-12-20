@@ -128,6 +128,23 @@ Every object with construction history shows a **Feature** box in the **Active O
 | **Project Curve** | Curves + the surface (active) | Curves on the surface, projected along the active work plane's normal (World Z when the World is active), the view or a world axis. Onto a flat face the result is exact: the curve's own CVs moved onto the plane along the direction (same degree, knots, weights and CV count), cut exactly where it runs over the face's edge. Onto a curved surface it is fitted within 1e-4 of its size. A curve that misses the surface leaves Adjust Last Operation open to change the direction. |
 | **Intersect** | Two surfaces | Their intersection curves. |
 
+### Constrained Sketch (relations and driving dimensions)
+
+Free sketching stays the default. **Constrain** (Create Curves > Draw) is opt-in per sketch: it turns curves into one sketch whose relations and dimensions hold, and off again it leaves the curves as they are. The sketch lives in its own object's frame: moving or turning the object never re-solves it, and horizontal / vertical mean along the sketch's own axes. Design notes: [SKETCH_SOLVER.md](SKETCH_SOLVER.md).
+
+| Tool | Inputs | Notes |
+|---|---|---|
+| **Constrain** | Nothing, planar curves, or a sketch | **Nothing selected:** an empty sketch on the active work plane, ready to draw into. **Planar curves** (lines, polylines, exact arcs and circles, as Draw Line, Rectangle, Slot, Circle, Arc and Polygon make them): one sketch object; what is exactly there is kept as relations (joined ends, an end on a curve or at a middle, level and upright lines, tangent arcs, right angles). Free-form curves and curves off the plane are refused for now. **A sketch and more curves:** brings them in. **A sketch alone:** Constrain off; the curves stay, the relations go, its dimensions become plain annotations. |
+| **Relations** (the Sketch tool) | The current sketch | Drag a point or a curve: it follows the mouse and the rest moves as little as it can. Click points, curves or the sketch's axes to pick them, then a key adds the relation between them: **H** horizontal, **V** vertical, **C** coincident / on curve, **P** parallel, **N** perpendicular, **T** tangent, **E** equal, **M** midpoint, **F** fix, **S** symmetric (two points and a line or axis); the hint panel lights the ones that apply. Click a relation's glyph (or **X** over it) to remove it. Click a driving dimension's value to type a new one (a number, *250cm*, *=D1/2*), **Ctrl**-click to switch it between driving and reference. **A** switches Relations from Snaps. Esc drops the picks, then ends. |
+
+**The current sketch** is simply the active, selected sketch object. While it is, the drawing tools and Annotate work on its plane, its origin (a snap point) and its X / Y axes are drawn, and **Draw Line, Rectangle, Circle, Arc, Slot and Polygon draw into it**, keeping what the snaps gave: an end on an end, on a curve, at a middle, level and upright segments, tangent arcs, right angles, and parallel when drawn with the **A** lock. **Relations from Snaps** (the Constrained Sketch panel, or A in the Sketch tool) switches that off for a sketch; then only joined ends are kept.
+
+**Driving dimensions** are the Annotate dimensions: Linear, Aligned, Radius / Diameter, Angle and Length placed on a sketch drive it (white), and one that would over-define it is placed as a reference (the style's colour) and says so. Deleting one removes its hold.
+
+**State:** curves with freedoms left are blue, fully fixed ones near-black, conflicting ones red, with the relation to remove framed in white. The viewport header shows the count: *3 DOF*, *Fully defined*, *Conflict*. A relation that cannot be reached is kept and shown, not refused. Points moved in Edit Mode are followed at the next sketch action (or Solve in the panel): the relations pull the rest after them; splines added or deleted by hand show *Edited*, and Constrain reads the curves again.
+
+Not yet: free-form (NURBS) curves in a sketch, variables and live expressions, relations to other objects, live solving during Edit Mode drags.
+
 ### CV Curve / Draw Line (sketch tools)
 
 Both are under Create Curves. You click in the 3D view to draw.

@@ -496,11 +496,14 @@ def more_relations():
     for k_, l_ in (("horizontal", la), ("vertical", lb), ("horizontal", lc), ("vertical", ld)):
         s.add(k_, l_)
     pp = s.add("perpendicular", la, lb)
-    s.add("length", la, value=5.0)                  # not reached yet: the sketch is not solved
+    ln5 = s.add("length", la, value=5.0)            # not reached yet: the sketch is not solved
     rep0, rep1 = s.check(), s.check(loose=True)
-    check("check() names nothing while a relation does not hold yet", rep0["redundant"] == [] and rep0["conflicting"] == [])
-    check("check(loose) names the repeated relation (square to: both are level / upright)",
-          [e["relation"] for e in rep1["problems"]] == [pp], rep1["problems"])
+    check("check() on an unsolved sketch: the relation that does not hold is unsolved, nothing told redundant yet",
+          rep0["redundant"] == [] and rep0["conflicting"] == [] and rep0["unsolved"] == [ln5] and not rep0["ok"], rep0["problems"])
+    check("check(loose) also names the repeated relation (square to: both are level / upright)",
+          rep1["redundant"] == [pp] and rep1["unsolved"] == [ln5], rep1["problems"])
+    s.solve()
+    check("... solved: check() holds and names the repeated one", s.check()["redundant"] == [pp] and s.check()["unsolved"] == [])
 
 more_relations()
 
