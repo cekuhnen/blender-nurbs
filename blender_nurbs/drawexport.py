@@ -491,12 +491,79 @@ def build(context, view, objs, annotations=True, edges=True, sil=True, hidden="H
 
 def bounds(dr, margin=5.0):
     pts = [L for _, _, L in dr["lines"]] + [np.array(t) for _, _, t in dr["solids"]]
-    pts += [np.array([[x - 0.35 * h * len(t), y - h], [x + 0.35 * h * len(t), y + h]]) for _, _, x, y, h, t in dr["texts"]]
+    pts += [np.array([[x - 0.42 * h * len(t), y - h], [x + 0.42 * h * len(t), y + h]]) for _, _, x, y, h, t in dr["texts"]]
     pts += [np.array([[x0, y0], [x1, y1]]) for _, _, x0, y0, x1, y1 in dr["frames"]]
     if not pts:
         return np.array([0.0, 0.0]), np.array([10.0, 10.0])
     P = np.vstack(pts)
     return P.min(0) - margin, P.max(0) + margin
+
+
+# --------------------------------------------------------------------------
+# Fitting on a page
+# --------------------------------------------------------------------------
+
+PAGES = {"A4": (297.0, 210.0), "A3": (420.0, 297.0), "A2": (594.0, 420.0), "A1": (841.0, 594.0),
+         "A0": (1189.0, 841.0), "LETTER": (279.4, 215.9), "TABLOID": (431.8, 279.4)}     # landscape, mm
+NOTE_MM = 3.5               # the scale note's text height
+
+
+def page_size(name, orient, wh):
+    """(width, height) mm of page name turned for orient (AUTO: as the drawing, size wh, is wider or taller)."""
+    W, H = PAGES[name]
+    if orient == "PORTRAIT" or (orient == "AUTO" and wh[1] > wh[0]):
+        W, H = H, W
+    return W, H
+
+
+def standard_ratio(f):
+    """The largest standard drawing ratio (1, 2, 5 times a power of ten: 1:1,
+    1:2, 1:5, 1:10 ... and 2:1, 5:1, 10:1 ...) at most f."""
+    if f <= 0.0:
+        return f
+    e = math.floor(math.log10(f))
+    for m in (5.0, 2.0, 1.0):
+        r = m * 10.0 ** e
+        if r <= f * (1.0 + 1e-9):
+            return r
+    return 0.5 * 10.0 ** e
+
+
+def ratio_text(r):
+    """A drawing ratio as written: 1:20, 2:1, 1:1."""
+    if r >= 1.0:
+        return f"{r:g}:1"
+    return f"1:{1.0 / r:.6g}"
+
+
+def scaled(dr, f):
+    """The drawing f times as large (about the origin: the world origin stays at 0)."""
+    out = dict(dr)
+    out["lines"] = [(ly, c, np.asarray(L) * f) for ly, c, L in dr["lines"]]
+    out["solids"] = [(ly, c, [(x * f, y * f) for x, y in T]) for ly, c, T in dr["solids"]]
+    out["texts"] = [(ly, c, x * f, y * f, h * f, t) for ly, c, x, y, h, t in dr["texts"]]
+    out["frames"] = [(ly, c, x0 * f, y0 * f, x1 * f, y1 * f) for ly, c, x0, y0, x1, y1 in dr["frames"]]
+    return out
+
+
+def fit(dr, page="A4", orient="AUTO", margin=10.0, standard=True, scale=1.0):
+    """dr (drawn at 1:scale) fitted on a page: (the drawing, page (w, h) mm,
+    the ratio it is at now (to the model; None: a perspective picture)).
+    standard: the next smaller standard ratio, so it stays to a scale one
+    can measure with; else as large as fits."""
+    lo, hi = bounds(dr, 0.0)
+    wh = np.maximum(hi - lo, 1e-9)
+    W, H = page_size(page, orient, wh)
+    room = np.array([W, H]) - 2.0 * margin - [0.0, 2.0 * NOTE_MM]    # (a line for the scale note)
+    f = float(min(room / wh))
+    to_model = 1.0 / scale                       # the drawing's ratio before fitting
+    if dr.get("scaled", True) and standard:
+        f = standard_ratio(f * to_model) / to_model
+    ratio = f * to_model if dr.get("scaled", True) else None
+    out = scaled(dr, f)
+    out["page"], out["margin"] = (W, H), float(margin)
+    out["note"] = ratio_text(ratio) if ratio is not None else "Not to scale"
+    return out, (W, H), ratio
 
 
 # --------------------------------------------------------------------------
@@ -512,9 +579,16 @@ def _esc(t):
 
 
 def to_svg(dr):
-    """The drawing as SVG text (millimetres, y down, white paper)."""
-    lo, hi = bounds(dr)
-    W, H = hi - lo
+    """The drawing as SVG text (millimetres, y down, white paper): on its page,
+    centred, with its scale note at the lower right, when fit() put it on one;
+    else on a sheet its own size."""
+    if dr.get("page"):
+        W, H = dr["page"]
+        c = 0.5 * np.add(*bounds(dr, 0.0)) - [0.0, NOTE_MM]      # (the drawing a little up, above the note)
+        lo, hi = c - [0.5 * W, 0.5 * H], c + [0.5 * W, 0.5 * H]
+    else:
+        lo, hi = bounds(dr)
+        W, H = hi - lo
     X = lambda x: x - lo[0]                    # noqa: E731
     Y = lambda y: hi[1] - y                    # noqa: E731
     out = ['<?xml version="1.0" encoding="UTF-8"?>',
@@ -547,6 +621,11 @@ def to_svg(dr):
             out.append(f'<text x="{X(x):.4f}" y="{Y(y) + 0.5 * h:.4f}" font-size="{h / 0.7:.4f}" '
                        f'fill="{_hex(c)}">{_esc(t)}</text>')
         out.append('</g>')
+    if dr.get("page") and dr.get("note"):
+        m = dr.get("margin", 10.0)
+        out.append(f'<text id="scale" x="{W - m:.4f}" y="{H - m:.4f}" font-size="{NOTE_MM / 0.7:.4f}" '
+                   f'font-family="Helvetica, Arial, sans-serif" text-anchor="end" fill="#000000">'
+                   f'{_esc(dr["note"])}</text>')
     out.append('</svg>')
     return "\n".join(out) + "\n"
 
@@ -690,6 +769,20 @@ class NPROTO_OT_export_drawing(bpy.types.Operator, ExportHelper):
     selected_only: BoolProperty(name="Selected Only", default=False, description="Only the selected objects' lines")
     scale: FloatProperty(name="Scale 1:", default=1.0, min=1e-4, soft_max=1000.0,
                          description="Drawing scale of an orthographic view (1:1 is true size; 2 halves it)")
+    page: EnumProperty(name="Fit to Page", default="NONE",
+                       items=[("NONE", "Off", "The drawing at Scale, on a sheet its own size"),
+                              ("A4", "A4", "297 x 210 mm"), ("A3", "A3", "420 x 297 mm"), ("A2", "A2", "594 x 420 mm"),
+                              ("A1", "A1", "841 x 594 mm"), ("A0", "A0", "1189 x 841 mm"),
+                              ("LETTER", "Letter", "11 x 8.5 in"), ("TABLOID", "Tabloid", "17 x 11 in")],
+                       description="SVG: scale the drawing to fit this page, centred, with its scale noted")
+    orientation: EnumProperty(name="Orientation", default="AUTO",
+                              items=[("AUTO", "Auto", "Landscape for a wide drawing, portrait for a tall one"),
+                                     ("LANDSCAPE", "Landscape", ""), ("PORTRAIT", "Portrait", "")])
+    standard_scale: BoolProperty(name="Standard Scale", default=True,
+                                 description="Fit at the next smaller standard scale (1:1, 1:2, 1:5, 1:10, 1:20 ... "
+                                             "or 2:1, 5:1 ...), not as large as fits")
+    margin: FloatProperty(name="Margin (mm)", default=10.0, min=0.0, soft_max=50.0,
+                          description="Page margin, in millimetres")
     colors: EnumProperty(name="Colours", default="BLACK",
                          items=[("BLACK", "Black", "Black on white"), ("SHOWN", "As Shown", "The annotations' colours")])
 
@@ -719,7 +812,18 @@ class NPROTO_OT_export_drawing(bpy.types.Operator, ExportHelper):
         col.prop(self, "silhouettes")
         col.prop(self, "hidden")
         col.prop(self, "selected_only")
-        lay.prop(self, "scale")
+        svg = self.format == "SVG"
+        col = lay.column()
+        col.active = svg
+        col.prop(self, "page")
+        sub = col.column()
+        sub.active = svg and self.page != "NONE"
+        sub.prop(self, "orientation")
+        sub.prop(self, "standard_scale")
+        sub.prop(self, "margin")
+        row = lay.row()
+        row.active = not (svg and self.page != "NONE")
+        row.prop(self, "scale")
         lay.prop(self, "colors")
 
     def execute(self, context):
@@ -733,12 +837,17 @@ class NPROTO_OT_export_drawing(bpy.types.Operator, ExportHelper):
         s = getattr(context.preferences.system, "ui_scale", 1.0) or 1.0
         dr = build(context, View.from_rv3d(region, rv3d), objects(context, self.selected_only),
                    self.annotations, self.edges, self.silhouettes, self.hidden, self.scale, self.colors, s)
+        on = ""
+        if fmt == "SVG" and self.page != "NONE":
+            dr, wh, ratio = fit(dr, self.page, self.orientation, self.margin, self.standard_scale, self.scale)
+            on = f" at {dr['note']} on {self.page.title() if len(self.page) > 2 else self.page}" \
+                 if ratio is not None else f" on {self.page}"
         text = to_dxf(dr) if fmt == "DXF" else to_svg(dr)
         with open(self.filepath, "w", encoding="ascii" if fmt == "DXF" else "utf-8", newline="\n") as f:
             f.write(text)
         n = len(dr["texts"])
-        msg = f"Drawing: {len(dr['lines'])} lines, {n} labels" + ("" if dr["scaled"] else
-                                                                   "; a perspective view: not to scale")
+        msg = f"Drawing: {len(dr['lines'])} lines, {n} labels{on}" + ("" if dr["scaled"] else
+                                                                       "; a perspective view: not to scale")
         self.report({'INFO'} if dr["scaled"] else {'WARNING'}, msg)
         return {'FINISHED'}
 

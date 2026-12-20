@@ -169,6 +169,49 @@ check("... Ø as %%c, Δ as \\U+0394, ± as %%p", any(v.startswith("%%c") for c,
       and "\\U+0394 0.2 m %%p" in dxf)
 check("... the hidden layer dashed", "DASHED" in [v for c, v in pairs[pairs.index(("  2", "HIDDEN")):][:6]])
 
+# --- fit to page (SVG) ------------------------------------------------------------------------------------------------
+check("standard ratios: the next smaller of 1, 2, 5 x 10^n",
+      [dx.standard_ratio(x) for x in (0.0473, 0.1, 0.3, 1.0, 1.7, 7.0, 0.009)] == [0.02, 0.1, 0.2, 1.0, 1.0, 5.0, 0.005]
+      and [dx.ratio_text(r) for r in (0.02, 1.0, 5.0)] == ["1:50", "1:1", "5:1"])
+dr1 = dx.build(ctx, vw, [Bx], annotations=False, hidden="DASHED")
+lo1, hi1 = dx.bounds(dr1, 0.0)
+fd, (W, H), r = dx.fit(dr1, "A4", "AUTO", 10.0, True)
+exact = min((297.0 - 20) / (hi1 - lo1)[0], (210.0 - 20 - 2 * dx.NOTE_MM) / (hi1 - lo1)[1])
+check("box on A4: landscape, at the standard scale just under the exact fit", (W, H) == (297.0, 210.0)
+      and r == dx.standard_ratio(exact) and r <= exact and r > exact / 2.5, (r, exact))
+check("... every line exactly that much smaller (a measurable scale)",
+      np.allclose(sorted(plen(L) for _, _, L in fd["lines"]), sorted(r * plen(L) for _, _, L in dr1["lines"])))
+lo2, hi2 = dx.bounds(fd, 0.0)
+check("... it fits inside the margins", np.all(hi2 - lo2 <= [277.0, 190.0 - 2 * dx.NOTE_MM]), hi2 - lo2)
+svg = dx.to_svg(fd)
+root = ET.fromstring(svg)
+ns = "{http://www.w3.org/2000/svg}"
+note = root.find(f".//{ns}text[@id='scale']")
+check("... the SVG is the A4 page, with its scale noted", root.get("width") == "297.000mm" and root.get("height") == "210.000mm"
+      and note is not None and note.text == dx.ratio_text(r), (root.get("width"), note is not None and note.text))
+pts = np.array([[float(v) for v in p.split(",")] for pl in root.iter(ns + "polyline") for p in pl.get("points").split()])
+check("... all its lines on the page, inside the margins, and centred across",
+      pts[:, 0].min() >= 10 - 1e-6 and pts[:, 0].max() <= 287 + 1e-6 and pts[:, 1].min() >= 10 - 1e-6
+      and pts[:, 1].max() <= 200 + 1e-6 and abs(0.5 * (pts[:, 0].min() + pts[:, 0].max()) - 148.5) < 1e-6,
+      (pts.min(0), pts.max(0)))
+fd2, wh2, r2 = dx.fit(dr1, "A4", "AUTO", 10.0, False)
+check("Standard Scale off: as large as fits", np.isclose(r2, exact), (r2, exact))
+fd3, wh3, r3 = dx.fit(dr1, "A3", "PORTRAIT", 10.0, True)
+check("A3 portrait: 297 x 420", wh3 == (297.0, 420.0) and r3 >= r)
+tall = dx.scaled(dr1, 1.0)
+tall["lines"] = [(ly, c, L[:, ::-1]) for ly, c, L in dr1["lines"]]
+check("Auto: a tall drawing goes on a portrait page", dx.fit(tall, "A4")[1] == (210.0, 297.0))
+fds, _, rs = dx.fit(dx.build(ctx, vw, [Bx], annotations=False, scale=10.0), "A4", scale=10.0)
+check("drawn at 1:10 first: the same ratio to the model", np.isclose(rs, r), (rs, r))
+pv = dict(dr1, scaled=False)
+fp, _, rp = dx.fit(pv, "A4", standard=True)
+check("a perspective picture: fitted as large as it goes, 'Not to scale'", rp is None and fp["note"] == "Not to scale"
+      and np.isclose(max((dx.bounds(fp, 0.0)[1] - dx.bounds(fp, 0.0)[0]) / [277.0, 190.0 - 2 * dx.NOTE_MM]), 1.0))
+fa, _, ra = dx.fit(dr, "A3")
+check("with annotations: texts, arrows and their places scale with the rest", len(fa["texts"]) == len(dr["texts"]) > 0
+      and all(np.isclose(a[4], ra * b[4]) and np.isclose(a[2], ra * b[2]) for a, b in zip(fa["texts"], dr["texts"]))
+      and np.allclose(np.array(fa["solids"][0][2]), ra * np.array(dr["solids"][0][2])), ra)
+
 tmp = tempfile.mkdtemp()
 p_svg = os.path.join(tmp, "view.svg")
 open(p_svg, "w", encoding="utf-8").write(svg)

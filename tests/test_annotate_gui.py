@@ -505,6 +505,14 @@ def gui():
         dxf = open(p_dxf, encoding="ascii").read() if os.path.isfile(p_dxf) else ""
         check("... and a DXF of it", r2 == {'FINISHED'} and dxf.count("  0\nTEXT\n") == len(tx) and dxf.endswith("EOF\n"),
               (r2, dxf.count("  0\nTEXT\n"), len(tx)))
+        p_a4 = os.path.join(shots, "front_a4.svg")
+        with over():
+            r4 = bpy.ops.nproto.export_drawing(filepath=p_a4, format='SVG', hidden='DASHED', page='A4')
+        ra4 = ET.fromstring(open(p_a4, encoding="utf-8").read()) if os.path.isfile(p_a4) else None
+        note = ra4.find(f".//{ns}text[@id='scale']") if ra4 is not None else None
+        check("Fit to Page A4: an A4 landscape SVG at a standard scale, noted", r4 == {'FINISHED'}
+              and ra4.get("width") == "297.000mm" and ra4.get("height") == "210.000mm"
+              and note is not None and note.text.startswith("1:"), (r4, note is not None and note.text))
         from blender_nurbs import drawexport as dx
         a3, rg, rv = dx.view3d(ctx)
         dr = dx.build(ctx, dx.View.from_rv3d(rg, rv), dx.objects(ctx), scale=1.0)
