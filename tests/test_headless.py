@@ -5354,6 +5354,9 @@ _not_tools = {"add_primitive", "cvs_cancel", "cvs_done", "click_continuity", "cy
               "measure_copy",   # Copy Measurements: the Analyze panel's Selection box
               "measure_pin_remove", "measure_pin_clear", "measure_pin_copy", "measure_pin_selection", "measure_pin_comb",   # Analyze > Measurements
               "measure_to_field",                                                 # a number field's right-click menu
+              "annotate", "annot_style_add",   # Annotate and its style: the Analyze panel, under Measure
+              "annot_select", "annot_click", "annot_edit", "annot_move", "annot_restyle",   # Measurements: Select by Type, rows
+              "export_drawing",   # Export Drawing: File > Export and the Measurements header
               "delete_faces_key", "remove_edges_key", "remove_faces_key",   # X / Delete / Shift with picks (keymap)
               "square"}     # Square: merged into Patch (Quad Sided); kept for older files, off the menus
 _all_tools = {"nproto." + n for n in dir(bpy.ops.nproto)

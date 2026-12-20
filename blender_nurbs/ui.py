@@ -463,7 +463,8 @@ def draw_analyze(col, context):
     (sidebar and the viewport header's Analyze popover)."""
     v = context.window_manager.nproto_view
     col.operator("nproto.measure", icon='DRIVER_DISTANCE')
-    from . import measureinfo, measurepin
+    from . import annotate, measureinfo, measurepin
+    annotate.draw_panel(col, context)
     measureinfo.draw_panel(col, context)
     measurepin.draw_panel(col, context)
     col.separator(factor=0.5)
