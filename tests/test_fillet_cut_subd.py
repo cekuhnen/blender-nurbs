@@ -14,6 +14,9 @@ sys.path.insert(0, ROOT)
 import blender_nurbs
 blender_nurbs.register()
 from blender_nurbs import jobs, store, subd_brep
+sys.path.insert(0, os.path.join(ROOT, "blender_nurbs", "kernel"))
+import worker as W            # (before anything loads the kernel: it registers once)
+import rimfillet as rf
 
 ok = True
 def check(name, cond, extra=""):
@@ -145,6 +148,78 @@ for r in (0.02, 0.2):
     check(f"inner corner, r {r}: filleted", res == {'FINISHED'}, res)
     if res == {'FINISHED'}:
         inspect(b0, o, f"inner corner, r {r}", r, 1.0)
+
+# sections only where the surface misses them. By a fold another layer of the surface lies within the tolerance,
+# and the kernel's nearest point there was taken for the section's own place: up to 100 sections in a strip
+text = cut(subd_brep.convert(ctx, cage(), g2=True, live=True)[0])
+b = store.brep_from_text(text)
+most, skinned, last = [0], rf._skinned, []
+
+
+def counted(sm, ext, nodes, between, r, tol):
+    srf, nodes = skinned(sm, ext, nodes, between, r, tol)
+    most[0] = max(most[0], len(nodes))
+    last[:] = [srf, nodes, r, tol]
+    return srf, nodes
+
+
+rf._skinned = counted
+lo, hi = (np.array(v, float) for v in b.bounding_box())
+edges = b.edges()
+res, info = rf.build(W, b, [edges[i] for i in rim(b)], 0.4, float(np.linalg.norm(hi - lo)))
+check("a rim with mitres: a closed solid", res.is_manifold_solid() and info["mitres"] == 4, info)
+check("no strip filled up with sections", most[0] <= 60, f"at most {most[0]}")
+
+
+class Astray:
+    """The kernel module, its nearest point always at the surface's far corner."""
+    def surface_closest_point(self, srf, q):
+        return None, [(srf.u_domain()[1], srf.v_domain()[1])], 0.0
+
+
+srf, nodes, r, tol = last
+us = rf._node_params(nodes)
+u0, u1 = srf.u_domain()
+at = tuple(float(u0 + (u1 - u0) * us[k] / us[-1]) for k in (1, 0, 2))
+H, n = nodes[1][1]
+check("a section is looked for at its own place", rf._holds(Astray(), srf, H, n, r, tol, at=at))
+check("a section off the surface is still refused", not rf._holds(W.sm, srf, H + np.outer(H[:, 3], [*(50 * tol * n), 0.0]),
+                                                               n, r, tol, at=at))
+for name, f, x in (("a cubic", lambda t: t ** 3 - 0.2, 0.2 ** (1 / 3)), ("falling", lambda t: math.exp(-3 * t) - 0.5, math.log(2) / 3),
+                   ("a jump", lambda t: 1.0 if t > 0.7 else -2.0, 0.7)):
+    check(f"root of {name}", abs(rf._zero(f, 0.0, 1.0, f(0.0), f(1.0), 1e-12) - x) < 1e-11)
+
+# a top rail that never turns back, whose straight stretches still cross themselves: segments in line on
+# one side meet with a zero cross product, and those short stretches are passed over, so no fold is left.
+# That raised IndexError (both of rimfillet's tries lost, and the kernel's fitted fillet taken instead, kinked
+# by 9.5 deg on a dashboard-like panel). An octagon with sides along the axes, 24 points round it
+class _Flat:
+    flat, an, tol = True, np.array([0.0, 0.0, 1.0]), 1e-9
+
+
+class _Octagon:
+    rim, n = _Flat(), 1
+    P = np.array([(-1, -2), (-0.5, -2), (0, -2), (0.5, -2), (1, -2), (1.5, -1.5), (2, -1), (2, -0.5), (2, 0),
+                  (2, 0.5), (2, 1), (1.5, 1.5), (1, 2), (0.5, 2), (0, 2), (-0.5, 2), (-1, 2), (-1.5, 1.5),
+                  (-2, 1), (-2, 0.5), (-2, 0), (-2, -0.5), (-2, -1), (-1.5, -1.5)], float)
+
+    def at(self, u, v):
+        k = len(self.P)
+        x = u * k
+        i = int(math.floor(x)) % k
+        a, b = self.P[i], self.P[(i + 1) % k]
+        p = a + (x - math.floor(x)) * (b - a)
+        return np.array([p[0], p[1], 0.0]), np.array([*(k * (b - a)), 0.0]), None
+
+    def pace(self, u, v):
+        return 1.0
+
+
+try:
+    got = rf._folds(_Octagon())
+except Exception as exc:
+    got = f"{type(exc).__name__}: {exc}"
+check("a rail that never turns back: no fold", got == [], got)
 
 jobs.shutdown()
 print("ALL OK" if ok else "SOME FAILED")
