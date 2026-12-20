@@ -1,0 +1,186 @@
+"""Export Drawing (SVG / DXF):  python3 tools/run_headless.py tests/test_drawexport.py
+
+Orthographic views made from matrices (no window): a box seen from a corner
+(9 edges seen, the 3 at the far bottom corner hidden), a cylinder from a
+little above (its outlines, the back of the bottom rim hidden), a dimension
+and a note (lines broken around labels), scale, both writers parsed back,
+and the SVG imported into Blender."""
+import os, re, sys, tempfile
+import xml.etree.ElementTree as ET
+import bpy
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+import blender_nurbs
+blender_nurbs.register()
+from blender_nurbs import annotate as an, drawexport as dx, measurepin as pn
+
+ok = True
+def check(name, cond, extra=""):
+    global ok
+    print(("PASS " if cond else "FAIL ") + name, extra)
+    ok &= bool(cond)
+
+ctx = bpy.context
+for o in list(bpy.data.objects):
+    bpy.data.objects.remove(o)
+us = ctx.scene.unit_settings
+us.system, us.scale_length = 'METRIC', 1.0
+
+
+def ortho(d, W=1000, H=800, half=5.0, target=(0, 0, 0)):
+    """An orthographic View looking along -d (d: toward the eye), Z up, half
+    the width `half` units across."""
+    d = np.asarray(d, float) / np.linalg.norm(d)
+    r = np.cross([0.0, 0, 1], d); r /= np.linalg.norm(r)
+    u = np.cross(d, r)
+    C = np.eye(4); C[:3, 0], C[:3, 1], C[:3, 2], C[:3, 3] = r, u, d, np.asarray(target, float) + 20 * d
+    V = np.linalg.inv(C)
+    Pm = np.diag([1.0 / half, 1.0 / (half * H / W), -0.01, 1.0]) @ V
+    return dx.View(W, H, Pm, V, False)
+
+
+def plen(L):
+    return float(np.linalg.norm(np.diff(L, axis=0), axis=1).sum())
+
+
+blf_ok = True
+try:
+    import blf
+    w, h = blf.dimensions(0, "2 m")
+    blf_ok = w > 0
+except Exception as exc:
+    blf_ok = False
+check("text can be measured here (blf)", blf_ok)
+
+# --- a box seen from a corner -----------------------------------------------------------------------------------
+bpy.ops.nproto.add_primitive(kind="BOX", width=2, depth=1.5, height=1); Bx = ctx.active_object
+ctx.view_layer.update()
+bb = np.array([list(v) for v in Bx.bound_box]); lo, hi = bb.min(0), bb.max(0)
+eyed = np.array([1.0, -2.0, 1.5])
+vw = ortho(eyed)
+corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+far = corners[np.argmin(corners @ eyed)]
+dr = dx.build(ctx, vw, [Bx], annotations=False, hidden="DASHED")
+vis = [L for ly, _, L in dr["lines"] if ly == "VISIBLE"]
+hid = [L for ly, _, L in dr["lines"] if ly == "HIDDEN"]
+check("box from a corner: 9 edges seen, 3 hidden (dashed), each one straight piece",
+      len(vis) == 9 and len(hid) == 3 and all(len(L) == 2 for L in vis + hid), (len(vis), len(hid)))
+o, k = vw.paper(1000.0, 1.0)
+farpx = (vw.project(far)[0][0] - o) * k
+check("... the hidden ones meet at the far bottom corner",
+      all(min(np.linalg.norm(L - farpx, axis=1)) < 1e-6 for L in hid), farpx)
+proj = lambda P: (vw.project(np.atleast_2d(P))[0] - o) * k           # noqa: E731
+want = sorted(float(np.linalg.norm(proj(a) - proj(b))) for a in corners for b in corners
+              if np.isclose(np.abs(a - b) > 1e-9, [1, 0, 0]).all() or np.isclose(np.abs(a - b) > 1e-9, [0, 1, 0]).all()
+              or np.isclose(np.abs(a - b) > 1e-9, [0, 0, 1]).all())[::2]
+got = sorted(plen(L) for L in vis + hid)
+check("... their lengths: the edges as seen, in mm at 1:1 (1 m = 1000 mm)", np.allclose(got, want, atol=1e-6),
+      (got, want))
+check("... 1:1 in this view: 100 px a metre -> 10 mm a pixel", np.isclose(k, 10.0), k)
+dr = dx.build(ctx, vw, [Bx], annotations=False, hidden="HIDE")
+check("Hide: only the 9", len(dr["lines"]) == 9 and {ly for ly, _, _ in dr["lines"]} == {"VISIBLE"})
+dr = dx.build(ctx, vw, [Bx], annotations=False, hidden="SHOW")
+check("Show: all 12 drawn", len(dr["lines"]) == 12 and {ly for ly, _, _ in dr["lines"]} == {"VISIBLE"})
+dr2 = dx.build(ctx, vw, [Bx], annotations=False, hidden="SHOW", scale=2.0)
+check("Scale 1:2 halves every length", np.allclose(sorted(plen(L) for _, _, L in dr2["lines"]),
+                                                   sorted(0.5 * plen(L) for _, _, L in dr["lines"])))
+check("... and the world origin stays at 0", np.allclose(vw.paper(1000.0, 2.0)[0], vw.project([0, 0, 0])[0][0]))
+
+# --- a cylinder from a little above: its outlines ----------------------------------------------------------------
+bpy.ops.nproto.add_primitive(kind="CYLINDER", radius=0.5, height=1.0, caps=True); Cy = ctx.active_object
+Cy.location = (4.0, 0, 0); ctx.view_layer.update()
+cb = np.array([list(v) for v in Cy.bound_box]); clo, chi = cb.min(0) + [4, 0, 0], cb.max(0) + [4, 0, 0]
+vc = ortho([0.0, -1.0, 0.35], target=(4, 0, 0))
+dr = dx.build(ctx, vc, [Cy], annotations=False, hidden="DASHED", sil=False)
+dr_s = dx.build(ctx, vc, [Cy], annotations=False, hidden="DASHED", sil=True)
+o, k = vc.paper(1000.0, 1.0)
+cx = float(((vc.project([4.0, 0, 0])[0][0] - o) * k)[0])
+extra = [L for ly, _, L in dr_s["lines"] if ly == "VISIBLE"][len([1 for ly, _, _ in dr["lines"] if ly == "VISIBLE"]):]
+sx = sorted(float(np.mean(L[:, 0])) - cx for L in extra)
+check("cylinder: its two outlines, at x = ±0.5 m (±500 mm) from its axis, vertical",
+      len(extra) == 2 and np.allclose(sx, [-500, 500], atol=5.0)
+      and all(np.ptp(L[:, 0]) < 5.0 for L in extra), (len(extra), sx))
+check("... no line down its middle (its seam is no edge on a drawing)",
+      not [L for _, _, L in dr_s["lines"] if np.ptp(L[:, 0]) < 5.0 and abs(np.mean(L[:, 0]) - cx) < 5.0],
+      [np.round(L[[0, -1]]) for _, _, L in dr_s["lines"] if np.ptp(L[:, 0]) < 5.0])
+hl = [L for ly, _, L in dr["lines"] if ly == "HIDDEN"]
+zb = (vc.project([4.0, 0, clo[2]])[0][0] - o) * k
+check("... the back half of the bottom rim hidden (one dashed piece, above its front)",
+      len(hl) >= 1 and all(np.mean(L[:, 1]) > zb[1] for L in hl), [np.mean(L[:, 1]) for L in hl])
+check("... the top rim all seen", not [L for L in hl if np.mean(L[:, 1]) > ((vc.project([4.0, 0, chi[2]])[0][0] - o) * k)[1]])
+
+# --- annotations: a dimension and a note; lines broken around labels ----------------------------------------------
+c0, c1 = np.array([lo[0], lo[1], hi[2]]), np.array([hi[0], lo[1], hi[2]])
+an.ensure_styles(ctx.scene)
+pd = an.add(ctx.scene, {"kind": "linear", "a": pn.point_ref(c0, Bx), "b": pn.point_ref(c1, Bx),
+                        "frame": {"obj": Bx.name, "x": [1.0, 0, 0], "y": [0, 0, 1.0]}, "mode": "h", "off": 0.4})
+mid = 0.5 * (np.array([lo[0], lo[1], lo[2]]) + np.array([hi[0], lo[1], lo[2]]))
+pnote = an.add(ctx.scene, {"kind": "note", "a": pn.point_ref(c0, Bx), "lead": list(mid - c0)}, text="cut here")
+pr = an.add(ctx.scene, {"kind": "radius", "a": pn.element_ref(("E", Cy.name, 0), at=np.array([4.5, 0, hi[2]])),
+                        "lead": [0.4, 0, 0.4], "dia": True})
+vf = ortho([0.2, -1.0, 0.25], target=(1.5, 0, 0))
+dr = dx.build(ctx, vf, [Bx, Cy], hidden="HIDE")
+texts = {t: (x, y, h) for _, _, x, y, h, t in dr["texts"]}
+check("the dimension's text and the note's", "2 m" in texts and "cut here" in texts, list(texts))
+check("a diameter keeps its Ø", any(t.startswith("Ø") for t in texts), list(texts))
+o, k = vf.paper(1000.0, 1.0)
+at = an.evaluate_pin(pd)["at"]
+check("the text sits where the label is drawn", np.allclose(texts["2 m"][:2], (vf.project(at)[0][0] - o) * k, atol=1e-6),
+      (texts["2 m"], (vf.project(at)[0][0] - o) * k))
+dims = [L for ly, _, L in dr["lines"] if ly == "DIMENSIONS"]
+check("its lines: the dimension line (broken at its text) and two extension lines, arrows as solids",
+      len(dims) >= 4 and len(dr["solids"]) >= 2, (len(dims), len(dr["solids"])))
+nx, ny, nh = texts["cut here"]
+bottom = (vf.project(np.array([[lo[0], lo[1], lo[2]], [hi[0], lo[1], lo[2]]]))[0] - o) * k
+pieces = [L for ly, _, L in dr["lines"] if ly == "VISIBLE"
+          and np.all(np.abs(np.cross(L - bottom[0], bottom[1] - bottom[0]) / np.linalg.norm(bottom[1] - bottom[0])) < 1e-3)]
+check("the front bottom edge runs under the note: broken into two pieces around it, the gap at the label",
+      len(pieces) == 2 and min(plen(L) for L in pieces) > 0 and
+      all(np.linalg.norm(L - [nx, ny], axis=1).min() > 0.5 * nh for L in pieces), [len(L) for L in pieces])
+check("text height from the style (12 px, scaled like the model)", np.isclose(texts["2 m"][2], 0.7 * 12 * k), texts["2 m"])
+
+# --- writers -----------------------------------------------------------------------------------------------------------
+pdv = an.add(ctx.scene, {"kind": "note", "a": pn.point_ref(c1, Bx), "lead": [0.3, 0, 0.3]}, text="Δ 0.2 m ±")
+dr = dx.build(ctx, vf, [Bx, Cy], hidden="DASHED")
+svg = dx.to_svg(dr)
+root = ET.fromstring(svg)
+ns = "{http://www.w3.org/2000/svg}"
+n_poly = len(root.findall(f".//{ns}polyline"))
+check("SVG: parses, one polyline a line, arrows as polygons, texts", n_poly == len(dr["lines"])
+      and len(root.findall(f".//{ns}polygon")) == len(dr["solids"]) and len(root.findall(f".//{ns}text")) == len(dr["texts"]),
+      (n_poly, len(dr["lines"])))
+check("... in millimetres, a dashed hidden group", root.get("width").endswith("mm")
+      and root.find(f".//{ns}g[@id='hidden']").get("stroke-dasharray") is not None)
+check("... Δ and Ø as they are (UTF-8)", "Δ 0.2 m ±" in svg and "Ø" in svg)
+dxf = dx.to_dxf(dr)
+lines = dxf.split("\n")
+pairs = list(zip(lines[0::2], lines[1::2]))
+check("DXF: group code / value pairs throughout, ASCII", all(c.strip().lstrip("-").isdigit() for c, _ in pairs)
+      and all(ord(ch) < 128 for ch in dxf) and pairs[-1] == ("  0", "EOF"), pairs[-1])
+ents = [v for c, v in pairs if c.strip() == "0"]
+n_ent = ents.count("LINE") + ents.count("POLYLINE") - len(dr["frames"])
+check("... one LINE or POLYLINE a line, SOLIDs, TEXTs; R12 with layers", n_ent == len(dr["lines"])
+      and ents.count("SOLID") == len(dr["solids"]) and ents.count("TEXT") == len(dr["texts"])
+      and ("  1", "AC1009") in pairs and all(("  2", ly) in pairs for ly in ("VISIBLE", "HIDDEN", "DIMENSIONS", "TEXT")),
+      (n_ent, len(dr["lines"])))
+check("... Ø as %%c, Δ as \\U+0394, ± as %%p", any(v.startswith("%%c") for c, v in pairs if c.strip() == "1")
+      and "\\U+0394 0.2 m %%p" in dxf)
+check("... the hidden layer dashed", "DASHED" in [v for c, v in pairs[pairs.index(("  2", "HIDDEN")):][:6]])
+
+tmp = tempfile.mkdtemp()
+p_svg = os.path.join(tmp, "view.svg")
+open(p_svg, "w", encoding="utf-8").write(svg)
+open(os.path.join(tmp, "view.dxf"), "w", encoding="ascii", newline="\n").write(dxf)
+print("files in", tmp)
+before = set(bpy.data.objects)
+try:
+    bpy.ops.import_curve.svg(filepath=p_svg)
+    got = [o for o in bpy.data.objects if o not in before]
+    check("Blender imports the SVG: curves for its lines", len(got) > 0 and all(o.type == 'CURVE' for o in got), len(got))
+except AttributeError:
+    print("SKIP Blender's SVG importer is not here")
+
+print("ALL OK" if ok else "SOME FAILED")
+sys.exit(0 if ok else 1)

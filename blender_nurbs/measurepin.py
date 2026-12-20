@@ -518,6 +518,7 @@ def draw_panel(col, context):
         head.prop(sc, "nproto_pins_show", text="", emboss=False,
                   icon='HIDE_OFF' if sc.nproto_pins_show else 'HIDE_ON')
         head.operator("nproto.measure_pin_copy", text="", icon='COPYDOWN', emboss=False)
+        head.operator("nproto.export_drawing", text="", icon='EXPORT', emboss=False)
         head.operator("nproto.measure_pin_clear", text="", icon='TRASH', emboss=False)
     else:
         box.label(text="P in Measure pins a reading here, K a comb; Annotate adds dimensions and notes")

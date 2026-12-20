@@ -12,7 +12,7 @@ its point, and a dimension's anchor handle dragged onto another corner
     python3 tools/run_headless.py tests/test_annotate_gui.py
 The background run writes an empty .blend, starts a GUI Blender with
 --enable-event-simulate on it, and reads back what that run found."""
-import json, os, subprocess, sys, tempfile
+import json, math, os, subprocess, sys, tempfile
 
 import bpy
 
@@ -484,6 +484,40 @@ def gui():
         yield 0.5
         shot("8_list")                                  # (the first can still show the last frame)
         check("the Measurements list drew, grouped by collection", drew2, drew2)
+        # --- Export Drawing from the view: an orthographic Front view, SVG and DXF; then the perspective one --------
+        r3.view_perspective = 'ORTHO'
+        r3.view_rotation = Euler((math.pi / 2, 0.0, 0.0)).to_quaternion()      # Front: looking along +Y
+        r3.view_location = Vector((1.4, 0.0, 0.3))
+        r3.view_distance = 9.0
+        area.tag_redraw(); yield 0.5
+        shot("11_front")
+        p_svg, p_dxf = os.path.join(shots, "front.svg"), os.path.join(shots, "front.dxf")
+        with over():
+            r1 = bpy.ops.nproto.export_drawing(filepath=p_svg, format='SVG', hidden='DASHED')
+            r2 = bpy.ops.nproto.export_drawing(filepath=p_dxf, format='DXF', hidden='DASHED')
+        import xml.etree.ElementTree as ET
+        svg = open(p_svg, encoding="utf-8").read() if os.path.isfile(p_svg) else ""
+        root = ET.fromstring(svg) if svg else None
+        ns = "{http://www.w3.org/2000/svg}"
+        tx = [t.text for t in root.iter(ns + "text")] if root is not None else []
+        check("Export Drawing from the Front view: an SVG with the model's lines and the labels' texts",
+              r1 == {'FINISHED'} and len(list(root.iter(ns + "polyline"))) > 10 and "Ø 1 m" in tx and "lidx" in tx, (r1, tx))
+        dxf = open(p_dxf, encoding="ascii").read() if os.path.isfile(p_dxf) else ""
+        check("... and a DXF of it", r2 == {'FINISHED'} and dxf.count("  0\nTEXT\n") == len(tx) and dxf.endswith("EOF\n"),
+              (r2, dxf.count("  0\nTEXT\n"), len(tx)))
+        from blender_nurbs import drawexport as dx
+        a3, rg, rv = dx.view3d(ctx)
+        dr = dx.build(ctx, dx.View.from_rv3d(rg, rv), dx.objects(ctx), scale=1.0)
+        hb = [L for ly, _, L in dr["lines"] if ly == "VISIBLE"]
+        xs = np.concatenate([L[:, 0] for L in hb]); zs = np.concatenate([L[:, 1] for L in hb])
+        bw = float(B.dimensions[0]) * 1000.0
+        check("... to scale: the box 2 m wide is 2000 mm across in it", any(abs((L[:, 0].max() - L[:, 0].min()) - bw) < 1e-3
+                                                                          for L in hb), bw)
+        r3.view_perspective = 'PERSP'
+        area.tag_redraw(); yield 0.3
+        with over():
+            r3_ = bpy.ops.nproto.export_drawing(filepath=os.path.join(shots, "persp.svg"))
+        check("a perspective view exports too (not to scale)", r3_ == {'FINISHED'} and os.path.isfile(os.path.join(shots, "persp.svg")))
         texts = {p.label: pn.text(ctx, p) for p in pins()}
         check("all annotations read, none stale", all(not s and t for t, s in texts.values()), texts)
         check("the box's height dimension, its anchor moved: the diagonal 2.23607 m",

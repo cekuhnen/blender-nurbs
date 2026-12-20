@@ -808,24 +808,13 @@ def outline(region, x0, y0, x1, y1, s):
     bt.draw(line)
 
 
-def draw_shape(region, rv3d, ev, txt, col, st, s, hit=None, dot=False, dev=(1.0, 0.0), sel=False):
-    """Draw one annotation's evaluation (POST_PIXEL): lines with a dark rim,
-    extension lines with their gap and overshoot, arrows, centre marks and
-    the text on a dark box (a Name: on a box in its colour). hit: the key
-    its label's box is recorded under in HITS. dev: a deviation's needle
-    scale and tolerance (0: none). sel: selected (its label framed)."""
-    import blf
-    import gpu
-    from bpy_extras.view3d_utils import location_3d_to_region_2d
-    from gpu_extras.batch import batch_for_shader
-    from . import hints
-    line = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
-    flat = gpu.shader.from_builtin('UNIFORM_COLOR')
-
-    def q2(P):
-        q = location_3d_to_region_2d(region, rv3d, tuple(float(x) for x in P))
-        return None if q is None else np.array([q.x, q.y], float)
-
+def shape_prims(ev, txt, col, st, s, q2, dot=False, dev=(1.0, 0.0), font=None):
+    """One annotation's evaluation as 2D pieces in region pixels (q2: world
+    point -> pixel array or None), for the view and for a drawing export:
+    {"segs": [(colour, width, [(x, y) pairs]), ...] (the first: the dimension
+    lines; the rest: needles), "rim": whether the first gets a dark rim,
+    "tris": [(colour, [(x, y) ...])], "label": {x0 y0 x1 y1 x y text size fg
+    bg dot} or None}. dev: a deviation's needle scale and tolerance."""
     segs = []
     for pl in ev.get("lines", ()):
         qs = [q2(P) for P in pl]
@@ -842,7 +831,7 @@ def draw_shape(region, rv3d, ev, txt, col, st, s, hit=None, dot=False, dev=(1.0,
             continue
         u = (b - a) / L
         segs += [tuple(a + gap * u), tuple(b + over * u)]
-    tris, extra = [], []
+    tris = []
     size = st["arrow_size"] * s
     for tip, back in ev.get("arrows", ()):
         a, b = q2(tip), q2(back)
@@ -854,7 +843,7 @@ def draw_shape(region, rv3d, ev, txt, col, st, s, hit=None, dot=False, dev=(1.0,
             tris += [tuple(a), tuple(a - size * u + 0.32 * size * nrm), tuple(a - size * u - 0.32 * size * nrm)]
         elif st["arrow"] == "TICK":
             k = 0.5 * size * _unit(u + nrm)
-            extra += [tuple(a - k), tuple(a + k)]
+            segs += [tuple(a - k), tuple(a + k)]
         elif st["arrow"] == "DOT":
             r = 0.3 * size
             for j in range(12):
@@ -865,52 +854,93 @@ def draw_shape(region, rv3d, ev, txt, col, st, s, hit=None, dot=False, dev=(1.0,
         c = q2(C)
         if c is not None:
             r = 5.0 * s
-            extra += [(c[0] - r, c[1]), (c[0] + r, c[1]), (c[0], c[1] - r), (c[0], c[1] + r)]
-    gpu.state.blend_set('ALPHA')
+            segs += [(c[0] - r, c[1]), (c[0] + r, c[1]), (c[0], c[1] - r), (c[0], c[1] + r)]
+    out = {"segs": [(col, 1.2 * s, segs)], "rim": True, "tris": [(col, tris)] if tris else [], "label": None}
     dv = ev.get("dev")
     if dv is not None:
-        _draw_needles(region, q2, line, dv, col, dev[0], dev[1], s)
-    allsegs = segs + extra
-    if allsegs:
-        for c, lw in (((0.0, 0.0, 0.0, 0.5), 3.0 * s), (col, 1.2 * s)):
-            bt = batch_for_shader(line, 'LINES', {"pos": allsegs})
-            line.bind()
-            line.uniform_float("color", c)
-            line.uniform_float("lineWidth", lw)
-            line.uniform_float("viewportSize", (region.width, region.height))
-            bt.draw(line)
-    if tris:
-        bt = batch_for_shader(flat, 'TRIS', {"pos": tris})
-        flat.bind()
-        flat.uniform_float("color", col)
-        bt.draw(flat)
+        for c, pts in _needles(q2, dv, col, dev[0], dev[1]).items():
+            out["segs"].append(((c[0], c[1], c[2], 0.85), 1.0 * s, pts))
     at = q2(ev["at"]) if ev.get("at") is not None else None
     if at is None or not txt:
-        return
-    font = hints.FONT
+        return out
+    import blf
+    from . import hints
+    font = hints.FONT if font is None else font
     blf.size(font, st["text_size"] * s)
     w, h = blf.dimensions(font, txt)
     x, y = at[0] - 0.5 * w, at[1] - 0.5 * h
     pad = 4.0 * s
     bg = (col[0] * 0.9, col[1] * 0.9, col[2] * 0.9, 0.92) if dot else hints.COL_BG
-    x0, y0, x1, y1 = x - pad, y - pad, x + w + pad, y + h + pad
+    out["label"] = {"x0": x - pad, "y0": y - pad, "x1": x + w + pad, "y1": y + h + pad, "x": x, "y": y,
+                    "w": w, "h": h, "text": txt, "size": st["text_size"] * s, "bg": bg, "dot": bool(dot),
+                    "fg": (0.05, 0.05, 0.05, 1.0) if dot else col}
+    return out
+
+
+def draw_shape(region, rv3d, ev, txt, col, st, s, hit=None, dot=False, dev=(1.0, 0.0), sel=False):
+    """Draw one annotation's evaluation (POST_PIXEL, shape_prims): lines with a
+    dark rim, extension lines with their gap and overshoot, arrows, centre
+    marks and the text on a dark box (a Name: on a box in its colour). hit:
+    the key its label's box is recorded under in HITS. dev: a deviation's
+    needle scale and tolerance (0: none). sel: selected (its label framed)."""
+    import blf
+    import gpu
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+    from gpu_extras.batch import batch_for_shader
+    from . import hints
+    line = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+    flat = gpu.shader.from_builtin('UNIFORM_COLOR')
+
+    def q2(P):
+        q = location_3d_to_region_2d(region, rv3d, tuple(float(x) for x in P))
+        return None if q is None else np.array([q.x, q.y], float)
+
+    pr = shape_prims(ev, txt, col, st, s, q2, dot, dev)
+    gpu.state.blend_set('ALPHA')
+
+    def lines(pts, c, lw):
+        bt = batch_for_shader(line, 'LINES', {"pos": pts})
+        line.bind()
+        line.uniform_float("color", c)
+        line.uniform_float("lineWidth", lw)
+        line.uniform_float("viewportSize", (region.width, region.height))
+        bt.draw(line)
+
+    for c, lw, pts in pr["segs"][1:]:                  # a deviation's needles, under the rest
+        if pts:
+            lines(pts, c, lw)
+    c, lw, pts = pr["segs"][0]
+    if pts:
+        lines(pts, (0.0, 0.0, 0.0, 0.5), 3.0 * s)
+        lines(pts, c, lw)
+    for c, pts in pr["tris"]:
+        bt = batch_for_shader(flat, 'TRIS', {"pos": pts})
+        flat.bind()
+        flat.uniform_float("color", c)
+        bt.draw(flat)
+    lb = pr["label"]
+    if lb is None:
+        return
+    font = hints.FONT
+    blf.size(font, lb["size"])
+    x0, y0, x1, y1 = lb["x0"], lb["y0"], lb["x1"], lb["y1"]
     bt = batch_for_shader(flat, 'TRIS', {"pos": [(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)]})
     flat.bind()
-    flat.uniform_float("color", bg)
+    flat.uniform_float("color", lb["bg"])
     bt.draw(flat)
     if sel:
         outline(region, x0, y0, x1, y1, s)
-    blf.color(font, *((0.05, 0.05, 0.05, 1.0) if dot else col))
-    blf.position(font, x, y, 0)
-    blf.draw(font, txt)
+    blf.color(font, *lb["fg"])
+    blf.position(font, lb["x"], lb["y"], 0)
+    blf.draw(font, lb["text"])
     if hit is not None:
         HITS[hit] = (region.as_pointer(), x0, y0, x1, y1)
 
 
-def _draw_needles(region, q2, line, dv, col, scale, tol, s):
-    """A deviation's needles (beyond the tolerance in orange, within it green;
-    no tolerance: the annotation's colour) and, along a curve, their envelope."""
-    from gpu_extras.batch import batch_for_shader
+def _needles(q2, dv, col, scale, tol):
+    """A deviation's needles as {colour: [(x, y) pairs]}: beyond the tolerance
+    orange, within it green (no tolerance: the annotation's colour); along a
+    curve also their envelope."""
     T = deviation_tips(dv["P"], dv["Q"], dv["d"], scale, dv["size"])
     a = np.abs(np.asarray(dv["d"], float))
     groups = {}
@@ -920,18 +950,12 @@ def _draw_needles(region, q2, line, dv, col, scale, tol, s):
         tips.append(t)
         if p is None or t is None:
             continue
-        c = (COL_OVER if x > tol else COL_WITHIN) if tol > 0.0 else col
+        c = (COL_OVER if x > tol else COL_WITHIN) if tol > 0.0 else tuple(col)
         groups.setdefault(c, []).extend([tuple(p), tuple(t)])
     if dv["ordered"]:
         env = [(t0, t1) for t0, t1 in zip(tips[:-1], tips[1:]) if t0 is not None and t1 is not None]
-        groups.setdefault(col, []).extend([tuple(x) for pr in env for x in pr])
-    for c, pts in groups.items():
-        bt = batch_for_shader(line, 'LINES', {"pos": pts})
-        line.bind()
-        line.uniform_float("color", (c[0], c[1], c[2], 0.85))
-        line.uniform_float("lineWidth", 1.0 * s)
-        line.uniform_float("viewportSize", (region.width, region.height))
-        bt.draw(line)
+        groups.setdefault(tuple(col), []).extend([tuple(x) for pr in env for x in pr])
+    return groups
 
 
 def handle_point(ref):
