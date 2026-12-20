@@ -6,7 +6,9 @@ adds "x" to its text; X over the vertical dimension removes it. Then a
 radius, an angle and a volume are added and the view turned, for the
 screenshots; labels are clicked and Shift+clicked to select them, moved to
 a collection and hidden with its Annotations eye, A / Alt+A select all /
-none, and X over nothing removes the selection:
+none, X over nothing removes the selection; a Name's label is dragged off
+its point, and a dimension's anchor handle dragged onto another corner
+(Esc puts one back):
     python3 tools/run_headless.py tests/test_annotate_gui.py
 The background run writes an empty .blend, starts a GUI Blender with
 --enable-event-simulate on it, and reads back what that run found."""
@@ -379,6 +381,71 @@ def gui():
         check("X over nothing removes the selection", len(pins()) == n0 - 2 and byl(Vo) is None and byl(An) is None,
               [p.label for p in pins()])
         key('ESC'); yield 0.3
+
+        # --- drag a Name off its point; move a dimension's anchor by its handle; Esc puts one back -------------
+        move(empty)
+        with over():
+            bpy.ops.nproto.annotate('INVOKE_DEFAULT', kind='LINEAR')
+        yield 0.3
+        area.tag_redraw(); yield 0.4
+        q = label_px(byl(Nm))
+        if q is not None:
+            move(q); yield 0.2
+            win.event_simulate('LEFTMOUSE', 'PRESS', x=q[0], y=q[1]); yield 0.2
+            move((q[0] + 60, q[1] + 50)); yield 0.2
+            win.event_simulate('LEFTMOUSE', 'RELEASE', x=at[0], y=at[1]); yield 0.3
+        evn = an.evaluate_pin(byl(Nm))
+        lead = pn._data(byl(Nm)).get("lead", [0, 0, 0])
+        check("a Name's label dragged off its point: a leader back to it", q is not None and sum(x * x for x in lead) > 1e-6
+              and evn is not None and len(evn["lines"]) == 1, (q, lead))
+        H = next(p for p in pins() if pn._data(p).get("kind") == "linear" and pn._data(p).get("mode") == "aligned"
+                 and pn.text(ctx, p)[0] == "1 m")
+        Hl = H.label
+        area.tag_redraw(); yield 0.4
+        q = label_px(H)
+        if q is not None:
+            move(q); yield 0.2
+            click(); yield 0.3
+        area.tag_redraw(); yield 0.4
+        hd = an.HANDLES.get(pn._data(byl(Hl))["id"])
+        check("selected: its two anchor handles drawn", hd is not None and sorted(k for k, *_ in hd[1]) == ["a", "b"],
+              hd)
+        shot("9_handles")
+        hb = next(((x, y) for k, x, y in hd[1] if k == "b"), None) if hd else None
+        corner = (hi[0], lo[1], hi[2])
+        if hb is not None:
+            hb = (int(round(region.x + hb[0])), int(round(region.y + hb[1])))
+            move(hb); yield 0.2
+            win.event_simulate('LEFTMOUSE', 'PRESS', x=hb[0], y=hb[1]); yield 0.2
+            tgt = wpx(corner)
+            for t in (0.3, 0.7, 1.0):
+                move((int(hb[0] + t * (tgt[0] - hb[0])), int(hb[1] + t * (tgt[1] - hb[1])))); yield 0.15
+            area.tag_redraw(); yield 0.3
+            shot("10_anchor_drag")
+            win.event_simulate('LEFTMOUSE', 'RELEASE', x=at[0], y=at[1]); yield 0.3
+        Hp = byl(Hl)
+        bco = pn._data(Hp)["b"].get("co")
+        want = float(np.linalg.norm(np.array(corner) - np.array(lo)))
+        v = an.pin_value(Hp)
+        check("its top anchor dragged onto the far top corner: snapped there, now the diagonal",
+              bco is not None and np.allclose(bco, corner, atol=1e-6) and v is not None and abs(v - want) < 1e-6,
+              (bco, v, want))
+        area.tag_redraw(); yield 0.4
+        hd = an.HANDLES.get(pn._data(Hp)["id"])
+        ha = next(((x, y) for k, x, y in hd[1] if k == "a"), None) if hd else None
+        d0 = Hp.data
+        if ha is not None:
+            ha = (int(round(region.x + ha[0])), int(round(region.y + ha[1])))
+            move(ha); yield 0.2
+            win.event_simulate('LEFTMOUSE', 'PRESS', x=ha[0], y=ha[1]); yield 0.2
+            move(wpx((lo[0], hi[1], hi[2]))); yield 0.3
+            moved = byl(Hl).data != d0
+            key('ESC'); yield 0.3
+            win.event_simulate('LEFTMOUSE', 'RELEASE', x=at[0], y=at[1]); yield 0.3
+        check("dragging the other anchor moves it live; Esc puts it back", ha is not None and moved
+              and byl(Hl).data == d0 and running(), (ha, byl(Hl).data == d0))
+        key('ESC'); yield 0.3
+        check("Esc then ends the tool", not running())
         from blender_nurbs import annotmanage as am
         am.click(ctx.scene, pn._data(byl(R))["id"])
         # --- the sidebar: Annotate, the style's settings, the Measurements list ---------------------------
@@ -419,7 +486,8 @@ def gui():
         check("the Measurements list drew, grouped by collection", drew2, drew2)
         texts = {p.label: pn.text(ctx, p) for p in pins()}
         check("all annotations read, none stale", all(not s and t for t, s in texts.values()), texts)
-        check("the box's height dimension: 1 m", any(t == "1 m" for t, s in texts.values()), texts)
+        check("the box's height dimension, its anchor moved: the diagonal 2.23607 m",
+              any(t == "2.23607 m" for t, s in texts.values()), texts)
 
     def driver():
         try:

@@ -344,6 +344,96 @@ check("the top face against a wide scan above it: 0.1, below the scan (-)", clos
 bpy.data.objects.remove(Sb); ctx.view_layer.update()
 check("the scan deleted: stale", T(DV5)[1], T(DV5))
 
+# --- a Name dragged off its point; anchors moved (re-attached) ------------------------------------------------
+from blender_nurbs import measurepair as mp
+bpy.ops.nproto.add_primitive(kind="BOX", width=2, depth=1.5, height=1); Bn = ctx.active_object
+bpy.ops.nproto.add_primitive(kind="CYLINDER", radius=0.5, height=1.0, caps=True); Cn = ctx.active_object
+bpy.ops.nproto.add_primitive(kind="CYLINDER", radius=0.3, height=1.0, caps=True); Cs = ctx.active_object
+nb = np.array([list(v) for v in Bn.bound_box]); nlo, nhi = nb.min(0), nb.max(0)
+Bn.location = (80.0, 0, 0); Cn.location = (84.0, 0, 0); Cs.location = (86.0, 0, 0); ctx.view_layer.update()
+W = lambda o, q: np.array(o.matrix_world) [:3, :3] @ np.asarray(q, float) + np.array(o.matrix_world)[:3, 3]
+pd = an.add(ctx.scene, {"kind": "dot", "a": pn.point_ref(W(Bn, nhi), Bn), "lead": [0.5, 0.0, 0.5]}, text="{name}")
+ev = an.evaluate_pin(pd)
+check("a Name dragged off its point: the label there, a thin leader back, no arrow",
+      np.allclose(ev["at"], W(Bn, nhi) + [0.5, 0, 0.5]) and len(ev["lines"]) == 1 and not ev["arrows"]
+      and np.allclose(ev["lines"][0][1], W(Bn, nhi)) and ev.get("dot"), ev)
+pd0 = an.add(ctx.scene, {"kind": "dot", "a": pn.point_ref(W(Bn, nlo), Bn)}, text="old")
+ev = an.evaluate_pin(pd0)
+check("... one without a lead (older files) sits on its point", np.allclose(ev["at"], W(Bn, nlo)) and not ev["lines"])
+Bn.location = (80.0, 0, 1.0); ctx.view_layer.update()
+check("... and follows its object", np.allclose(an.evaluate_pin(pd)["at"], W(Bn, nhi) + [0.5, 0, 0.5]))
+Bn.location = (80.0, 0, 0); ctx.view_layer.update()
+
+c0n, c1n, c2n = W(Bn, [nlo[0], nlo[1], nhi[2]]), W(Bn, [nhi[0], nlo[1], nhi[2]]), W(Bn, [nhi[0], nhi[1], nhi[2]])
+d = {"kind": "linear", "a": pn.point_ref(c0n, Bn), "b": pn.point_ref(c1n, Bn),
+     "frame": {"obj": Bn.name, "x": [1.0, 0, 0], "y": [0, 1.0, 0]}, "mode": "aligned", "off": 0.3}
+ref, why = an.anchor_ref(d, "b", ("point", c2n), mp.point_el(c2n), Bn)
+nd = an.retarget(d, "b", ref)
+check("Linear: its second anchor moved to the far corner: 2.5 (aligned), the first kept",
+      nd is not None and close(an.evaluate(nd)["value"], 2.5) and nd["a"] == d["a"] and nd["off"] == 0.3, nd)
+ref, why = an.anchor_ref(d, "b", ("point", c0n), mp.point_el(c0n), Bn)
+check("... onto the first one's point: refused (nothing to measure)", an.retarget(d, "b", ref) is None)
+es = store.get_brep(Bn).edges()
+e_side = min(range(len(es)), key=lambda k: es[k].closest_point((float(nhi[0]), 0.0, float(nhi[2])))[2])
+Pe = W(Bn, [nhi[0], 0.3, nhi[2]])
+ref, why = an.anchor_ref(d, "a", ("L", ("L", Bn.name, f"E{e_side}"), Pe), mp.edge_el(Bn, e_side), None)
+check("... a point on an edge: that point, kept on the box", ref["t"] == "point" and ref["obj"] == Bn.name
+      and np.allclose(pn._to_world(Bn, ref["co"]), Pe), ref)
+
+ce = store.get_brep(Cn).edges()
+rim = min(range(len(ce)), key=lambda k: ce[k].closest_point((0.5, 0.0, 0.5))[2])
+se = store.get_brep(Cs).edges()
+rim2 = min(range(len(se)), key=lambda k: se[k].closest_point((0.3, 0.0, 0.5))[2])
+dr = {"kind": "radius", "a": pn.element_ref(("E", Cn.name, rim), at=W(Cn, [0.5, 0, 0.5])), "lead": [0.4, 0, 0.4]}
+check("Radius on the r 0.5 rim", close(an.evaluate(dr)["value"], 0.5, 1e-6))
+ref, why = an.anchor_ref(dr, "a", ("L", ("L", Bn.name, f"E{e_side}"), Pe), mp.edge_el(Bn, e_side), None)
+check("... moved onto a straight edge: refused, says why", ref is None and why.startswith("Radius"), why)
+ref, why = an.anchor_ref(dr, "a", ("point", Pe), mp.point_el(Pe), Bn)
+check("... onto a plain point: refused", ref is None)
+P2 = W(Cs, [0.3, 0, 0.5])
+ref, why = an.anchor_ref(dr, "a", ("L", ("L", Cs.name, f"E{rim2}"), P2), mp.edge_el(Cs, rim2), None)
+nd = an.retarget(dr, "a", ref)
+check("... onto the other cylinder's rim: R 0.3 now, its lead kept", nd is not None
+      and close(an.evaluate(nd)["value"], 0.3, 1e-6) and nd["lead"] == dr["lead"], nd and an.evaluate(nd)["value"])
+
+fs = store.get_brep(Bn).faces()
+ftop = min(range(len(fs)), key=lambda k: fs[k].closest_point((0.0, 0.0, float(nhi[2])))[1])
+fside = min(range(len(fs)), key=lambda k: fs[k].closest_point((float(nhi[0]), 0.0, 0.0))[1])
+da = {"kind": "area", "a": pn.element_ref(("F", Bn.name, ftop), at=W(Bn, [0, 0, nhi[2]])), "lead": [0.3, 0.3, 0.3]}
+check("Area of the top: 3", close(an.evaluate(da)["value"], 3.0, 1e-6))
+Ps = W(Bn, [nhi[0], 0, 0])
+ref, why = an.anchor_ref(da, "a", ("F", ("F", Bn.name, fside), Ps), mp.face_el(Bn, fside), None)
+check("... moved onto the 1.5 x 1 side face: 1.5", close(an.evaluate(an.retarget(da, "a", ref))["value"], 1.5, 1e-6))
+ref, why = an.anchor_ref(da, "a", ("L", ("L", Bn.name, f"E{e_side}"), Pe), mp.edge_el(Bn, e_side), None)
+check("... onto an edge: refused", ref is None and why.startswith("Area"), why)
+
+dv = {"kind": "volume", "a": an.obj_ref(Bn), "lead": [1.0, 0, 0]}
+ref, why = an.anchor_ref(dv, "a", ("F", ("F", Cn.name, 0), W(Cn, [0, 0, 0.5])), None, None)
+check("Volume moved onto the cylinder: pi r² h", close(an.evaluate(an.retarget(dv, "a", ref))["value"],
+                                                        math.pi * 0.25, 1e-6), ref)
+ddv = {"kind": "deviation", "a": an.obj_ref(Bn), "b": pn.element_ref(("E", Cn.name, rim), at=W(Cn, [0.5, 0, 0.5]))}
+ref, why = an.anchor_ref(ddv, "a", ("L", ("L", Cn.name, f"E{rim}"), W(Cn, [-0.5, 0, 0.5])), None, None)
+check("Deviation: an anchor onto the one it is measured against: refused", ref is None and "Deviation" in why, why)
+
+dp = {"kind": "angle", "a": pn.point_ref(c0n, Bn), "b": pn.point_ref(c1n, Bn), "c": pn.point_ref(c2n, Bn), "off": 0.3}
+ref, why = an.anchor_ref(dp, "c", ("point", W(Bn, [nlo[0], nlo[1], nlo[2]])), None, Bn)
+check("Angle of three points: the third moved to the corner below the first: 90°",
+      close(an.evaluate(an.retarget(dp, "c", ref))["value"], 90.0, 1e-9))
+
+pa_ = an.add(ctx.scene, da)
+ra = dict(da["a"], i=999)
+an.set_data(pa_, dict(da, a=ra))
+check("a face index that is gone: its handle where it was", np.allclose(an.handle_point(ra), W(Bn, [0, 0, nhi[2]])),
+      an.handle_point(ra))
+gone = pn.point_ref(c0n, Cs)
+pg = an.add(ctx.scene, dict(d, a=dict(gone)))
+bpy.data.objects.remove(Cs); ctx.view_layer.update()
+check("its object deleted: stale, no handle for that anchor", pn.text(ctx, pg)[1] and an.handle_point(gone) is None
+      and an.handle_point(d["b"]) is not None)
+ref, why = an.anchor_ref(d, "a", ("point", c2n), None, Bn)
+an.set_data(pg, an.retarget(pn._data(pg), "a", ref))
+check("re-attached to the box: measures again", not pn.text(ctx, pg)[1] and close(an.pin_value(pg), 1.5), pn.text(ctx, pg))
+
 # --- collections, visibility, select by type ---------------------------------------------------------------------
 from blender_nurbs import annotmanage as am
 sc = ctx.scene

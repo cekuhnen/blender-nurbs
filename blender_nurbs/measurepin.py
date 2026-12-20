@@ -373,6 +373,8 @@ def draw_px(ctx, region, rv3d, box):
     rp = region.as_pointer()
     for k in [k for k, v in annotate.HITS.items() if v[0] == rp]:
         del annotate.HITS[k]                         # drawn again below (hidden ones: gone)
+    for k in [k for k, v in annotate.HANDLES.items() if v[0] == rp]:
+        del annotate.HANDLES[k]
     vis = annotmanage.collection_vis(ctx.view_layer)
     for p in pins(sc):
         if not annotmanage.shown(p, vis):

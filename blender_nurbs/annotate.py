@@ -40,7 +40,11 @@ pin's name) that pin's value, so "<> TYP." or "Wall {D2}" work. A style
 (Scene.nproto_annot_styles) sets text size, colour, arrows and decimals.
 
 While Annotate runs, drag a label to move it (the dimension line, the
-leader end, the arc), E over a label edits its text, X / Delete removes it.
+leader end, the arc; a Name off its point, a thin leader back to it), E
+over a label edits its text, X / Delete removes it. A selected one shows
+a square handle on each anchor: drag it onto another point, edge, face or
+solid (snapped as when picking) and the anchor re-attaches there, by the
+rules of its kind, also on a stale one; Esc puts it back.
 
 Geometry at the top is plain numpy (tested without Blender's UI)."""
 
@@ -64,6 +68,9 @@ DEFAULT_STYLE = {"text_size": 12.0, "color": COL, "arrow": "ARROW", "arrow_size"
 _cache = {}                 # pin id -> (key, evaluation or None)
 _last = {}                  # pin id -> the last good evaluation (drawn while stale)
 HITS = {}                   # pin id -> (region pointer, x0, y0, x1, y1): its label on screen
+HANDLES = {}                # pin id -> (region pointer, [(slot, x, y)]): a selected one's anchor handles
+SLOTS = ("a", "b", "c")     # the anchors a dimension can have (b of an ordinate: its datum)
+HANDLE_PX = 5.0             # a handle's half size, and (x 1.6) how near a click must be
 _dev = {}                   # (refs, samples, objects' state) -> a deviation's samples and closest points
 _bvh = {}                   # mesh object name -> (key, BVHTree in world space)
 
@@ -660,8 +667,8 @@ def evaluate(d, n=DEV_SAMPLES):
         if not r.get("solid"):
             return None
         return leader_geom(P, L, float(r["volume"]), 3)
-    if kind == "dot":
-        g = leader_geom(P, P, arrow=False)
+    if kind == "dot":                                 # at its point, or dragged off it with a thin leader
+        g = leader_geom(P, L, arrow=False)
         g["dot"] = True
         return g
     return leader_geom(P, L)                          # a note
@@ -927,11 +934,133 @@ def _draw_needles(region, q2, line, dv, col, scale, tol, s):
         bt.draw(line)
 
 
+def handle_point(ref):
+    """Where an anchor's handle is drawn: the point it means now, else (its edge
+    or face gone) where it was on its object; None when the object is gone."""
+    from . import measurepin
+    try:
+        X = anchor(ref)
+    except Exception:
+        X = None
+    if X is not None:
+        return X[0]
+    obj = _obj(ref)
+    q = ref.get("at") or ref.get("co") or ref.get("anchor")
+    if obj is None or q is None:
+        return None
+    return measurepin._to_world(obj, q)
+
+
+def anchor_ref(d, slot, tg, el, obj):
+    """(the ref anchor slot of annotation d takes from target tg, None) as a
+    new pick of its kind would take it, or (None, why not). tg: ("point", P),
+    ("L", key, P), ("F", key, P) or (Deviation) ("M", mesh, P); el: its
+    measurepair element, obj: the object a point snapped to."""
+    from . import measurepin
+    k = d["kind"]
+    if k == "deviation":
+        if tg[0] == "M":
+            ref = obj_ref(tg[1])
+        elif tg[0] in ("L", "F"):
+            ref = measurepin.element_ref(tg[1], at=tg[2])
+        else:
+            return None, "Deviation: a curve, an edge, a face or a mesh"
+        same = lambda r: (r["t"], r.get("obj"), r.get("ref"), r.get("i"))      # noqa: E731
+        if same(ref) == same(d["b" if slot == "a" else "a"]):
+            return None, "Deviation: not the one it is measured against"
+        return ref, None
+    if tg[0] != "point" and obj is None:
+        obj = _obj({"obj": tg[1][1]})
+    P = np.asarray(tg[1] if tg[0] == "point" else tg[2], float)
+    if k in ("linear", "ordinate") or (k == "angle" and d.get("c") is not None):
+        return measurepin.point_ref(P, obj), None
+    if k == "angle":
+        if tg[0] != "L" or el is None or el["type"] != "line":
+            return None, "Angle: a straight edge or line"
+        return measurepin.element_ref(tg[1]), None
+    if k == "radius":
+        if tg[0] == "point" or el is None or el["type"] == "line":
+            return None, "Radius: a circle, arc, curve or face"
+        return measurepin.element_ref(tg[1], at=tg[2]), None
+    if k == "length":
+        if tg[0] != "L" or el is None:
+            return None, "Length: a curve or an edge"
+        return measurepin.element_ref(tg[1], at=tg[2]), None
+    if k == "area":
+        if tg[0] != "F":
+            return None, "Area: a face"
+        return measurepin.element_ref(tg[1], at=tg[2]), None
+    if k == "volume":
+        if obj is None or not store().is_nurbs(obj):
+            return None, "Volume: a solid"
+        return obj_ref(obj), None
+    if tg[0] == "point":                                                 # a note or a name
+        return measurepin.point_ref(P, obj), None
+    return measurepin.element_ref(tg[1], at=tg[2]), None
+
+
+def retarget(d, slot, ref):
+    """d with anchor slot on ref, or None when that measures nothing."""
+    nd = dict(d, **{slot: ref})
+    try:
+        return nd if evaluate(nd) is not None else None
+    except Exception:
+        return None
+
+
+def draw_handles(region, rv3d, pid, d, s):
+    """A selected annotation's anchor handles while Annotate runs (the one
+    being dragged in orange); their places in HANDLES."""
+    import gpu
+    from gpu_extras.batch import batch_for_shader
+    from .annotmanage import COL_SEL
+    pts = []
+    for k in SLOTS:
+        r = d.get(k)
+        P = handle_point(r) if r else None
+        q = None if P is None else view3d_utils.location_3d_to_region_2d(region, rv3d, Vector(tuple(map(float, P))))
+        if q is not None:
+            pts.append((k, float(q.x), float(q.y)))
+    HANDLES[pid] = (region.as_pointer(), pts)
+    if not pts:
+        return
+    flat = gpu.shader.from_builtin('UNIFORM_COLOR')
+    gpu.state.blend_set('ALPHA')
+    hot = _tool.get("hot")
+    for k, x, y in pts:
+        for r, c in ((HANDLE_PX * s + 1.5 * s, (0.0, 0.0, 0.0, 0.8)),
+                     (HANDLE_PX * s, COL_SEL if hot == (pid, k) else (1.0, 1.0, 1.0, 1.0))):
+            bt = batch_for_shader(flat, 'TRIS', {"pos": [(x - r, y - r), (x + r, y - r), (x + r, y + r),
+                                                          (x - r, y - r), (x + r, y + r), (x - r, y + r)]})
+            flat.bind()
+            flat.uniform_float("color", c)
+            bt.draw(flat)
+
+
+def handle_at(region, x, y, s=1.0):
+    """(pin id, slot) of the anchor handle at (x, y) in region, or None."""
+    rp = region.as_pointer()
+    best, reach = None, (1.6 * HANDLE_PX * s) ** 2
+    for pid, (r, pts) in HANDLES.items():
+        if r != rp:
+            continue
+        for k, hx, hy in pts:
+            d2 = (hx - x) ** 2 + (hy - y) ** 2
+            if d2 <= reach:
+                best, reach = (pid, k), d2
+    return best
+
+
 def draw_pin(ctx, region, rv3d, p, d, s):
     """A pinned annotation in the 3D view (measurepin.draw_px calls it)."""
     pid = d.get("id", p.data)
     ev = evaluate_pin(p)
     stale = ev is None
+    handles = p.select and _tool["handle"] is not None
+    if handles:
+        draw_handles(region, rv3d, pid, d, s)        # also on a stale one (re-attach it)
+    else:
+        HANDLES.pop(pid, None)
     if stale:
         ev = _last.get(pid)
         if ev is None:
@@ -1126,7 +1255,7 @@ NEEDS = {"LINEAR": "a point (or a straight edge)", "ALIGNED": "a point (or a str
          "ORDINATE": "a point", "DEVIATION": "a curve, edge, face or mesh (scan)"}
 SINGLE = ("RADIUS", "DIAMETER", "LENGTH", "AREA", "VOLUME", "ORDINATE", "NOTE", "DOT")   # one pick, then place
 MOUSE = [("MOUSE_LMB", "Pick / place"), ("MOUSE_RMB", "Done"), ("EVENT_ESC", "Done")]
-_tool = {"draft": None, "picks": [], "handle": None}
+_tool = {"draft": None, "picks": [], "handle": None, "hot": None}     # hot: the handle dragged (pin id, slot)
 
 
 def _draw_tool():
@@ -1186,6 +1315,7 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
         self._typed = ""
         self._edit = None               # the pin id whose text is typed (an existing one)
         self._drag = None               # [pin id, its data before the drag, mouse at the press, moved]
+        self._grab = None               # an anchor handle dragged: {pid, slot, d0, mouse, moved, why}
         self._made = 0
         if _tool["handle"] is None:
             _tool["handle"] = bpy.types.SpaceView3D.draw_handler_add(_draw_tool, (), 'WINDOW', 'POST_PIXEL')
@@ -1202,7 +1332,8 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
             except Exception:
                 pass
             _tool["handle"] = None
-        _tool["draft"], _tool["picks"] = None, []
+        _tool["draft"], _tool["picks"], _tool["hot"] = None, [], None
+        HANDLES.clear()
         from . import draw
         draw.sketch_overlay["snap"] = None
         context.area.tag_redraw()
@@ -1424,8 +1555,6 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
             if M is not None:
                 d["lead"] = vec_local(_obj(d["a"]), M - P)
             return d
-        if kind == "dot":
-            return d
         X = anchor(d["a"])
         if X is None:
             return d
@@ -1479,6 +1608,67 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
         m = self._mouse(context, event)
         return hit_at(region, m[0], m[1])
 
+    # -- moving an anchor (a selected annotation's handle) ----------------------------
+    def _anchor_ref(self, context, event, d, slot, tg):
+        """(the ref anchor slot of annotation d takes from target tg, None), or
+        (None, why not): anchor_ref with this tool's reading of tg."""
+        if d["kind"] == "deviation":
+            tg = self._dev_target(context, event, tg)
+            if tg is None:
+                return None, "Deviation: a curve, an edge, a face or a mesh"
+            return anchor_ref(d, slot, tg, None, None)
+        return anchor_ref(d, slot, tg, self._element(tg), self._obj_of(tg))
+
+    def _grab_move(self, context, event):
+        """The dragged handle's anchor on what is under the mouse (snapped as
+        when picking), shown live; kept as it was over nothing it can take."""
+        g = self._grab
+        k, p = pin_by_id(context.scene, g["pid"])
+        if p is None:
+            self._grab = None
+            return
+        if not g["moved"]:
+            m = self._mouse(context, event)
+            if (m[0] - g["mouse"][0]) ** 2 + (m[1] - g["mouse"][1]) ** 2 < 16.0 * self._ui_scale(context) ** 2:
+                return
+            g["moved"] = True
+        tg = self._target(context, event)
+        from . import draw
+        draw.sketch_overlay["snap"] = Vector(self._P) if getattr(self, "_P", None) is not None else None
+        if tg is None:
+            g["why"] = "nothing there to attach it to"
+            return
+        ref, why = self._anchor_ref(context, event, g["d0"], g["slot"], tg)
+        if ref is not None:
+            nd = retarget(g["d0"], g["slot"], ref)
+            if nd is not None:
+                set_data(p, nd)
+                g["why"] = None
+                return
+            why = "nothing to measure there"
+        g["why"] = why
+
+    def _grab_end(self, context, event=None, cancel=False):
+        """A handle let go: the moved anchor kept (an undo step); Esc: put back;
+        not moved (a click on it): a pick there, as without the handle."""
+        g, self._grab = self._grab, None
+        _tool["hot"] = None
+        k, p = pin_by_id(context.scene, g["pid"])
+        if p is None:
+            return
+        from . import measurepin
+        if cancel or not g["moved"]:
+            set_data(p, g["d0"])
+            if not cancel and event is not None:
+                self._click(context, event, handles=False)
+            return
+        if measurepin._data(p) == g["d0"]:
+            if g.get("why"):
+                self.report({'WARNING'}, f"{p.label}: {g['why']}")
+            return
+        bpy.ops.ed.undo_push(message="Move Anchor")
+        self.report({'INFO'}, f"{p.label}: {pin_text(context, p)[0]}")
+
     def _drag_move(self, context, event):
         """Move the pressed label with the mouse, once it has gone 4 px (a
         click alone only selects it)."""
@@ -1501,7 +1691,9 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
     # -- loop -----------------------------------------------------------------------
     def _status(self, context):
         k = dict((a, b) for a, b, *_ in KINDS)[self.kind]
-        if self._stage == "text":
+        if self._grab is not None:
+            state = ["move the anchor onto what it should measure, release: done, Esc: put it back"]
+        elif self._stage == "text":
             state = ["type the text, Enter: done, Esc: keep the default"]
         elif self._stage == "place":
             state = ["move to place it, click: done"]
@@ -1520,12 +1712,15 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
                           hints.key("X", "remove it (or the selected)"), hints.key("Backspace", "drop the last pick"),
                           hints.key("Esc", "done")]),
                 ("Select", [hints.key("click", "a label"), hints.key("Shift click", "add / take away"),
-                            hints.key("A", "all shown"), hints.key("Alt A", "none")]),
+                            hints.key("A", "all shown"), hints.key("Alt A", "none"),
+                            hints.key("drag", "a selected one's square: move that anchor")]),
                 ("Snap", self.snap_hints())]
         hints.show(context, f"Annotate · {k}", state, rows, MOUSE)
 
     def _update(self, context, event):
-        if self._drag is not None:
+        if self._grab is not None:
+            self._grab_move(context, event)
+        elif self._drag is not None:
             self._drag_move(context, event)
         elif self._stage == "place" and self._draft is not None:
             self._draft = self._place(context, event, self._draft)
@@ -1541,7 +1736,7 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
         self._status(context)
         context.area.tag_redraw()
 
-    def _click(self, context, event):
+    def _click(self, context, event, handles=True):
         if self._stage == "place":
             if self._draft is not None and self._draft["kind"] == "note":
                 self._stage, self._typed = "text", ""
@@ -1549,7 +1744,16 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
             self._commit(context)
             return
         from . import annotmanage, measurepin
-        if not self._picks:
+        if not self._picks and handles and self._stage == "pick":
+            region = self._win(context)[0]
+            m = self._mouse(context, event)
+            h = handle_at(region, m[0], m[1], self._ui_scale(context))
+            k, p = pin_by_id(context.scene, h[0]) if h else (None, None)
+            if p is not None:
+                self._grab = {"pid": h[0], "slot": h[1], "d0": measurepin._data(p), "mouse": tuple(m),
+                              "moved": False, "why": None}
+                _tool["hot"] = h
+                return
             pid = self._hover_pin(context, event)
             if pid is not None:
                 k, p = pin_by_id(context.scene, pid)
@@ -1620,7 +1824,14 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
             return {'PASS_THROUGH'}
         if self.hints_key(context, event):
             return {'RUNNING_MODAL'}
-        if event.type == 'LEFTMOUSE' and event.value == 'RELEASE' and self._drag is not None:
+        if event.type == 'LEFTMOUSE' and event.value == 'RELEASE' and self._grab is not None:
+            self._grab_move(context, event)
+            self._grab_end(context, event)
+            self._update(context, event)
+        elif event.value == 'PRESS' and event.type in {'ESC', 'RIGHTMOUSE'} and self._grab is not None:
+            self._grab_end(context, cancel=True)
+            self._update(context, event)
+        elif event.type == 'LEFTMOUSE' and event.value == 'RELEASE' and self._drag is not None:
             self._drag_move(context, event)
             moved = self._drag is not None and self._drag[3]
             self._drag = None
