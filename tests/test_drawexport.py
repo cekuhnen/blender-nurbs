@@ -170,9 +170,10 @@ check("... Ø as %%c, Δ as \\U+0394, ± as %%p", any(v.startswith("%%c") for c,
 check("... the hidden layer dashed", "DASHED" in [v for c, v in pairs[pairs.index(("  2", "HIDDEN")):][:6]])
 
 # --- fit to page (SVG) ------------------------------------------------------------------------------------------------
-check("standard ratios: the next smaller of 1, 2, 5 x 10^n",
-      [dx.standard_ratio(x) for x in (0.0473, 0.1, 0.3, 1.0, 1.7, 7.0, 0.009)] == [0.02, 0.1, 0.2, 1.0, 1.0, 5.0, 0.005]
-      and [dx.ratio_text(r) for r in (0.02, 1.0, 5.0)] == ["1:50", "1:1", "5:1"])
+sr = [dx.standard_ratio(x) for x in (0.0473, 0.039, 0.04 * (1 - 1e-12), 0.1, 0.3, 0.45, 1.0, 1.7, 3.0, 7.0, 0.009, 0.0041, 0.00041)]
+check("standard ratios: the next smaller of 1, 2, 5 x 10^n and 1:25, 1:250 ... (not 1:2.5 or 2.5:1)",
+      np.allclose(sr, [0.04, 0.02, 0.04, 0.1, 0.2, 0.2, 1.0, 1.0, 2.0, 5.0, 0.005, 0.004, 0.0004])
+      and [dx.ratio_text(r) for r in (0.02, 0.04, 0.004, 1.0, 5.0)] == ["1:50", "1:25", "1:250", "1:1", "5:1"], sr)
 dr1 = dx.build(ctx, vw, [Bx], annotations=False, hidden="DASHED")
 lo1, hi1 = dx.bounds(dr1, 0.0)
 fd, (W, H), r = dx.fit(dr1, "A4", "AUTO", 10.0, True)

@@ -517,12 +517,15 @@ def page_size(name, orient, wh):
 
 
 def standard_ratio(f):
-    """The largest standard drawing ratio (1, 2, 5 times a power of ten: 1:1,
-    1:2, 1:5, 1:10 ... and 2:1, 5:1, 10:1 ...) at most f."""
+    """The largest standard drawing ratio at most f: 1, 2, 5 times a power of
+    ten (1:1, 1:2, 1:5, 1:10, 1:20, 1:50 ... and 2:1, 5:1, 10:1 ...), and
+    1:25, 1:250, 1:2500 (ratio 4 times a power of ten, from 1:25 down)."""
     if f <= 0.0:
         return f
-    e = math.floor(math.log10(f))
-    for m in (5.0, 2.0, 1.0):
+    e = math.floor(math.log10(f * (1.0 + 1e-9)))
+    for m in (5.0, 4.0, 2.0, 1.0):
+        if m == 4.0 and e > -2:                  # 1:2.5 and 2.5:1 are no standard scales
+            continue
         r = m * 10.0 ** e
         if r <= f * (1.0 + 1e-9):
             return r
@@ -779,7 +782,7 @@ class NPROTO_OT_export_drawing(bpy.types.Operator, ExportHelper):
                               items=[("AUTO", "Auto", "Landscape for a wide drawing, portrait for a tall one"),
                                      ("LANDSCAPE", "Landscape", ""), ("PORTRAIT", "Portrait", "")])
     standard_scale: BoolProperty(name="Standard Scale", default=True,
-                                 description="Fit at the next smaller standard scale (1:1, 1:2, 1:5, 1:10, 1:20 ... "
+                                 description="Fit at the next smaller standard scale (1:1, 1:2, 1:5, 1:10, 1:20, 1:25, 1:50 ... "
                                              "or 2:1, 5:1 ...), not as large as fits")
     margin: FloatProperty(name="Margin (mm)", default=10.0, min=0.0, soft_max=50.0,
                           description="Page margin, in millimetres")
