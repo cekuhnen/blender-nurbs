@@ -350,9 +350,10 @@ Constrained Sketch panel), by what is selected:
 lines; order-3 NURBS splines with Bezier knots as 3-CV pieces, each a line
 (collinear) or a circle arc; consecutive arc pieces about one centre are one
 arc, a full closed run a circle. These are the forms our own tools write
-(Draw Line, Rectangle, Slot, Circle, Arc, Polygon). A free-form spline, or
-curves that leave the plane, refuse the whole Constrain with a message;
-nothing is changed. NURBS curves in a sketch are a later milestone.
+(Draw Line, Rectangle, Slot, Circle, Arc, Polygon). Every other NURBS spline
+is a free-form curve (milestone 3). Curves that leave the plane, and Bezier
+(handle) splines, refuse the whole Constrain with a message; nothing is
+changed.
 
 Two traps that cost time here:
 
@@ -474,9 +475,9 @@ No second dimension system. A pin placed on a sketch (`sketchui.adopt`, from
 
 `set_dim` takes what a length or angle field takes: a number, a unit
 (`250cm`), a pin's name (`=D1/2`). A value the sketch cannot reach is put
-back with a message. Typed expressions are evaluated once; they are not kept
-as live links (variables are a later milestone). Deleting a pin removes its
-relation (`prune`, called from all three delete paths).
+back with a message. A value typed with a name is kept as an expression
+(milestone 3). Deleting a pin removes its relation (`prune`, called from all
+three delete paths).
 
 Units and scale: values are world lengths; `sketch.py` divides by the
 object's uniform scale, so a typed 8 m is 8 m on a sketch scaled x 2.
@@ -487,21 +488,133 @@ object's uniform scale, so a typed 8 m is 8 m on a sketch scaled x 2.
 record would write. Same shape, points elsewhere -> `"moved"`: those points
 become a drag, so the relations hold again and the rest follows. Another
 shape -> `"edited"`: the state says so and Constrain reads the curves again.
-It runs at the start of every sketch action and from the panel's Solve; it
-does not run on every depsgraph update, so there is no live solving during an
-Edit Mode drag yet.
+It runs at the start of every sketch action and from the panel's Solve. In
+Edit Mode it runs on every depsgraph update (milestone 3).
 
 ### File load
 
-`fileload.py` empties `sketchui._state` and `GLYPHS` and resets `_tool`.
+`fileload.py` empties `sketchui._state`, `GLYPHS` and `EXPR_BAD` and resets
+`_tool`.
+
+## Milestone 3: free-form curves, variables, live editing, references
+
+### Free-form curves
+
+A curve of type `spline` keeps a NURBS spline as it is: its CVs are sketch
+points (2 unknowns each), its weights, order and knot flags are constants.
+CV Curve and the Ellipse draw into the current sketch through
+`sketchui.take_object`; Constrain reads any NURBS spline that is not lines
+and circle arcs as one.
+
+**End relations** exist for an open curve with Endpoint knots, at a point it
+shares with the other curve (a joined end, or an end held `on` it). With
+`P0, P1, P2` the first CVs inward and `t = P1 - P0`:
+
+| Relation | Row(s) |
+|---|---|
+| tangent (G1) to a line | `cross(t, u) = 0`, the sense kept |
+| tangent to an arc or circle | `(P0 - C) . t = 0` (square to the radius), the centre's side kept |
+| tangent to another curve's end | `cross(t, t2) = 0`, the joint kept smooth or a cusp as it was |
+| curvature (G2) to a line | G1, and `P2` on the line through `P0, P1` |
+| curvature to an arc | G1, and `f k - s / r = 0` |
+| curvature to another curve's end | G1, and `f k + s f2 k2 = 0` |
+
+`k = cross(P1 - P0, P2 - P1) / |P1 - P0|^3` and the curve's end curvature is
+`f k` with `f = (p - 1)/p * u1/u2 * w0 w2 / w1^2` (`p` the degree, `u1, u2`
+the first two knot spans from the end, `w` the weights). `f` is a constant
+of the spline, read from Blender's knots (`_knots`, checked against
+`geom.blender_knots` and against the evaluated curve in the tests).
+
+G2 to a line is not written as "curvature = 0": Newton then lowers the
+curvature by stretching the first leg past the third CV. "The third CV on
+the line" has no such way out.
+
+**Rigid / Scalable** (D-Cubed's idea). A free curve of n CVs has 2n
+freedoms, which drowns the freedom count of a sketch that only wants to
+place a styled curve. In either mode every CV is tied to two of them (the
+first, and the one farthest from it) by the linear rows
+`P_i - P_a - M_i (P_b - P_a) = 0`, `M_i` the similarity that maps the kept
+shape's `a -> b` leg onto `a -> i`. That leaves 4 freedoms (Scalable);
+Rigid adds `|P_b - P_a| = L` for 3. The rows are built-in (priority 0), so a
+relation that fights the shape is the one reported.
+
+**An arc's length** drives as `r * sweep - L = 0` (`length` on an arc).
+
+**15 degree steps.** A line drawn with Shift at a whole step keeps
+`angle(X, line) = step` when it goes into the sketch (`infer(steps=True)`).
+
+### Variables and expressions
+
+`variables.py` keeps a scene table `[{name, expr}]` (JSON in the scene's
+`nproto_vars`). `measurefield.expand` substitutes a variable's text in
+brackets before pins are substituted, so a variable can hold a length with
+its unit, a number, or an expression of variables and pins; the field it is
+used in decides how the result is read. A name can't be a unit, a pin's
+label or malformed, and a variable can't lead back to itself.
+
+A sketch dimension typed with any name stores `"expr"` on its relation.
+`sketchui.refresh` evaluates every such relation, sets the ones whose value
+changed and solves their sketches, and repeats while values still change (a
+dimension that follows another: `=D1/2`), at most 8 rounds: one that never
+settles is reported as following itself. It runs after a typed dimension, a
+variable change, a drag's release and Solve. An expression without a value
+(a name that is gone, no solution) leaves the dimension where it was and is
+listed in `EXPR_BAD` for the panel and the pin's colour.
+
+It does not run on every depsgraph update: a dimension on a measurement of
+another body follows at the next of those actions.
+
+### Solving while editing
+
+`sketchui._on_depsgraph` (depsgraph_update_post): a sketch in Edit Mode
+whose curve data updated runs `sketch.follow`: the spline points that differ
+from the record become a drag, and all points are written back. Blender's
+transform rewrites the selected points from its own start values on every
+mouse move, so nothing drifts: each move is one drag from the last solved
+state. A point the sketch derives (an arc's middle CV) is put back. Points
+added or removed leave the record alone (`Edited`).
+
+Curve Edit Mode undo keeps only the edit curve, not the record; after
+Ctrl+Z the record follows the restored points as a drag, which is the same
+"splines win" rule.
+
+### References to other objects
+
+A reference is a point, a straight edge or line, or a circle of another
+object, dropped onto the sketch's plane: ordinary sketch points listed in
+`Sketch.held`, a line or circle with `"cons"` (not laid out as a spline;
+a circle also `"hold"`: its radius is given). The solver holds them with
+built-in rows at priority 0, so they never move and a relation that fights
+them is the one reported. `Sketch.refs` keeps what each follows: a
+`measurepin` reference (a point local to its object, an edge with its
+`subsel` anchor, a spline), so it survives rebuilds and goes stale when its
+thing is gone.
+
+- **Placed at solve time** (decision 1): `sketch.fresh(obj)` reads every
+  reference's place before a solve, a drag or a new value.
+- **The sketch follows the other object**: the depsgraph handler runs
+  `sketch.follow_refs` on a sketch when an object it refers to changed
+  (transform or geometry).
+- **Moving the sketch itself solves nothing** (decision 1). Its references
+  are dropped anew at the next solve.
+- A circle must be parallel to the plane and a line not seen end on; a
+  reference on the sketch itself, or on an object that depends on the sketch
+  (its history, or another sketch's references), is refused: the handler
+  would chase its own tail.
+- A Linear dimension from the current sketch to a point of another object
+  makes that point a reference (`sketchui.attach`).
+
+A circle's centre comes from the Measure pipeline's fit and is good to about
+1e-9 of its size, not to the last bit.
 
 ### Not built
 
-- NURBS curves in a sketch (G0 to G2 ends), variables and live expressions,
-  references to other objects' geometry, 3D relations (2b).
-- CV Curve and the Ellipse do not draw into a sketch.
-- Arc length as a driving dimension; an Angle between two segments of one
-  polyline through Phase 1's edge picks (three points work).
-- Live solve while dragging CVs in Edit Mode.
+- 3D relations between curves on different planes (2b).
+- Dimensions on free-form curves (a length, a curvature at a point).
+- An Angle between two segments of one polyline through Phase 1's edge
+  picks (three points work); Length on one segment of a chain.
+- Free curves and faces as references (only points, straight lines and
+  circles).
+- Expressions do not re-evaluate on every scene change (see above).
 - The fixed colour is near-black as the proposal says; on Blender's dark
   theme it is low in contrast and may want a theme-aware colour.

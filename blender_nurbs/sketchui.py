@@ -36,6 +36,7 @@ COL_FREE = (0.30, 0.62, 1.0, 1.0)
 COL_FIXED = (0.03, 0.03, 0.03, 1.0)
 COL_BAD = (1.0, 0.25, 0.2, 1.0)
 COL_WARN = (1.0, 0.6, 0.15, 1.0)
+COL_REF = (0.25, 0.85, 0.75, 1.0)      # a reference: another object's geometry held in the sketch
 COL_HOT = (1.0, 0.9, 0.3, 1.0)
 COL_PICK = (1.0, 0.5, 0.1, 1.0)
 COL_DRIVE = (0.96, 0.96, 0.96, 1.0)
@@ -62,6 +63,7 @@ MODE_NAMES = {"free": "Free", "rigid": "Rigid", "scalable": "Scalable"}
 _state = {}                 # object name -> {"raw", "sk", "rep", "lines"}: the overlay's reading of a sketch
 GLYPHS = {}                 # region pointer -> [(relation id, x0, y0, x1, y1)]
 EXPR_BAD = {}               # (object name, relation id) -> why a dimension's expression has no value now
+_expr_seen = {}             # the same -> (expression, variables, pin names) it failed with: not tried again as is
 _tool = {"obj": None, "hover": None, "picks": [], "typing": None}
 
 
@@ -123,20 +125,31 @@ def _on_depsgraph(scene, depsgraph):
             names.add(idb.original.name)
         elif isinstance(idb, bpy.types.Object) and idb.type == 'CURVE' and u.is_updated_geometry:
             names.add(idb.original.data.name)
-    if not names:
+    moved = {u.id.original.name for u in depsgraph.updates
+             if isinstance(u.id, bpy.types.Object) and (u.is_updated_transform or u.is_updated_geometry)}
+    if not names and not moved:
         return
     _busy[0] = True
     try:
         for obj in scene.objects:
-            if obj.type != 'CURVE' or obj.mode != 'EDIT' or obj.data.name not in names or not sko.is_sketch(obj) \
-                    or not getattr(obj.data, "nproto_sketch_live", True):
+            if obj.type != 'CURVE' or not sko.is_sketch(obj):
                 continue
             try:
-                sko.follow(obj)
+                if obj.mode == 'EDIT':
+                    if obj.data.name in names and getattr(obj.data, "nproto_sketch_live", True):
+                        sko.follow(obj)
+                elif moved and referenced(obj) & moved:
+                    sko.follow_refs(obj)                # an object it refers to changed: it follows
             except Exception as exc:
                 print(f"NURBS sketch ({obj.name}): {exc}")
     finally:
         _busy[0] = False
+
+
+def referenced(obj):
+    """The names of the objects the sketch obj has references on."""
+    sk = reading(obj)["sk"]
+    return {r["ref"].get("obj") for r in sk.refs if r["ref"].get("obj")} if sk is not None and sk.refs else set()
 
 
 def reading(obj):
@@ -394,7 +407,7 @@ def set_mode(obj, cid, mode):
 
 def remove_relation(obj, rid):
     """Remove a relation (a driving dimension: its pin becomes a reference) and solve."""
-    sk = sko.load(obj)
+    sk = sko.fresh(obj)
     sk.remove(rid)
     return sko._finish(obj, sk, sk.solve())
 
@@ -519,6 +532,10 @@ def attach(scene, p, prefer=None):
     d = _pin_data(p)
     refs = [(slot, d[slot]) for slot in ("a", "b", "c") if d.get(slot)]
     named = {r["obj"] for _, r in refs if r.get("obj")}
+    if prefer is not None and _refer_outside(scene, prefer, p, d, refs):
+        # a dimension from the current sketch to a point outside it: that point became a reference
+        refs = [(slot, d[slot]) for slot in ("a", "b", "c") if d.get(slot)]
+        named = {r["obj"] for _, r in refs if r.get("obj")}
     if len(named) > 1 or not refs:
         return None
     world = {slot: annotate.anchor(r) for slot, r in refs}
@@ -562,6 +579,69 @@ def attach(scene, p, prefer=None):
         annotate.set_data(p, d)
         return obj if _pin_sketch(d) is obj else None
     return None
+
+
+def owner_of(scene, P, skip=None):
+    """The curve object with a spline point at the world point P (a snapped
+    end or CV of a curve comes without its object), or None."""
+    P = np.asarray(P, float)
+    tol = 1e-5 * max(1.0, float(np.abs(P).max()))
+    for o in scene.objects:
+        if o.type != 'CURVE' or o is skip:
+            continue
+        try:
+            if not o.visible_get():
+                continue
+        except RuntimeError:
+            continue
+        M = sko.matrix(o)
+        for sp in o.data.splines:
+            pts, k = (sp.bezier_points, 3) if sp.type == 'BEZIER' else (sp.points, 4)
+            if not len(pts):
+                continue
+            co = np.empty(len(pts) * k, np.float32)
+            pts.foreach_get("co", co)
+            W = co.reshape(-1, k)[:, :3].astype(float) @ M[:3, :3].T + M[:3, 3]
+            if float(np.abs(W - P).max(axis=1).min()) <= tol:
+                return o
+    return None
+
+
+def _refer_outside(scene, obj, p, d, refs):
+    """A Linear dimension with one end on the sketch obj and the other on a
+    point outside it: that point becomes a reference of the sketch and the
+    end is tied to it. Returns True when it did."""
+    from . import annotate, measurepin
+    if d.get("kind") != "linear" or len(refs) != 2 or any(r.get("t") != "point" for _, r in refs) or not sko.is_sketch(obj):
+        return False
+    try:
+        sk = sko.load(obj)
+    except Exception:
+        return False
+    Mi = np.linalg.inv(sko.matrix(obj))
+    tol = FIND_TOL * float(sk.size())
+    on, off = [], []
+    for slot, r in refs:
+        w = annotate.anchor(r)
+        if w is None:
+            return False
+        q = Mi[:3, :3] @ np.asarray(w[0], float) + Mi[:3, 3]
+        here = r.get("obj") == obj.name or (not r.get("obj") and abs(q[2]) <= tol and _find_point(sk, q[:2], tol) is not None)
+        (on if here else off).append((slot, r, np.asarray(w[0], float)))
+    if len(on) != 1 or len(off) != 1:
+        return False
+    slot, r, Wp = off[0]
+    other = bpy.data.objects.get(r["obj"]) if r.get("obj") else owner_of(scene, Wp, obj)
+    try:
+        rid = sko.add_reference(obj, measurepin.point_ref(Wp, other), "point")
+    except SketchError:
+        return False
+    sk = sko.load(obj)
+    pid = next(e for e in sk.refs if e["id"] == rid)["p"][0]
+    q = sk.pos(pid)
+    d[slot] = {"t": "point", "obj": obj.name, "co": [float(q[0]), float(q[1]), 0.0], "sk": pid}
+    annotate.set_data(p, d)
+    return True
 
 
 def detach(scene, obj):
@@ -796,12 +876,14 @@ def refresh(context, rounds=8):
     Repeats while dimensions feed one another. Returns [(object name,
     relation id)] of the ones that changed; EXPR_BAD names those without a
     value (an unknown name, a stale measurement, no solution)."""
+    from . import variables
     scene = context.scene
     dia = {}
     for p in _pins(scene):
         d = _pin_data(p)
         if d.get("drive"):
             dia[(d["drive"].get("obj"), d["drive"].get("rid"))] = bool(d.get("dia"))
+    names = (scene.get(variables.PROP), tuple(p.label for p in _pins(scene)))
     changed, bad = [], {}
     for k in range(rounds):
         again = False
@@ -813,6 +895,9 @@ def refresh(context, rounds=8):
                 continue
             for rel in [r for r in sk.relations if "expr" in r and "value" in r]:
                 key = (obj.name, rel["id"])
+                if key in EXPR_BAD and _expr_seen.get(key) == (rel["expr"],) + names:
+                    bad[key] = EXPR_BAD[key]            # an unknown name: nothing changed, so not parsed again
+                    continue
                 try:
                     v = _typed(context, rel["t"], dia.get(key, False), "=" + rel["expr"])
                     old = sko.value(obj, rel["id"])
@@ -830,10 +915,14 @@ def refresh(context, rounds=8):
                     again = True
                 except (ValueError, SketchError, SyntaxError, NameError, TypeError, ZeroDivisionError) as exc:
                     bad[key] = str(exc) or "no value"
+                    if "evaluated" in bad[key] or isinstance(exc, (SyntaxError, NameError)):
+                        _expr_seen[key] = (rel["expr"],) + names
         if not again:
             break
     EXPR_BAD.clear()
     EXPR_BAD.update(bad)
+    for key in [k for k in _expr_seen if k not in bad]:
+        del _expr_seen[key]
     if changed:
         _redraw()
     return changed
@@ -929,6 +1018,134 @@ class NPROTO_OT_sketch_remove_relation(bpy.types.Operator):
             return {'CANCELLED'}
         _redraw()
         return {'FINISHED'}
+
+
+def reference_of(tg, el, snap_obj):
+    """(measurepin ref, kind) of a Measure target for a sketch reference, or
+    (None, why not)."""
+    from . import measurepin
+    if tg is None:
+        return None, "nothing there"
+    if tg[0] == "point":
+        return (measurepin.point_ref(tg[1], snap_obj), "point"), ""
+    if tg[0] == "L":
+        if el is None:
+            return None, "it can't be read"
+        if el["type"] == "line":
+            return (measurepin.element_ref(tg[1]), "line"), ""
+        if el["type"] == "circle":
+            return (measurepin.element_ref(tg[1]), "circle"), ""
+        return None, "a free curve can't be a reference: Alt-click a point on it"
+    return None, "a point, a straight edge or line, or a circle"
+
+
+def add_reference(context, obj, ref, kind):
+    """A reference in the sketch obj; returns its id. Raises SketchError."""
+    rid = sko.add_reference(obj, ref, kind)
+    _redraw()
+    return rid
+
+
+from .drawtools import REFRESH_KEYS, SketchMixin  # noqa: E402
+from .measure import TargetMixin  # noqa: E402
+
+
+class NPROTO_OT_sketch_reference(SketchMixin, TargetMixin, bpy.types.Operator):
+    """Reference: click a point, a straight edge or line, or a circle of another object. It is dropped onto the sketch's plane and held there, so relations and dimensions can use it, and the sketch follows it when that object changes. Alt: a point on what is under the mouse"""
+    bl_idname = "nproto.sketch_reference"
+    bl_label = "Sketch Reference"
+    bl_options = {'REGISTER'}
+
+    @classmethod
+    def poll(cls, context):
+        return current(context) is not None
+
+    def invoke(self, context, event):
+        if context.area is None or context.area.type != 'VIEW_3D':
+            self.report({'WARNING'}, "Reference: run it in a 3D View")
+            return {'CANCELLED'}
+        self._name = current(context).name
+        self.sketch_start(context)
+        self._A = None
+        self._curves, self._els = {}, {}
+        self._tg, self._made = None, 0
+        context.window_manager.modal_handler_add(self)
+        self._update(context, event)
+        return {'RUNNING_MODAL'}
+
+    def _host(self):
+        obj = bpy.data.objects.get(self._name)
+        return obj if obj is not None and sko.is_sketch(obj) else None
+
+    def _update(self, context, event):
+        from mathutils import Vector
+        from . import draw, hints
+        obj = self._host()
+        tg = self._target(context, event)
+        if tg is not None and tg[0] in ("L", "F") and tg[1][1] == self._name:
+            tg = None                                   # the sketch's own curves are no references
+        if tg is not None and tg[0] == "point" and getattr(self, "_snap_obj", None) is obj and obj is not None:
+            tg = None
+        self._tg = tg
+        refs, snap = [], None
+        if tg is not None and tg[0] == "point":
+            snap = Vector(tg[1])
+        elif tg is not None and tg[0] == "L":
+            el = self._el(tg[1])
+            if el is not None:
+                refs.append(([Vector(p) for p in el["W"]], COL_REF, 3.5))
+        draw.sketch_overlay["snap"] = snap
+        draw.sketch_overlay["refs"] = refs
+        hints.show(context, f"Reference · {self._name}",
+                   [status(obj)[0] if obj is not None else "", f"{self._made} added" if self._made else
+                    "click a point, a straight edge or line, or a circle of another object"],
+                   [("Pick", [hints.key("Alt", "a point on what is under the mouse"),
+                              hints.key("Esc", "done")])],
+                   [("MOUSE_LMB", "Add reference"), ("MOUSE_RMB", "Done"), ("EVENT_ESC", "Done")])
+        context.area.tag_redraw()
+
+    def _take(self, context):
+        obj = self._host()
+        tg = self._tg
+        if obj is None or tg is None:
+            return
+        el = self._el(tg[1]) if tg[0] == "L" else None
+        src = getattr(self, "_snap_obj", None)
+        if tg[0] == "point" and src is None:
+            src = owner_of(context.scene, tg[1], obj)   # a curve's end or CV: the curve it is on
+        got, why = reference_of(tg, el, src)
+        if got is None:
+            self.report({'WARNING'}, f"Reference: {why}")
+            return
+        try:
+            add_reference(context, obj, *got)
+        except SketchError as exc:
+            self.report({'WARNING'}, f"Reference: {exc}")
+            return
+        self._made += 1
+        bpy.ops.ed.undo_push(message="Sketch Reference")
+        self.report({'INFO'}, f"{obj.name}: reference on a {got[1]}"
+                    + (f" of {got[0].get('obj')}" if got[0].get("obj") else ""))
+
+    def modal(self, context, event):
+        if self._host() is None:
+            self.sketch_end(context)
+            return {'CANCELLED'}
+        if self.passthrough(context, event):
+            return {'PASS_THROUGH'}
+        if self.hints_key(context, event):
+            return {'RUNNING_MODAL'}
+        if event.type in REFRESH_KEYS or self.snap_key(context, event):
+            self._update(context, event)
+        elif event.type == 'LEFTMOUSE' and event.value == 'PRESS':
+            self._update(context, event)
+            self._take(context)
+            self._update(context, event)
+        elif event.value == 'PRESS' and event.type in {'ESC', 'RIGHTMOUSE', 'RET', 'NUMPAD_ENTER'}:
+            self.sketch_end(context)
+            context.area.tag_redraw()
+            return {'FINISHED'} if self._made else {'CANCELLED'}
+        return {'RUNNING_MODAL'}
 
 
 class NPROTO_OT_sketch_solve(bpy.types.Operator):
@@ -1048,10 +1265,14 @@ def _curve_colours(e):
                     (red_c if x in sk.curves else red_p).add(x)
     red_c |= {c for c in bad if c in sk.curves}                     # an arc that can't close
     for cid, c in sk.curves.items():
-        cc[cid] = COL_BAD if cid in red_c else COL_FREE if rep["state"].get(cid) == "free" else COL_FIXED
+        cc[cid] = COL_BAD if cid in red_c else COL_REF if c.get("cons") else \
+            COL_FREE if rep["state"].get(cid) == "free" else COL_FIXED
         for p in (c["p"] if c["t"] == "spline" else ([c["c"]] if c["t"] in ROUND else []) + sko._curve_points(sk, cid)):
             free = any(rep["free"].get(p, (True, True)))
             pc[p] = COL_BAD if p in red_p else COL_FREE if free else COL_FIXED
+    for p in sk.held:
+        if p in sk.points:
+            pc[p] = COL_BAD if p in red_p else COL_REF
     return cc, pc
 
 
@@ -1185,6 +1406,10 @@ def glyph_sites(sk, unit=1.0):
     for cid, c in sk.curves.items():                    # a rigid / scalable curve says so (a click frees it)
         if c["t"] == "spline" and c.get("mode") in ("rigid", "scalable"):
             out.append((("mode", cid), MODE_NAMES[c["mode"]], mid(cid)))
+    for e in sk.refs:                                   # a reference says so (a click removes it)
+        at = mid(e["c"]) if e.get("c") in sk.curves else sk.pos(e["p"][0]) if e["p"] and e["p"][0] in sk.points else None
+        if at is not None:
+            out.append((("ref", e["id"]), "Ref ?" if e.get("stale") else "Ref", at))
     return out
 
 
@@ -1228,7 +1453,7 @@ def draw_px(ctx, region, rv3d, box):
         used[cell] = k + w + 2 * s
         x0, y0 = q[0] + 9 * s + k, q[1] + 8 * s
         hot = hover == ("glyph", rid)
-        bg = COL_BAD if rid in bad else COL_WARN if rid in red else GLYPH_BG
+        bg = COL_BAD if rid in bad else COL_WARN if rid in red or lab == "Ref ?" else GLYPH_BG
         if rid == suggest and (bad or red):
             box(x0 - 2 * s, y0 - 2 * s, w + 4 * s, h + 4 * s, (1.0, 1.0, 1.0, 0.95))     # the one to remove
         elif hot:
@@ -1340,7 +1565,7 @@ value (Ctrl-click: driving / reference)"""
         if sk is None:
             return None
         M = sko.matrix(obj)
-        ids = sorted({p for cid in sk.curves for p in sko._curve_points(sk, cid)}
+        ids = sorted({p for cid in sk.curves for p in sko._curve_points(sk, cid)} | {p for p in sk.held if p in sk.points}
                      | {c["c"] for c in sk.curves.values() if c["t"] in ROUND}
                      | {p for c in sk.curves.values() if c["t"] == "spline" for p in c["p"]}) + ["O"]
         if ids:
@@ -1458,7 +1683,11 @@ value (Ctrl-click: driving / reference)"""
         obj = self._obj()
         sk = reading(obj)["sk"]
         try:
-            if isinstance(rid, tuple):                  # a curve's Rigid / Scalable mark
+            if isinstance(rid, tuple) and rid[0] == "ref":      # a reference: it goes, with the relations on it
+                name = "the reference"
+                sko.remove_reference(obj, rid[1])
+                prune(context.scene)
+            elif isinstance(rid, tuple):                # a curve's Rigid / Scalable mark
                 name = MODE_NAMES[sk.curves[rid[1]].get("mode", "free")]
                 set_mode(obj, rid[1], "free")
             else:
@@ -1708,6 +1937,7 @@ class VIEW3D_PT_nproto_sketch(bpy.types.Panel):
         col = lay.column(align=True)
         col.operator("nproto.sketch_edit", text="Relations / Drag", icon='RESTRICT_SELECT_OFF')
         col.operator("nproto.draw_line", text="Draw Line", icon='IPO_LINEAR')
+        col.operator("nproto.sketch_reference", text="Reference", icon='LINKED')
         col.operator("nproto.sketch_solve", icon='FILE_REFRESH')
         row = lay.row(align=True)
         row.operator("nproto.annotate", text="Linear").kind = 'LINEAR'
@@ -1743,7 +1973,7 @@ class VIEW3D_PT_nproto_sketch(bpy.types.Panel):
                 row.operator("nproto.sketch_remove_relation", text="", icon='X').rid = rel["id"]
 
 
-classes = (NPROTO_OT_sketch_constrain, NPROTO_OT_sketch_edit, NPROTO_OT_sketch_dim_value, NPROTO_OT_sketch_dim_drive,
+classes = (NPROTO_OT_sketch_constrain, NPROTO_OT_sketch_edit, NPROTO_OT_sketch_reference, NPROTO_OT_sketch_dim_value, NPROTO_OT_sketch_dim_drive,
            NPROTO_OT_sketch_remove_relation, NPROTO_OT_sketch_solve, VIEW3D_PT_nproto_sketch)
 
 

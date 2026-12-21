@@ -331,6 +331,93 @@ def gui():
         check("Ctrl+Z: the drag is undone (5 x 5 again)", S is not None and sko.is_sketch(S)
               and corners() == [(0, 0), (0, 5), (5, 0), (5, 5)], S and corners())
 
+        # --- Edit Mode: G on a corner, the sketch solves while it moves ------------------------------------------------
+        with over():
+            bpy.ops.object.mode_set(mode='EDIT')
+        yield 0.3
+        for q_ in S.data.splines[0].points:
+            q_.select = abs(q_.co[0] - 5.0) < 1e-4 and abs(q_.co[1] - 5.0) < 1e-4
+        move(wpx((5, 5, 0))); yield 0.3
+        key('G'); yield 0.3
+        mid_ok = None
+        for P in ((5.2, 4.6, 0), (5.4, 4.0, 0), (5.5, 3.5, 0)):
+            move(wpx(P)); yield 0.2
+            if P[1] == 4.0:                             # half way: the neighbours are with it already
+                co = sorted((round(q_.co[0], 4), round(q_.co[1], 4)) for q_ in S.data.splines[0].points)
+                mid_ok = co[1][1] == co[3][1] and abs(co[3][1] - 4.0) < 0.05 and co[3][0] == 5.0
+        check("Edit Mode, G on a corner: while it moves the top side comes along and the width stays 5 (D1 drives)", mid_ok)
+        area.tag_redraw(); yield 0.3
+        shot("5b_edit_drag")
+        click(); yield 0.4
+        co = sorted((round(q_.co[0], 4), round(q_.co[1], 4)) for q_ in S.data.splines[0].points)
+        check("... dropped: 5 wide, about 3.5 high, a rectangle from the origin",
+              co[0] == (0.0, 0.0) and co[3][0] == 5.0 and abs(co[3][1] - 3.5) < 0.05 and co[1] == (0.0, co[3][1])
+              and co[2] == (5.0, 0.0), co)
+        check("... the header reads the sketch in Edit Mode", su.editing(ctx) is S and su.status(S)[0] == "1 DOF", su.status(S))
+        with over():
+            bpy.ops.object.mode_set(mode='OBJECT')
+        yield 0.3
+        check("back in Object Mode: the record is where the points are", abs(np.array(corners())[:, 1].max() - co[3][1]) < 1e-4, corners())
+
+        # --- Reference: another object's line held in the sketch ------------------------------------------------------
+        cu = bpy.data.curves.new("post", 'CURVE')
+        cu.dimensions = '3D'
+        sp_ = cu.splines.new('POLY')
+        sp_.points.add(1)
+        sp_.points[0].co, sp_.points[1].co = (0, 0, 0, 1), (0, 4, 0, 1)
+        post = bpy.data.objects.new("post", cu)
+        ctx.collection.objects.link(post)
+        post.location = (7.0, 0.0, 0.0)
+        yield 0.4
+        with over():
+            bpy.ops.nproto.sketch_reference('INVOKE_DEFAULT')
+        yield 0.3
+        check("the Reference tool runs", running("NPROTO_OT_sketch_reference"))
+        move(wpx((7, 2.3, 0))); yield 0.4
+        area.tag_redraw(); yield 0.3
+        shot("5c_reference_hover")
+        click(); yield 0.4
+        key('ESC'); yield 0.3
+        sk = sk_()
+        check("a click on the other object's line: a reference line in the sketch at x = 7, held, not one of its splines",
+              not running("NPROTO_OT_sketch_reference") and len(sk.refs) == 1 and sk.refs[0]["t"] == "line"
+              and all(abs(sk.pos(q_)[0] - 7.0) < 1e-6 for q_ in sk.refs[0]["p"]) and len(S.data.splines) == 1
+              and su.status(S)[0] == "1 DOF", (sk.refs, su.status(S)))
+        if sk.refs:
+            ref = sk.refs[0]
+            right = line_between((5, 0), (5, round(co[3][1], 6))) or next(
+                c_ for c_, cc in sk.curves.items() if not cc.get("cons") and all(abs(sk.pos(q_)[0] - 5.0) < 1e-6 for q_ in cc["p"]))
+            D = an.add(ctx.scene, {"kind": "linear", "a": pn.point_ref(sko.to_world(S, (5.0, 0.0)), S),
+                                   "b": pn.point_ref((7.0, 0.0, 0.0), post), "mode": "h", "off": -0.6,
+                                   "frame": {"obj": "", "x": [1.0, 0, 0], "y": [0, 1.0, 0]}})
+            how = su.adopt(ctx, D)
+            check("a Linear dimension from the sketch to the post: a reference dimension here (D1 holds the width already), no error",
+                  how.startswith("a reference") or how == "driving", how)
+            post.location.x = 8.0
+            yield 0.4
+            sk = sk_()
+            check("the post moved to x = 8: its reference follows", all(abs(sk.pos(q_)[0] - 8.0) < 1e-6 for q_ in ref["p"]),
+                  [sk.pos(q_).tolist() for q_ in ref["p"]])
+            ctx.scene.nproto_pins.remove(len(ctx.scene.nproto_pins) - 1)
+            with over():
+                bpy.ops.nproto.sketch_edit('INVOKE_DEFAULT')
+            yield 0.3
+            area.tag_redraw(); yield 0.4
+            shot("5d_reference")
+            move(wpx((8, 3.0, 0))); yield 0.3
+            check("in the Sketch tool the reference line is under the mouse like a curve",
+                  su._tool["hover"] == ("curve", ref["c"]), su._tool["hover"])
+            q = glyph_px(("ref", ref["id"]))
+            check("its Ref mark is on screen", q is not None, su.GLYPHS.get(region.as_pointer()))
+            if q is not None:
+                move(q); yield 0.3
+                click(); yield 0.4
+                check("a click on the mark removes the reference (the point the dimension referred to stays one)",
+                      [e["t"] for e in sk_().refs] in ([], ["point"]) and len(sk_().curves) == 4, sk_().refs)
+            key('ESC'); yield 0.3
+        bpy.data.objects.remove(post)
+        yield 0.3
+
         # --- Constrain again: off, the curves stay ---------------------------------------------------------------
         with over():
             r = bpy.ops.nproto.sketch_constrain()

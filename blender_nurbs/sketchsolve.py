@@ -13,9 +13,11 @@ Design: docs/SKETCH_SOLVER.md. Three layers:
   row_*       the relations' rows. They work on points of any dimension: only
               dot products and the two axes of the plane the relation is
               measured in (Plane) are used.
-  Sketch      the planar sketch: points, lines, arcs and circles in the sketch
-              plane's own coordinates, relations between them and to the
-              sketch's origin "O" and axes "X" / "Y".
+  Sketch      the planar sketch: points, lines, arcs, circles and free-form
+              curves (their CVs are points) in the sketch plane's own
+              coordinates, relations between them and to the sketch's origin
+              "O" and axes "X" / "Y". Held points, and curves marked "cons",
+              are references to other objects' geometry: given, never moved.
 
     sk = Sketch()
     a = sk.line((0, 0), (20, 1))
@@ -33,8 +35,10 @@ Relations (Sketch.add):
   vertical     line | point, point
   parallel, perpendicular    line | axis, line | axis
   tangent      line | axis, arc | circle   or   arc | circle, arc | circle
+               free-form curve, line | arc | circle | free-form curve     (G1 at the end that sits on it)
+  curvature    free-form curve, line | arc | circle | free-form curve     (G2 there: includes G1)
   distance     point, point [axis="x" | "y"] | point, line | axis    value
-  length       line                                                  value
+  length       line | arc (along the arc)                            value
   angle        line | axis, line | axis      value in degrees, from the first line's direction round
                                              to the second's, the way it is turned now (0 to 180;
                                              rev=(1, 0) takes the first line backwards: the other angle)
@@ -711,6 +715,8 @@ class Sketch:
         #                               | {"t": "spline", "p": [CVs], "order", "cyclic", "endpoint", "bezier", "w"?, "mode"?, "ref"?}
         self.relations = []     # {"id", "t", "on": [...], "value", signs}
         self.splines = None     # how the curves are shown as splines (sketch.py)
+        self.held = set()       # points whose place is given (references to other objects' geometry)
+        self.refs = []          # what the references follow (sketch.py); the solver only holds their points
         self.next = 1
 
     # ----- building -------------------------------------------------------
@@ -961,6 +967,8 @@ class Sketch:
         elif kind == "coincident":
             if not (len(on) == 2 and what[0] == "point" and point(what[1])):
                 raise bad
+            if on[0] in self.held and on[1] in self.held:
+                raise SketchError("both points are references: they are where their objects put them")
         elif kind == "on":
             if not (len(on) == 2 and what[0] == "point" and (line(what[1]) or round_(what[1]))):
                 raise bad
@@ -1046,6 +1054,39 @@ class Sketch:
     def remove(self, rid):
         self.relations.remove(self.relation(rid))
 
+    def hold(self, point, on=True):
+        """A held point's place is given: the solver never moves it."""
+        if point not in self.points:
+            raise SketchError(f"no point {point}")
+        (self.held.add if on else self.held.discard)(point)
+
+    def uses(self, rel, points=(), curves=()):
+        """Does the relation rel lie on one of these points or curves?"""
+        pts, cvs = set(points), set(curves)
+        for o in rel["on"]:
+            for x in (o if isinstance(o, list) else [o]):
+                if x in pts or x in cvs:
+                    return True
+        return False
+
+    def drop(self, points=(), curves=()):
+        """Remove curves and points, with the relations on them. Returns the
+        removed relations' ids."""
+        pts, cvs = set(points), set(curves)
+        for cid in list(self.curves):                   # a curve goes with any of its points
+            c = self.curves[cid]
+            own = c["p"] if c["t"] in ("line", "spline") else [c["c"]] + ([c["s"], c["e"]] if c["t"] == "arc" else [])
+            if pts & set(own):
+                cvs.add(cid)
+        gone = [r["id"] for r in self.relations if self.uses(r, pts, cvs)]
+        self.relations = [r for r in self.relations if r["id"] not in gone]
+        for cid in cvs:
+            self.curves.pop(cid, None)
+        for p in pts:
+            self.points.pop(p, None)
+            self.held.discard(p)
+        return gone
+
     def set_value(self, rid, value):
         rel = self.relation(rid)
         if "value" not in rel:
@@ -1088,6 +1129,10 @@ class Sketch:
              "relations": [dict(r) for r in self.relations]}
         if self.splines is not None:
             d["splines"] = self.splines
+        if self.held:
+            d["held"] = sorted(self.held)
+        if self.refs:
+            d["refs"] = [dict(r) for r in self.refs]
         return d
 
     @classmethod
@@ -1098,6 +1143,8 @@ class Sketch:
         sk.curves = {int(i): dict(c) for i, c in d["curves"].items()}
         sk.relations = [dict(r) for r in d["relations"]]
         sk.splines = d.get("splines")
+        sk.held = {int(p) for p in d.get("held", ())}
+        sk.refs = [dict(r) for r in d.get("refs", ())]
         return sk
 
     def copy(self):
@@ -1231,6 +1278,16 @@ class Sketch:
                     l1 = float(np.linalg.norm(z1[ib] - z1[ia]))
                     return l1 > 1e-7 or l1 >= float(np.linalg.norm(z0[ib] - z0[ia]))
                 S.guard(np.concatenate([ia, ib]), keeps)
+        # held points (references) stay where they are given; a held circle keeps its radius
+        done = set()
+        for p in sorted(self.held):
+            if p in self.points and pf(p) not in done:
+                done.add(pf(p))
+                for k, a in enumerate((pl.ex, pl.ey)):
+                    S.row((0, p, k), p, row_coord(pix(p), a, self.points[p][k] / scale))
+        for cid in sorted(rcol):
+            if self.curves[cid].get("hold"):
+                S.row((0, cid, 9), cid, row_value(rcol[cid], self.curves[cid]["r"] / scale))
         # a rigid / scalable free-form curve: every CV keeps its place in the shape two of them span
         for cid in sorted(self.curves):
             c = self.curves[cid]

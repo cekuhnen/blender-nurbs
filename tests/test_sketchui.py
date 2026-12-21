@@ -714,6 +714,21 @@ su.take_object(ctx, Op(), C)
 check("Relations from Snaps off: the next curve is only joined", [r["t"] for r in sko.load(K).relations[n0:]] == ["coincident"],
       [r["t"] for r in sko.load(K).relations[n0:]])
 K.data.nproto_sketch_auto = True
+# the Ellipse tool, as its operator runs it
+from blender_nurbs.feature_ui import primitive_params
+select(K)
+n_cv = len(sko.load(K).curves)
+T = np.array(K.matrix_world, float)
+T[:3, 3] = sko.to_world(K, (3.0, 5.0))
+r = bpy.ops.nproto.draw_ellipse(data=json.dumps({
+    "matrix": T.tolist(), "op": "prim_circle", "name": "NURBS Ellipse",
+    "params": primitive_params("prim_circle", radius=2.0, radius2=1.0, elliptic=True, degree=2, spans_u=8)}),
+    radius=2.0, radius2=1.0)
+sk = sko.load(K)
+new = [c for c in sk.curves.values() if c["t"] == "spline" and c["cyclic"]]
+check("the Ellipse tool with a sketch current: the ellipse is drawn into it (a closed free-form curve), no new object",
+      r == {'FINISHED'} and len(bpy.data.objects) == 1 and len(sk.curves) == n_cv + 1 and len(new) == 1
+      and su.reading(K)["rep"]["ok"], (r, len(bpy.data.objects), [c["t"] for c in sk.curves.values()]))
 
 # --- variables, and dimensions that follow an expression ---------------------------------------------------------------
 from blender_nurbs import variables as va
@@ -872,6 +887,136 @@ bpy.ops.curve.subdivide()
 ctx.view_layer.update()
 check("points added in Edit Mode: the sketch is left alone and says Edited", su.status(S)[0] == "Edited", su.status(S))
 bpy.ops.object.mode_set(mode='OBJECT')
+
+# --- references: other objects' geometry held in the sketch -----------------------------------------------------------
+wipe()
+ctx.scene.pop(va.PROP, None)
+R = curve_obj([rect_spec(4, 2)], "plate")
+select(R)
+bpy.ops.nproto.sketch_constrain()
+P_ = curve_obj([spec([(0, 0, 0), (0, 3, 0)], order=2, endpoint=True)], "post", loc=(6, 1, 3))       # above the plane
+C_ = curve_obj([exact_circle_spec(1.0)], "ring", loc=(9, 5, -2))
+uv = lambda o=None: {p: tuple(round(x, 9) for x in q) for p, q in sko.load(o or R).points.items()}
+r_pt = sko.add_reference(R, pn.point_ref((6.0, 1.0, 3.0), P_), "point")
+sk = sko.load(R)
+e_pt = next(e for e in sk.refs if e["id"] == r_pt)
+check("a reference on a point of another object: dropped onto the sketch's plane and held; the curves and freedoms as before",
+      close(sk.pos(e_pt["p"][0]), (6, 1)) and e_pt["p"][0] in sk.held and su.status(R)[0] == "4 DOF"
+      and len(R.data.splines) == 1 and len(R.data.splines[0].points) == 4, (sk.points, su.status(R)))
+check("... the same thing again: the reference there is", sko.add_reference(R, pn.point_ref((6.0, 1.0, 3.0), P_), "point") == r_pt
+      and len(sko.load(R).refs) == 1)
+corner = next(p for p, q in sk.points.items() if close(q, (4, 0)))
+su.relate(R, "coincident", [("point", corner), ("point", e_pt["p"][0])])
+check("a corner joined to it: the rectangle goes there (2 freedoms left: its size)",
+      close(sko.load(R).pos(corner), (6, 1)) and su.status(R)[0] == "2 DOF", (uv(), su.status(R)))
+sko.drag(R, {corner: sko.to_world(R, (3.0, 3.0))})
+check("... dragged: the corner stays on the reference", close(sko.load(R).pos(corner), (6, 1)), uv())
+P_.location.x += 1.5
+ctx.view_layer.update()
+check("the other object moved: the sketch follows it (the corner at 7.5, 1)",
+      close(sko.load(R).pos(corner), (7.5, 1)) and close(sko.load(R).pos(e_pt["p"][0]), (7.5, 1)), uv())
+check("... the reference is drawn in its colour and marked Ref",
+      su._curve_colours(su.reading(R))[1][e_pt["p"][0]] == su.COL_REF
+      and [g[1] for g in su.glyph_sites(sko.load(R)) if g[0] == ("ref", r_pt)] == ["Ref"])
+# a reference line and a reference circle
+L1 = curve_obj([spec([(0, -3, 0), (3, -2, 0)], order=2, endpoint=True)], "bar")
+select(L1)
+bpy.ops.nproto.sketch_constrain()
+r_ln = sko.add_reference(L1, pn.element_ref(("S", P_.name, "S0")), "line")
+r_ci = sko.add_reference(L1, pn.element_ref(("S", C_.name, "S0")), "circle")
+sk = sko.load(L1)
+e_ln, e_ci = (next(e for e in sk.refs if e["id"] == r) for r in (r_ln, r_ci))
+bar = next(c for c in sk.curves if not sk.curves[c].get("cons"))
+check("a straight line and a circle of other objects as references: a held line (7.5, 1)-(7.5, 4) and a held circle of radius 1 at (9, 5)",
+      close([sk.pos(q) for q in e_ln["p"]], [(7.5, 1), (7.5, 4)]) and close(sk.pos(e_ci["p"][0]), (9, 5), 1e-7)
+      and abs(sk.curves[e_ci["c"]]["r"] - 1.0) < 1e-7 and su.status(L1)[0] == "4 DOF" and len(L1.data.splines) == 1, sk.points)
+su.relate(L1, "parallel", [("curve", bar), ("curve", e_ln["c"])])
+su.relate(L1, "tangent", [("curve", bar), ("curve", e_ci["c"])])
+sk = sko.load(L1)
+a_, b_ = (sk.pos(q) for q in sk.curves[bar]["p"])
+check("the bar parallel to the reference line and tangent to the reference circle: upright, 1 from the centre",
+      abs((b_ - a_)[0]) < 1e-9 and abs(abs(a_[0] - 9.0) - 1.0) < 1e-7 and su.status(L1)[0] == "2 DOF", (a_, b_, su.status(L1)))
+side = math.copysign(1.0, a_[0] - 9.0)
+P_.rotation_euler.z = math.radians(30.0)
+C_.scale = (2.0, 2.0, 2.0)
+ctx.view_layer.update()
+sk = sko.load(L1)
+a_, b_ = (sk.pos(q) for q in sk.curves[bar]["p"])
+d_ = (b_ - a_) / np.linalg.norm(b_ - a_)
+check("the post turned 30 degrees and the ring scaled to radius 2: the bar turned with it, still tangent",
+      abs(abs(d_ @ (-math.sin(math.radians(30)), math.cos(math.radians(30)))) - 1.0) < 1e-9
+      and abs(abs(float(d_[0] * (a_ - (9, 5))[1] - d_[1] * (a_ - (9, 5))[0])) - 2.0) < 1e-6
+      and abs(sk.curves[e_ci["c"]]["r"] - 2.0) < 1e-6, (a_, b_))
+# what can't be one
+T_ = curve_obj([exact_circle_spec(1.0)], "tilted", loc=(0, 9, 0), rot=(0.5, 0, 0))
+U_ = curve_obj([spec([(0, 0, 0), (0, 0, 2)], order=2, endpoint=True)], "upright", loc=(3, 9, 0))
+ctx.view_layer.update()
+errs = []
+for ref, kind in ((pn.element_ref(("S", T_.name, "S0")), "circle"), (pn.element_ref(("S", U_.name, "S0")), "line"),
+                  (pn.element_ref(("S", L1.name, "S0")), "line")):
+    try:
+        sko.add_reference(L1, ref, kind)
+        errs.append("")
+    except SketchError as exc:
+        errs.append(str(exc))
+check("a tilted circle, a line seen end on, and the sketch's own line are refused, with the reason", all(errs), errs)
+r_back = sko.add_reference(R, pn.element_ref(("S", L1.name, "S0")), "line")      # plate refers to bar: fine
+try:
+    sko.add_reference(L1, pn.point_ref((0.0, 0.0, 0.0), R), "point")
+    loop = ""
+except SketchError as exc:
+    loop = str(exc)
+check("a sketch can refer to another sketch's curve; not back (it would go in a circle)", r_back and "circle" in loop, loop)
+sko.remove_reference(R, r_back)
+# a dimension from the sketch to a point of another object
+select(R)
+sk = sko.load(R)
+far = min((p for p in sk.points if p not in sk.held), key=lambda p: tuple(sk.pos(p)))      # the bottom left corner
+x0 = float(sk.pos(far)[0])
+D = an.add(ctx.scene, {"kind": "linear", "a": pn.point_ref(sko.to_world(R, sk.pos(far))),      # (as picked: world points)
+                       "b": pn.point_ref((9.0, 5.0, -2.0), C_), "mode": "h", "off": -1.0,
+                       "frame": {"obj": "", "x": [1.0, 0, 0], "y": [0, 1.0, 0]}})
+how = su.adopt(ctx, D)
+sk = sko.load(R)
+check("a linear dimension from a sketch point to a point of another object: that point becomes a reference and the dimension drives",
+      how == "driving" and len(sk.refs) == 2 and abs(sk.measure(pn._data(D)["drive"]["rid"]) - (9.0 - x0)) < 1e-9, (how, sk.refs))
+su.set_dim(ctx, next(p_ for p_ in ctx.scene.nproto_pins if p_.label == D.label), "3")
+check("... typed 3: the rectangle's side is 3 from the ring's centre", abs(sko.load(R).pos(far)[0] - 6.0) < 1e-9, uv())
+C_.location.x -= 2.0
+ctx.view_layer.update()
+check("... the ring moved 2: the side follows (4)", abs(sko.load(R).pos(far)[0] - 4.0) < 1e-9, uv())
+# ... and to a curve's end picked as a bare world point: the curve it is on is found
+D2 = an.add(ctx.scene, {"kind": "linear", "a": pn.point_ref(sko.to_world(R, sko.load(R).pos(far))), "b": pn.point_ref((7.5, 1.0, 3.0)),
+                        "mode": "v", "off": 1.0, "frame": {"obj": "", "x": [1.0, 0, 0], "y": [0, 1.0, 0]}})
+check("a curve's end picked as a bare world point: the curve it is on is found",
+      su.owner_of(ctx.scene, (7.5, 1.0, 3.0), R) is P_ and su.owner_of(ctx.scene, (1.0, 2.0, 3.0), R) is None)
+how2 = su.adopt(ctx, D2)
+check("... a dimension to it: nothing new to refer to (the post's end is a reference already), a reference dimension as it over-defines",
+      len(sko.load(R).refs) == 2 and how2 != "", (how2, sko.load(R).refs))
+# the sketch itself moved: nothing re-solves until the next solve
+before = uv()
+R.location.y += 1.0
+ctx.view_layer.update()
+same = uv() == before
+sko.solve(R)
+check("the sketch itself moved: nothing is solved again (its points keep their numbers); the next solve drops the references anew",
+      same and abs(sko.load(R).pos(corner)[1] - 0.0) < 1e-9 and close(sko.load(R).pos(e_pt["p"][0]), (7.5, 0)), (same, uv()))
+# gone, and removed
+n_rel = len(sko.load(L1).relations)
+bpy.data.objects.remove(C_)
+sko.solve(L1)
+sk = sko.load(L1)
+check("the ring deleted: its reference stays where it was, marked stale (Ref ?)",
+      next(e for e in sk.refs if e["id"] == r_ci).get("stale") and close(sk.pos(e_ci["p"][0]), (7, 5), 1e-6)
+      and "Ref ?" in [g[1] for g in su.glyph_sites(sk)], sk.refs)
+gone = sko.remove_reference(L1, r_ci)
+sk = sko.load(L1)
+check("the reference removed: its circle, its point and the relation on it go",
+      len(gone) == 1 and len(sk.relations) == n_rel - 1 and e_ci["c"] not in sk.curves and e_ci["p"][0] not in sk.points
+      and su.status(L1)[0] == "3 DOF", (gone, su.status(L1)))
+got, why = su.reference_of(("L", ("L", P_.name, "S0"), np.zeros(3)), {"type": "line"}, None)
+check("the Reference tool reads a straight line as a line, a free curve not at all",
+      got is not None and got[1] == "line" and su.reference_of(("L", ("L", P_.name, "S0"), np.zeros(3)), {"type": "curve"}, None)[0] is None)
 
 # --- history: a body built from the sketch follows a dimension ------------------------------------------------
 wipe()

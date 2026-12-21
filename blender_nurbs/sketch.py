@@ -72,7 +72,7 @@ def layout(sk):
     their own."""
     root = sk.joints()
     ends = lambda cid: (root[sk.end(cid, 0)], root[sk.end(cid, 1)])
-    todo, used, out = sorted(sk.curves), set(), []
+    todo, used, out = sorted(c for c in sk.curves if not sk.curves[c].get("cons")), set(), []   # (references are not drawn)
     for cid in todo:
         if cid in used:
             continue
@@ -281,14 +281,190 @@ def _finish(obj, sk, res):
 def solve(obj):
     """Solve the object's sketch and write it back. Returns the solver's report."""
     unit(obj)
-    sk = load(obj)
+    sk = fresh(obj)
     return _finish(obj, sk, sk.solve())
+
+
+# --------------------------------------------------------------------------
+# References: other objects' geometry in the sketch
+# --------------------------------------------------------------------------
+#
+# A reference is a point, a straight edge or line, or a circle of another
+# object, dropped onto the sketch's plane and held there: relations and
+# dimensions can use it like the sketch's own geometry, the solver never
+# moves it, and it is not part of the sketch's curves. Its place is read from
+# the other object whenever the sketch is solved (fresh()), and the sketch is
+# solved again when that object changes (sketchui's handler).
+
+def _ref_now(obj, ref, kind):
+    """Where a reference is now in the sketch's coordinates: [(u, v)] for a
+    point, two for a line, [(u, v), radius] for a circle; None when its
+    thing is gone or can't be shown in this sketch (a line seen end on, a
+    circle tilted against the plane)."""
+    from . import measurepin
+    try:
+        r = measurepin.resolve(ref)
+    except Exception:
+        r = None
+    if r is None:
+        return None
+    el, at = r
+    Mi = np.linalg.inv(matrix(obj))
+    drop = lambda P: tuple(float(x) for x in (Mi[:3, :3] @ np.asarray(P, float) + Mi[:3, 3])[:2])
+    if kind == "point":
+        return [drop(el["P"] if el.get("type") == "point" or at is None else at)]
+    if kind == "line":
+        if el.get("type") != "line":
+            return None
+        a, b = drop(el["A"]), drop(el["B"])
+        size = max(abs(x) for x in a + b) or 1.0
+        return None if math.hypot(a[0] - b[0], a[1] - b[1]) <= 1e-9 * size else [a, b]
+    if kind == "circle":
+        N = matrix(obj)[:3, 2]
+        if el.get("type") != "circle" or abs(float(np.asarray(el["n"], float) @ (N / np.linalg.norm(N)))) < 1.0 - 1e-9:
+            return None
+        return [drop(el["C"]), float(el["r"]) / unit(obj)]
+    return None
+
+
+def _same_ref(a, b):
+    if a.get("t") == b.get("t") == "point":
+        return a.get("obj") == b.get("obj") and bool(np.allclose(a["co"], b["co"], rtol=0.0, atol=1e-9 * max(
+            1.0, float(np.abs(np.asarray(a["co"], float)).max()))))
+    return a == b
+
+
+def ref_objects(obj):
+    """The names of the objects the sketch obj has references on."""
+    if not is_sketch(obj):
+        return set()
+    try:
+        return {r["ref"].get("obj") for r in load(obj).refs if r["ref"].get("obj")}
+    except Exception:
+        return set()
+
+
+def _feeds(a, b, seen=None):
+    """Does object a depend on object b (through its history, or through a
+    sketch's references)?"""
+    import bpy
+    from . import features
+    seen = set() if seen is None else seen
+    if a is None or a.name in seen:
+        return False
+    seen.add(a.name)
+    try:
+        ins = {getattr(o, "name", o) for o in features.history_inputs(a)}
+    except Exception:
+        ins = set()
+    for name in ins | ref_objects(a):
+        o = bpy.data.objects.get(name)
+        if o is None:
+            continue
+        if o is b or _feeds(o, b, seen):
+            return True
+    return False
+
+
+def add_reference(obj, ref, kind):
+    """A reference in the sketch obj on what the measurepin ref means (kind:
+    "point", "line" or "circle"). Returns the reference's id; raises
+    SketchError when it can't be one."""
+    import bpy
+    unit(obj)
+    name = ref.get("obj") or ""
+    if name == obj.name:
+        raise SketchError("it is in this sketch already")
+    other = bpy.data.objects.get(name) if name else None
+    if other is not None and _feeds(other, obj):
+        raise SketchError(f"{name} is built from this sketch: a reference on it would go in a circle")
+    now = _ref_now(obj, ref, kind)
+    if now is None:
+        raise SketchError({"line": "a straight edge or line that is not seen end on from the sketch",
+                           "circle": "a circle parallel to the sketch (a tilted one: use its centre point)"}
+                          .get(kind, "nothing to refer to"))
+    sk = fresh(obj)
+    for r in sk.refs:                                   # the same thing again: the reference there is
+        if r["t"] == kind and _same_ref(r["ref"], ref):
+            return r["id"]
+    e = {"id": sk._new(), "t": kind, "ref": dict(ref), "p": [], "c": None}
+    if kind == "point":
+        e["p"] = [sk.point(*now[0])]
+    elif kind == "line":
+        e["c"] = sk.line(now[0], now[1])
+        e["p"] = list(sk.curves[e["c"]]["p"])
+    else:
+        e["c"] = sk.circle(now[0], now[1])
+        e["p"] = [sk.curves[e["c"]]["c"]]
+        sk.curves[e["c"]]["hold"] = True
+    if e["c"] is not None:
+        sk.curves[e["c"]]["cons"] = True
+    for p in e["p"]:
+        sk.hold(p)
+    sk.refs.append(e)
+    save(obj, sk)
+    return e["id"]
+
+
+def remove_reference(obj, rid):
+    """Take a reference out of the sketch, with the relations on it. Returns
+    the removed relations' ids."""
+    sk = load(obj)
+    e = next((r for r in sk.refs if r["id"] == rid), None)
+    if e is None:
+        return []
+    gone = sk.drop(e["p"], [e["c"]] if e["c"] is not None else [])
+    sk.refs.remove(e)
+    _finish(obj, sk, sk.solve())
+    return gone
+
+
+def place_refs(obj, sk):
+    """Put the sketch's references where their objects are now. Returns True
+    when one moved (the sketch needs solving) or went stale / came back."""
+    changed = False
+    for e in sk.refs:
+        now = _ref_now(obj, e["ref"], e["t"])
+        if bool(e.get("stale")) != (now is None):
+            changed = True
+        if now is None:
+            e["stale"] = True                           # its thing is gone: it stays where it was
+            continue
+        e.pop("stale", None)
+        size = max(1.0, sk.size())
+        pts = now[:len(e["p"])]
+        for p, q in zip(e["p"], pts):
+            if p in sk.points and max(abs(sk.points[p][0] - q[0]), abs(sk.points[p][1] - q[1])) > 1e-10 * size:
+                sk.points[p] = [float(q[0]), float(q[1])]
+                changed = True
+        if e["t"] == "circle" and e["c"] in sk.curves and abs(sk.curves[e["c"]]["r"] - now[1]) > 1e-10 * size:
+            sk.curves[e["c"]]["r"] = float(now[1])
+            changed = True
+    return changed
+
+
+def fresh(obj):
+    """load(), with the references where their objects are now."""
+    sk = load(obj)
+    if sk.refs:
+        place_refs(obj, sk)
+    return sk
+
+
+def follow_refs(obj):
+    """An object the sketch refers to changed: solve it again when a
+    reference moved. Returns True when it did."""
+    sk = load(obj)
+    if not sk.refs or not place_refs(obj, sk):
+        return False
+    _finish(obj, sk, sk.solve(diagnose=False))
+    return True
 
 
 def set_value(obj, rid, value):
     """Give a dimension a new value (a length as the world shows it, an angle
     in degrees) and solve."""
-    sk = load(obj)
+    sk = fresh(obj)
     rel = sk.relation(rid)
     sk.set_value(rid, value if rel["t"] == "angle" else value / unit(obj))
     return _finish(obj, sk, sk.solve())
@@ -305,7 +481,7 @@ def drag(obj, points=None, radii=None):
     """Drag points ({id: world position}) and radii ({curve id: world radius})."""
     u = unit(obj)
     Mi = np.linalg.inv(matrix(obj))
-    sk = load(obj)
+    sk = fresh(obj)
     local = {p: (Mi[:3, :3] @ np.asarray(w, float) + Mi[:3, 3])[:2] for p, w in (points or {}).items()}
     return _finish(obj, sk, sk.drag(local, {c: r / u for c, r in (radii or {}).items()}))
 
