@@ -16,7 +16,8 @@ NURBS spline it is (its CVs are the sketch's points).
 Lengths in the record are sketch units. A uniform object scale multiplies
 what a dimension shows (unit()); a non-uniform scale is refused.
 
-No module-level state: nothing to flush when a file is opened."""
+Module-level state: _SECTIONS (the last cut of a face by a sketch's plane,
+dropped by fileload when a file is opened)."""
 
 import json
 import math
@@ -306,8 +307,17 @@ def solve(obj):
 #           it are G1 in 3D exactly when each is Tangent to it there, and G2
 #           when each has Curvature with it (no bend): the only direction
 #           the two planes share is the trace's.
+#   section the curve in which a curved face cuts the plane (a plane's trace,
+#           for a face that is not flat). A sketch curve that ends on it is
+#           tangent to the face exactly when it is Tangent to the section
+#           there: the face's tangent plane meets the sketch's plane in the
+#           section's tangent.
 
-REF_KINDS = ("point", "line", "circle", "curve", "pierce", "trace")
+REF_KINDS = ("point", "line", "circle", "curve", "pierce", "trace", "section")
+SECTION_TOL = 1e-8      # of the face's size: how far the section's curve may be off the face's true cut
+CLOSED_TOL = 1e-7       # ... and how far a closed form may be (a line of the surface, a ruled face's conic): object
+#                         matrices are single precision, so a plane "through the axis" is this far from it
+_SECTIONS = {}          # (sketch, object, face) -> (what it was cut from, the section): see fileload
 
 
 def _own_plane(other):
@@ -390,6 +400,624 @@ def _pierce_now(obj, ref):
 def _bpy_obj(ref):
     import bpy
     return bpy.data.objects.get(ref.get("obj") or "")
+
+
+def _onto_cut(sm, surf, pt, O, N, scale, periodic=(False, False)):
+    """The point of the surface on the plane (O, N) beside pt: (u, v, S, Su,
+    Sv), by Newton from pt's closest point along the shortest way across the
+    cut. None when it is not reached."""
+    _, uvs, _ = sm.surface_closest_point(surf, tuple(float(x) for x in pt))
+    u, v = (uvs[0].x, uvs[0].y) if hasattr(uvs[0], "x") else tuple(uvs[0])
+    (u0, u1), (v0, v1) = surf.u_domain(), surf.v_domain()
+    pt = np.asarray(pt, float)
+    poled = False
+    for k in range(24):
+        S, su, sv = (np.array(x, float) for x in surf.derivatives(float(u), float(v)))
+        if k == 0 and float(np.linalg.norm(S - pt)) > 1e-2 * scale:
+            # the kernel's closest point of a pole can be the other pole: look for ourselves, once
+            best = None
+            for gu in np.linspace(u0, u1, 13):
+                for gv in np.linspace(v0, v1, 13):
+                    dd = float(np.linalg.norm(np.array(surf.evaluate(float(gu), float(gv)), float) - pt))
+                    if best is None or dd < best[0]:
+                        best = (dd, float(gu), float(gv))
+            _, u, v = best
+            for _ in range(12):
+                S, su, sv = (np.array(x, float) for x in surf.derivatives(float(u), float(v)))
+                step = np.linalg.lstsq(np.array([su, sv]).T, pt - S, rcond=1e-9)[0]
+                u, v = min(max(u + step[0], u0), u1), min(max(v + step[1], v0), v1)
+            S, su, sv = (np.array(x, float) for x in surf.derivatives(float(u), float(v)))
+        h = float((S - O) @ N)
+        if abs(h) <= 1e-14 * scale:
+            return float(u), float(v), S, su, sv
+        lu, lv = float(np.linalg.norm(su)), float(np.linalg.norm(sv))
+        if not poled and (lu <= 1e-6 * lv or lv <= 1e-6 * lu):
+            # beside a pole (the plane misses it by a hair): one parameter is anyone's there, so Newton has no
+            # way to turn. Step off the pole by as much as the plane is away, along the line that gets nearest
+            poled = True
+            lone = 0 if lu <= lv else 1
+            (l0, l1), (o0, o1) = ((u0, u1), (v0, v1)) if lone == 0 else ((v0, v1), (u0, u1))
+            oc = v if lone == 0 else u
+            step = max(abs(h) / max(lu, lv), 1e-13 * (o1 - o0))
+            best = None
+            for way in ([1.0] if oc - o0 <= step else [-1.0] if o1 - oc <= step else [1.0, -1.0]):
+                for j in range(32):
+                    lc = l0 + (l1 - l0) * j / 32.0
+                    uv = (lc, oc + way * step) if lone == 0 else (oc + way * step, lc)
+                    hj = abs(float((np.array(surf.evaluate(float(uv[0]), float(uv[1])), float) - O) @ N))
+                    if best is None or hj < best[0]:
+                        best = (hj, uv)
+            if best[0] < abs(h):
+                u, v = best[1]
+                continue
+        a, b = float(su @ N), float(sv @ N)
+        G = np.array([[su @ su, su @ sv], [su @ sv, sv @ sv]], float)
+        try:
+            g = np.linalg.solve(G, np.array([a, b]))
+        except np.linalg.LinAlgError:                   # (a pole: one of the two directions is nothing there)
+            g = np.linalg.lstsq(G, np.array([a, b]), rcond=None)[0]
+        den = a * g[0] + b * g[1]
+        if not (np.isfinite(den) and den > 0.0):
+            return None
+        u, v = u - h * g[0] / den, v - h * g[1] / den
+        u = u0 + (u - u0) % (u1 - u0) if periodic[0] else min(max(u, u0), u1)
+        v = v0 + (v - v0) % (v1 - v0) if periodic[1] else min(max(v, v0), v1)
+    return None
+
+
+def _patch_second(surf, u, v, box):
+    """Su, Sv, Suu, Suv, Svv at (u, v), taken as a point of the knot box
+    (u low, u high, v low, v high): the first derivatives a hair inside it,
+    the second ones by differences that stay inside it (across a knot line
+    they may jump)."""
+    ulo, uhi, vlo, vhi = box
+    (U0, U1), (V0, V1) = surf.u_domain(), surf.v_domain()
+    eu, ev = 1e-11 * (U1 - U0), 1e-11 * (V1 - V0)
+    u, v = min(max(u, ulo + eu), uhi - eu), min(max(v, vlo + ev), vhi - ev)
+    hu, hv = min(1e-5 * (U1 - U0), 0.25 * (uhi - ulo)), min(1e-5 * (V1 - V0), 0.25 * (vhi - vlo))
+    at = lambda a, b: tuple(np.array(x, float) for x in surf.derivatives(float(a), float(b))[1:])
+    su, sv = at(u, v)
+
+    def d(t, lo, hi, h, f):
+        if t - h >= lo and t + h <= hi:
+            (a0, b0), (a1, b1) = f(t - h), f(t + h)
+            return (a1 - a0) / (2 * h), (b1 - b0) / (2 * h)
+        g = 1.0 if t - h < lo else -1.0                 # step into the box
+        (a1, b1), (a2, b2) = f(t + g * h), f(t + 2 * g * h)
+        return g * (-3 * su + 4 * a1 - a2) / (2 * h), g * (-3 * sv + 4 * b1 - b2) / (2 * h)
+    suu, suv = d(u, ulo, uhi, hu, lambda t: at(t, v))
+    svu, svv = d(v, vlo, vhi, hv, lambda t: at(u, t))
+    return su, sv, suu, 0.5 * (suv + svu), svv
+
+
+def _cut_node(surf, uv, N, box, periodic):
+    """What a piece of the section needs of the surface at one of its points
+    (uv, read as a point of the knot box): (uv in the box, [Su, Sv, Suu,
+    Suv, Svv], [their parts along the plane's normal])."""
+    uv = list(uv)
+    (U0, U1), (V0, V1) = surf.u_domain(), surf.v_domain()
+    for ax, (lo, hi), per in ((0, box[0:2], U1 - U0), (1, box[2:4], V1 - V0)):
+        if periodic[ax]:                                # (the same place from over the seam)
+            if uv[ax] > hi + 1e-9 * per:
+                uv[ax] -= per
+            elif uv[ax] < lo - 1e-9 * per:
+                uv[ax] += per
+        uv[ax] = min(max(uv[ax], lo), hi)
+    D = _patch_second(surf, uv[0], uv[1], box)
+    return uv, D, [float(x @ N) for x in D]
+
+
+def _cut_piece(a, b, Pa, Pb, N, drop, spans):
+    """Candidate Bezier CVs (6, in the sketch's plane) of the section's
+    piece between the nodes a and b (_cut_node; Pa, Pb: their points in the
+    plane; drop: a world vector's part in the plane): quintics that meet the
+    section's place, direction and bend at both ends -- run by the surface
+    parameter that changes most between them (exact where the section is a
+    polynomial of it: an extruded or ruled face), and run by arc length
+    (best on round faces). None of a kind where it can't be made (the
+    section runs along that parameter's lines; the plane grazes the face)."""
+    out = []
+    ax = 0 if abs(b[0][0] - a[0][0]) / spans[0] >= abs(b[0][1] - a[0][1]) / spans[1] else 1
+    dl = b[0][ax] - a[0][ax]
+    ders = []
+    for uv, (su, sv, suu, suv, svv), (hu, hv, huu, huv, hvv) in (a, b):
+        if ax == 1:
+            if abs(hu) * 1e6 <= abs(hv):
+                break
+            w = -hv / hu
+            ww = -(huu * w * w + 2.0 * huv * w + hvv) / hu
+            ders.append((su * w + sv, suu * w * w + 2.0 * suv * w + svv + su * ww))
+        else:
+            if abs(hv) * 1e6 <= abs(hu):
+                break
+            w = -hu / hv
+            ww = -(hvv * w * w + 2.0 * huv * w + huu) / hv
+            ders.append((su + sv * w, suu + 2.0 * suv * w + svv * w * w + sv * ww))
+    if len(ders) == 2 and dl != 0.0:
+        (g1a, g2a), (g1b, g2b) = [(drop(g1), drop(g2)) for g1, g2 in ders]
+        b1, b4 = Pa + dl * g1a / 5.0, Pb - dl * g1b / 5.0
+        out.append(np.array([Pa, b1, 2.0 * b1 - Pa + dl * dl * g2a / 20.0, 2.0 * b4 - Pb + dl * dl * g2b / 20.0, b4, Pb]))
+    # by arc length: unit tangents and curvature vectors (Meusnier, as sections.py)
+    fr = []
+    for uv, (su, sv, suu, suv, svv), _ in (a, b):
+        ns = np.cross(su, sv)
+        ln = float(np.linalg.norm(ns))
+        t = np.cross(N, ns / ln) if ln > 1e-14 else np.zeros(3)
+        lt = float(np.linalg.norm(t))
+        if lt < 1e-6:
+            break
+        t /= lt
+        if float(drop(t) @ (Pb - Pa)) < 0.0:
+            t = -t
+        bn = np.cross(N, t)
+        den = float(bn @ (ns / ln))
+        if abs(den) < 1e-3:
+            break
+        c0, c1 = np.linalg.lstsq(np.array([su, sv]).T, t, rcond=None)[0]
+        kn = c0 * c0 * float(suu @ ns) / ln + 2.0 * c0 * c1 * float(suv @ ns) / ln + c1 * c1 * float(svv @ ns) / ln
+        fr.append((t, (kn / den) * bn))
+    if len(fr) == 2:
+        (ta, ka), (tb, kb) = [(drop(t), drop(k)) for t, k in fr]
+        ua, ub = float(np.linalg.norm(ta)), float(np.linalg.norm(tb))       # (1 / the sketch's unit)
+        ta, tb, ka, kb = ta / ua, tb / ub, ka / (ua * ua), kb / (ub * ub)
+        out.append(_quintic(np.array([Pa, Pb]), np.array([ta, tb]), np.array([ka, kb])))
+    return out
+
+
+def _ruled_cut(d, O, N, size):
+    """The exact section of an extruded or conical face: (the profile's
+    axis, [its Bezier pieces: homogeneous world CVs, one per knot span]) or
+    None. d: the surface's CVs (ext.surface_cvs).
+    Where every ruling of the control net is the same vector (an extrusion)
+    or they all meet in one point (a cone), the surface's rulings cut by
+    the plane are a NURBS curve over the profile's own knots: its CVs are
+    the control rulings cut by the plane, their weights the profile's times
+    N . (ruling)."""
+    from . import curvejoin
+    nu, nv = int(d["count_u"]), int(d["count_v"])
+    P = np.array(d["points"], float).reshape(nu, nv, 3)
+    W = np.array(d["weights"], float).reshape(nu, nv) if d.get("weights") else np.ones((nu, nv))
+    if int(d["degree_u"]) == 1 and nu == 2:
+        ax, A, B, wa, wb, deg, U = 1, P[0], P[1], W[0], W[1], int(d["degree_v"]), d["knots_v"]
+    elif int(d["degree_v"]) == 1 and nv == 2:
+        ax, A, B, wa, wb, deg, U = 0, P[:, 0], P[:, 1], W[:, 0], W[:, 1], int(d["degree_u"]), d["knots_u"]
+    else:
+        return None
+    if float(np.abs(wa - wb).max()) > 1e-12 * float(np.abs(wa).max()):
+        return None
+    # B_j = a A_j + Q for one number a and one vector Q: a = 1 an extrusion along Q, else a cone
+    dA, dB = A - A.mean(axis=0), B - B.mean(axis=0)
+    den = float((dA * dA).sum())
+    if den <= 1e-24 * size * size:
+        return None
+    a = float((dA * dB).sum()) / den
+    Q = B - a * A
+    if float(np.abs(Q - Q.mean(axis=0)).max()) > 1e-11 * size:
+        return None
+    R = B - A
+    c = R @ N
+    if float(np.abs(c).min()) <= 1e-6 * float(np.linalg.norm(R, axis=1).max()) or float(c.min()) * float(c.max()) <= 0.0:
+        return None                                     # (the plane runs along a control ruling: no closed form)
+    X = A + (((O - A) @ N) / c)[:, None] * R
+    w = wa * c / c[0]
+    try:
+        spans = curvejoin._clamped_to_spans(deg, X, w, [float(k) for k in U])
+    except Exception:
+        return None
+    return ax, spans
+
+
+def _iso_spans(d, ax, c):
+    """The surface's line (parameter ax = c) as Bezier pieces (homogeneous
+    CVs), one per knot span of the other parameter: exact. d: the surface's
+    CVs (ext.surface_cvs)."""
+    from . import curvejoin
+    from .sketchsolve import _ders
+    nu, nv = int(d["count_u"]), int(d["count_v"])
+    P = np.array(d["points"], float).reshape(nu, nv, 3)
+    W = np.array(d["weights"], float).reshape(nu, nv) if d.get("weights") else np.ones((nu, nv))
+    H = np.concatenate([P * W[..., None], W[..., None]], axis=2)
+    name = ("u", "v")
+    p, U, n = int(d["degree_" + name[ax]]), np.array(d["knots_" + name[ax]], float), (nu, nv)[ax]
+    c = min(max(float(c), U[p]), U[n])
+    k = min(max(int(np.searchsorted(U, c, side="right")) - 1, p), n - 1)
+    row = np.zeros(n)
+    row[k - p:k + 1] = _ders(U, p, k, c, 0)[0]
+    C = np.tensordot(row, H, axes=(0, 0)) if ax == 0 else np.tensordot(H, row, axes=(1, 0))
+    return curvejoin._clamped_to_spans(int(d["degree_" + name[1 - ax]]), C[:, :3] / C[:, 3:4], C[:, 3],
+                                       [float(x) for x in d["knots_" + name[1 - ax]]])
+
+
+def _bezier_part(H, a, b):
+    """The part a..b (in the piece's own 0..1; b < a turns it round) of a
+    homogeneous Bezier piece: its CVs, by blossoming."""
+    p = len(H) - 1
+    out = []
+    for i in range(p + 1):
+        ts = [a] * (p - i) + [b] * i
+        Q = np.array(H, float)
+        for t in ts:
+            Q = (1.0 - t) * Q[:-1] + t * Q[1:]
+        out.append(Q[0])
+    return np.array(out)
+
+
+def _on_iso(surf, ax, k, o, lo, hi, O, N, scale):
+    """Where the knot line (parameter `ax` = k) of the surface goes through
+    the plane, near the other parameter o: (that parameter, the point)."""
+    for _ in range(30):
+        u, v = (k, o) if ax == 0 else (o, k)
+        S, su, sv = (np.array(x, float) for x in surf.derivatives(float(u), float(v)))
+        h = float((S - O) @ N)
+        if abs(h) <= 1e-14 * scale:
+            return float(o), S
+        dd = float((sv if ax == 0 else su) @ N)
+        if dd == 0.0:
+            return None
+        o2 = min(max(o - h / dd, lo), hi)
+        if o2 == o:
+            return None
+        o = o2
+    return None
+
+
+def _edge_cuts(F, O, N, scale):
+    """The points where the face's edges go through the plane."""
+    out = []
+    for e in F.edges():
+        a, b = e.parameter_range()
+        ts = np.linspace(a, b, 17)
+        P = np.array([e.point_at(float(t)) for t in ts], float)
+        h = (P - O) @ N
+        for i in range(len(ts) - 1):
+            if h[i] == 0.0:
+                out.append(P[i])
+            elif h[i] * h[i + 1] < 0.0:
+                lo, hi, hl = float(ts[i]), float(ts[i + 1]), float(h[i])
+                Q = P[i]
+                for _ in range(80):
+                    m = 0.5 * (lo + hi)
+                    Q = np.asarray(e.point_at(m), float)
+                    hm = float((Q - O) @ N)
+                    if abs(hm) <= 1e-14 * scale or hi - lo <= 1e-15 * max(1.0, abs(m)):
+                        break
+                    if hm * hl < 0.0:
+                        hi = m
+                    else:
+                        lo, hl = m, hm
+                out.append(Q)
+        if h[-1] == 0.0:
+            out.append(P[-1])
+    return out
+
+
+def _quintic(P, T, K):
+    """Bezier CVs (5 n + 1) of the quintic pieces through the points P with
+    unit tangents T and curvature vectors K there: each piece meets the
+    curve's place, direction and bend at both of its ends."""
+    cv = [P[0]]
+    for i in range(len(P) - 1):
+        chord = float(np.linalg.norm(P[i + 1] - P[i]))
+        th = math.acos(min(1.0, max(-1.0, float(T[i] @ T[i + 1]))))
+        a = chord * (0.5 * th / math.sin(0.5 * th) if th > 1e-6 else 1.0)       # about the arc's length
+        b1, b4 = P[i] + a * T[i] / 5.0, P[i + 1] - a * T[i + 1] / 5.0
+        cv += [b1, 2.0 * b1 - P[i] + a * a * K[i] / 20.0, 2.0 * b4 - P[i + 1] + a * a * K[i + 1] / 20.0, b4, P[i + 1]]
+    return np.array(cv, float)
+
+
+def _bezier_at(cv, t):
+    q = np.array(cv, float)
+    while len(q) > 1:
+        q = (1.0 - t) * q[:-1] + t * q[1:]
+    return q[0]
+
+
+def _section_now(obj, ref):
+    """The curve in which the curved face of ref cuts the sketch's plane:
+    {"cv", "w", "order", "off"}, Bezier pieces end to end ("off": how far
+    they are from the true cut) -- or None: the face is gone, or the plane
+    misses it or only grazes it. Of several cuts of the face: the one
+    nearest the point it was picked at.
+    An extruded or conical face has the cut in closed form (_ruled_cut: a
+    slanted cylinder's ellipse is the circle's own CVs), and so has a cut
+    along a line of the surface (_iso_spans: a revolved face cut through
+    its axis). Any other piece: quintic pieces through exact points of the
+    cut, with the cut's own first and second derivative there (taken from
+    the surface), as many as bring the curve within SECTION_TOL of the cut.
+    Every piece stays inside one knot span of the surface, where it is one
+    polynomial patch.
+    (The kernel's own section curve is a fit, 1e-4 to 1e-3 off the face: it
+    only tells where to look.)"""
+    from . import measurepin, store
+    other = _bpy_obj(ref)
+    r = measurepin.resolve(ref)
+    if other is None or r is None or r[0].get("what") != "face":
+        return None
+    el, at = r
+    M = matrix(obj)
+    key = (obj.name, other.name, el["key"][2])
+    stamp = (other.get(store.PROP_REV, 0), other.get("nproto_build_key"), tuple(np.round(matrix(other), 12).ravel()),
+             tuple(np.round(M, 12).ravel()), None if at is None else tuple(np.round(at, 9)))
+    hit = _SECTIONS.get(key)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    try:
+        out = _cut_face(obj, other, el["face"], at, M, float(el.get("size") or 0.0) or 1.0)
+    except (RuntimeError, ValueError, ArithmeticError, np.linalg.LinAlgError):
+        out = None                                      # (the kernel gave up on this face and plane)
+    if len(_SECTIONS) >= 64:
+        _SECTIONS.clear()
+    _SECTIONS[key] = (stamp, out)
+    return out
+
+
+def _cut_face(obj, other, F, at, M, size):
+    from . import measurepair, store
+    sm, ext = store._k()
+    s = unit(obj)
+    O, N = M[:3, 3], M[:3, 2] / np.linalg.norm(M[:3, 2])
+    cs = sm.intersect_brep_with_plane(measurepair.world_brep(other), tuple(float(x) for x in O), tuple(float(x) for x in N))
+    mine = []                                           # the kernel's curves on this face: (how near the pick, curve, a, b, ends)
+    for kc in cs or []:
+        a, b = (float(x) for x in kc.parameter_range())
+        W = np.array([kc.evaluate(float(t)) for t in np.linspace(a, b, 9)], float)
+        try:
+            if max(F.closest_point(tuple(float(x) for x in W[i]))[1] for i in (2, 4, 6)) > 5e-3 * size:
+                continue                                # (another face's cut)
+        except Exception:
+            continue
+        mine.append([0.0 if at is None else float(np.linalg.norm(W - at, axis=1).min()), kc, a, b, W[0], W[-1]])
+    if not mine:
+        return None
+    # the kernel stops a cut at the face's seams: the pieces that go on from one another are one cut
+    mine.sort(key=lambda c: c[0])
+    chain, rest = [mine[0][1:]], mine[1:]
+    near = 2e-3 * size
+    shut = lambda: float(np.linalg.norm(chain[0][3] - chain[-1][4])) <= near
+    grown = not shut()
+    while grown and rest:
+        grown = False
+        for k, c in enumerate(rest):
+            kc, a, b, Wa, Wb = c[1:]
+            for at_end, fwd in ((True, True), (True, False), (False, True), (False, False)):
+                tip = chain[-1][4] if at_end else chain[0][3]
+                if float(np.linalg.norm((Wa if fwd == at_end else Wb) - tip)) <= near:
+                    link = [kc, a, b, Wa, Wb] if fwd else [kc, b, a, Wb, Wa]
+                    chain.append(link) if at_end else chain.insert(0, link)
+                    del rest[k]
+                    grown = not shut()
+                    break
+            else:
+                continue
+            break
+    surf = F.surface()
+    dom = (surf.u_domain(), surf.v_domain())
+    spans = (dom[0][1] - dom[0][0], dom[1][1] - dom[1][0])
+    periodic = (bool(surf.is_periodic_u()), bool(surf.is_periodic_v()))
+    onto = lambda W: _onto_cut(sm, surf, W, O, N, size, periodic)
+    t0, t1 = 0.0, float(len(chain))                     # (each kernel curve is one unit of the guide's parameter)
+    ends = [np.asarray(chain[0][3], float), np.asarray(chain[-1][4], float)]
+    if not shut():                                      # an open cut stops on the face's outline: exactly there
+        cuts = _edge_cuts(F, O, N, size)
+        for k in (0, 1):
+            nearest = min(cuts, key=lambda Q: float(np.linalg.norm(Q - ends[k])), default=None)
+            if nearest is not None and float(np.linalg.norm(nearest - ends[k])) <= 2e-2 * size:
+                ends[k] = nearest
+
+    def guide(t):
+        if t <= t0:
+            return ends[0]
+        if t >= t1:
+            return ends[1]
+        kc, a, b = chain[min(int(t), len(chain) - 1)][:3]
+        return np.asarray(kc.evaluate(float(a + (t - int(t)) * (b - a))), float)
+
+    # the surface's knot lines: across them its derivatives may jump, so every piece stays between two of them
+    d = exact = None
+    try:
+        d = ext.surface_cvs(surf)
+        knots = [sorted({float(k) for k in d[name] if lo < k < hi} | {float(lo), float(hi)})
+                 for name, (lo, hi) in (("knots_u", dom[0]), ("knots_v", dom[1]))]
+        exact = _ruled_cut(d, O, N, size)
+    except Exception:
+        d, knots = None, [[float(lo), float(hi)] for lo, hi in dom]
+    m = 48 * len(chain)
+    dense = []                      # [t, [u, v], point, the parameter that is anyone's there (a pole), t it goes on from]
+    for t in np.linspace(t0, t1, m + 1):
+        hit = onto(guide(t))
+        if hit is None:
+            return None
+        lu, lv = float(np.linalg.norm(hit[3])), float(np.linalg.norm(hit[4]))
+        dense.append([float(t), [hit[0], hit[1]], hit[2], 1 if lv <= 1e-6 * lu else 0 if lu <= 1e-6 * lv else None, float(t)])
+    if shut():                                          # a closed cut stops where it started
+        dense[-1] = [dense[-1][0], list(dense[0][1]), dense[0][2], dense[0][3], dense[-1][0]]
+    # a plane that misses a pole by a hair swerves round it (the kernel may give that as a curve of its own):
+    # the samples beside one pole are one stop
+    slim = []
+    for e in dense:
+        if e[3] is not None and slim and slim[-1][3] is not None:
+            slim[-1][4] = e[0]
+            continue
+        slim.append(e)
+    if slim[-1] is not dense[-1]:
+        slim[-1] = [slim[-1][0]] + dense[-1][1:]
+    dense, m = slim, len(slim) - 1
+    if m < 1:
+        return None
+    for ax in (0, 1):                                   # a point on the seam is on the side the cut comes from
+        if not periodic[ax]:
+            continue
+        lo, hi = dom[ax]
+        seam = [e[3] != ax and min(abs(e[1][ax] - lo), abs(e[1][ax] - hi)) <= 1e-9 * (hi - lo) for e in dense]
+        clear = [k for k, e in enumerate(dense) if not seam[k] and e[3] != ax]
+        for i, e in enumerate(dense):
+            if seam[i]:
+                k = max((k for k in clear if k < i), default=min((k for k in clear if k > i), default=None))
+                e[1][ax] = lo if k is None or dense[k][1][ax] < 0.5 * (lo + hi) else hi
+
+    def seen(e, nb):
+        """A sample's (u, v) as its neighbour sees it: at a pole it comes in along the neighbour's line."""
+        uv = list(e[1])
+        if e[3] is not None:
+            uv[e[3]] = nb[1][e[3]]
+        return tuple(uv)
+
+    def crossings(a, b):
+        """The knot lines between two neighbouring points (u, v) of the cut: [(share of the way, uv before, uv after, point)]."""
+        out = []
+        for ax in (0, 1):
+            K, (lo, hi) = knots[ax], dom[ax]
+            pa, pb, oa, ob = a[ax], b[ax], a[1 - ax], b[1 - ax]
+            eps = 1e-9 * (hi - lo)
+            if periodic[ax] and abs(pb - pa) > 0.5 * (hi - lo):        # over the seam
+                up = pa > pb
+                sa, sb = (hi - pa, pb - lo) if up else (pa - lo, hi - pb)
+                tot = max(sa + sb, 1e-300)
+                cand = [(k, k, ((k - pa) if up else (pa - k)) / tot) for k in K[1:-1] if (pa + eps < k if up else k < pa - eps)]
+                cand.append((hi, lo, sa / tot) if up else (lo, hi, sa / tot))
+                cand += [(k, k, (sa + ((k - lo) if up else (hi - k))) / tot) for k in K[1:-1] if (k < pb - eps if up else pb + eps < k)]
+            else:
+                cand = [(k, k, (k - pa) / (pb - pa)) for k in K[1:-1] if min(pa, pb) + eps < k < max(pa, pb) - eps]
+            (olo, ohi) = dom[1 - ax]
+            for kl, kr, f in cand:
+                hit = _on_iso(surf, ax, kl, oa + f * (ob - oa), olo, ohi, O, N, size)
+                if hit is None:
+                    continue
+                o, S = hit
+                out.append((f, (kl, o) if ax == 0 else (o, kl), (kr, o) if ax == 0 else (o, kr), S))
+        return sorted(out, key=lambda c: c[0])
+
+    def on_knot(uv):
+        return {(ax, k) for ax in (0, 1) for k in knots[ax][1:-1] if abs(uv[ax] - k) <= 1e-9 * (dom[ax][1] - dom[ax][0])}
+
+    # the breaks along the cut: its ends, where it goes over a knot line, and the poles it goes through
+    # (t it is reached at, uv coming in, uv going on, the point, t it goes on from)
+    brk = [(dense[0][0], seen(dense[0], dense[1]), seen(dense[0], dense[1]), dense[0][2], dense[0][4])]
+    for i in range(m):
+        a, b = dense[i], dense[i + 1]
+        ua, ub = seen(a, b), seen(b, a)
+        for f, uvl, uvr, S in crossings(ua, ub):
+            t = a[4] + f * (b[0] - a[4])
+            brk.append((t, uvl, uvr, S, t))
+        if i + 1 == m:
+            brk.append((b[0], ub, ub, b[2], b[4]))
+        elif b[3] is not None or on_knot(ub) - on_knot(ua):     # (a cut that runs along a knot line does not cross it)
+            brk.append((b[0], ub, seen(b, dense[i + 2]), b[2], b[4]))
+    keep = [brk[0]]
+    for c in brk[1:-1]:
+        if float(np.linalg.norm(c[3] - keep[-1][3])) > 1e-6 * size and float(np.linalg.norm(c[3] - brk[-1][3])) > 1e-6 * size:
+            keep.append(c)
+    keep.append(brk[-1])
+    Mi = np.linalg.inv(M)
+    place = lambda S: (Mi[:3, :3] @ S + Mi[:3, 3])[:2]
+    drop = lambda V: (Mi[:3, :3] @ V)[:2]
+
+    def off_cut(q):
+        """How far the plane point q (sketch coordinates) is from the cut, across it."""
+        Wq = M[:3, :3] @ np.array([q[0], q[1], 0.0]) + M[:3, 3]
+        hit = onto(Wq)
+        if hit is None:
+            return math.inf
+        t = np.cross(N, np.cross(hit[3], hit[4]))       # across the cut only: the kernel's closest point is
+        dd = Wq - hit[2]                                # a start, and may sit a little along it
+        lt = float(t @ t)
+        return float(np.linalg.norm(dd - (float(dd @ t) / lt) * t if lt > 0.0 else dd))
+
+    def flat(H):
+        """Homogeneous world CVs -> homogeneous CVs in the sketch's plane (x w, y w, w)."""
+        w = H[:, 3]
+        q = (H[:, :3] / w[:, None]) @ Mi[:3, :3].T + Mi[:3, 3]
+        return np.column_stack([q[:, 0] * w, q[:, 1] * w, w])
+
+    at_h = lambda h, x: (lambda q: q[:2] / q[2])(_bezier_part(h, x, x)[0])
+    lines = {}                                          # (parameter, value) -> that line of the surface, in pieces
+    parts, worst = [], 0.0                              # homogeneous Bezier pieces in the plane, end to end
+    for ba, bb in zip(keep[:-1], keep[1:]):
+        mid = onto(guide(0.5 * (ba[4] + bb[0])))
+        if mid is None:
+            return None
+        box, span = [], []
+        for ax in (0, 1):
+            K = knots[ax]
+            j = int(np.searchsorted(K, mid[ax], side="right")) - 1
+            j = min(max(j, 0), len(K) - 2)
+            box += [K[j], K[j + 1]]
+            span.append(j)
+        ea, eb = (_cut_node(surf, uv, N, box, periodic) for uv in (ba[2], bb[1]))
+        Pa, Pb = place(ba[3]), place(bb[3])
+        # the closed forms, where the face has one: (the parameter the cut runs along, its pieces)
+        forms = [exact] if exact is not None else []
+        if d is not None:
+            em = _cut_node(surf, (mid[0], mid[1]), N, box, periodic)
+            for ax in (0, 1):                           # the cut is a line of the surface (a revolved face cut through its axis)
+                c = em[0][ax]                           # (a parameter step as a length: nothing at a pole)
+                if max(abs(e[0][ax] - c) * float(np.linalg.norm(e[1][ax])) for e in (ea, eb)) <= CLOSED_TOL * size:
+                    key = (ax, round(c / spans[ax], 12))
+                    if key not in lines:
+                        try:
+                            lines[key] = _iso_spans(d, ax, c)
+                        except Exception:
+                            lines[key] = None
+                    if lines[key] is not None:
+                        forms.append((1 - ax, lines[key]))
+        done = False
+        for ax, pieces in forms:
+            if len(pieces) != len(knots[ax]) - 1:
+                continue
+            lo, hi = box[2 * ax], box[2 * ax + 1]
+            h = flat(_bezier_part(pieces[span[ax]], (ea[0][ax] - lo) / (hi - lo), (eb[0][ax] - lo) / (hi - lo)))
+            off = max(off_cut(at_h(h, x)) for x in (0.25, 0.5, 0.75))
+            gap = max(float(np.linalg.norm(at_h(h, 0.0) - Pa)), float(np.linalg.norm(at_h(h, 1.0) - Pb)))
+            if max(off, gap * s) <= CLOSED_TOL * size:
+                h[0, :2], h[-1, :2] = Pa * h[0, 2], Pb * h[-1, 2]       # (it starts and stops on the cut itself)
+                parts.append(h)
+                worst = max(worst, off)
+                done = True
+                break
+        if done:
+            continue
+        count = 1
+        while True:
+            tt = np.linspace(ba[4], bb[0], count + 1)
+            pts = [(ba[2], ba[3])]
+            for t in tt[1:-1]:
+                hit = onto(guide(t))
+                if hit is None:
+                    return None
+                pts.append(((hit[0], hit[1]), hit[2]))
+            pts.append((bb[1], bb[3]))
+            nodes = [ea] + [_cut_node(surf, uv, N, box, periodic) for uv, _ in pts[1:-1]] + [eb]
+            seg, off = [], 0.0
+            for i in range(count):
+                Qa, Qb = place(pts[i][1]), place(pts[i + 1][1])
+                best = None
+                for c in _cut_piece(nodes[i], nodes[i + 1], Qa, Qb, N, drop, spans):
+                    e = max(off_cut(_bezier_at(c, x)) for x in (0.25, 0.5, 0.75))
+                    if best is None or e < best[0]:
+                        best = (e, c)
+                if best is None:
+                    return None                         # the plane only grazes the face there
+                off = max(off, best[0])
+                seg.append(best[1])
+            if off <= SECTION_TOL * size or count >= 32:
+                break
+            count *= 2
+        worst = max(worst, off)
+        parts += [np.column_stack([c, np.ones(len(c))]) for c in seg]
+    if not parts or worst > 100.0 * SECTION_TOL * size:  # (the plane grazes the face somewhere: no curve to trust)
+        return None
+    from . import curvejoin
+    deg = max(len(h) - 1 for h in parts)
+    cv, w = [], []
+    for h in parts:
+        h = curvejoin.elevate(h, deg)
+        h = h * ((w[-1] if w else 1.0) / h[0, 2])       # (a piece's weights all times one number: the same piece)
+        k = 1 if cv else 0
+        cv += [(float(q[0] / q[2]), float(q[1] / q[2])) for q in h[k:]]
+        w += [float(q[2]) for q in h[k:]]
+    top = max(w)
+    w = [x / top for x in w]
+    return {"cv": cv, "order": deg + 1, "w": None if max(w) - min(w) <= 1e-12 else w, "off": worst}
 
 
 def _trace_plane(ref):
@@ -479,10 +1107,10 @@ def _ref_now(obj, ref, kind, span=None):
     is gone or can't be shown in this sketch (a line seen end on, a curve
     that does not reach the plane, a plane parallel to it)."""
     from . import measurepin
-    if kind in ("curve", "pierce", "trace"):
+    if kind in ("curve", "pierce", "trace", "section"):
         try:
             return _curve_now(obj, ref) if kind == "curve" else _pierce_now(obj, ref) if kind == "pierce" \
-                else _trace_now(obj, ref, span)
+                else _section_now(obj, ref) if kind == "section" else _trace_now(obj, ref, span)
         except Exception as exc:
             print(f"NURBS sketch reference ({kind}): {exc}")
             return None
@@ -580,7 +1208,7 @@ def _same_place(sk, e, kind, now, tol):
     if len(A) != len(B):
         return False
     same = lambda X, Y: all(abs(a[0] - b[0]) <= tol and abs(a[1] - b[1]) <= tol for a, b in zip(X, Y))
-    if not (same(A, B) or (kind in ("line", "trace", "curve") and same(A, B[::-1]))):
+    if not (same(A, B) or (kind in ("line", "trace", "curve", "section") and same(A, B[::-1]))):
         return False
     return kind != "circle" or abs(sk.curves[e["c"]]["r"] - now[1]) <= tol
 
@@ -610,7 +1238,8 @@ def add_reference(obj, ref, kind, group=None, lone=True):
                            "circle": "a circle parallel to the sketch",
                            "curve": "a curve that is not seen end on from the sketch",
                            "pierce": "a curve or edge that goes through the sketch's plane",
-                           "trace": "a flat face, a sketch or a flat curve whose plane is not parallel to the sketch"}
+                           "trace": "a flat face, a sketch or a flat curve whose plane is not parallel to the sketch",
+                           "section": "a curved face that the sketch's plane cuts through (not one it only touches)"}
                           .get(kind, "nothing to refer to"))
     sk = fresh(obj)
     tol = 1e-9 * max(1.0, float(sk.size()))
@@ -627,7 +1256,7 @@ def add_reference(obj, ref, kind, group=None, lone=True):
     elif kind in ("line", "trace"):
         e["c"] = sk.line(now[0], now[1])
         e["p"] = list(sk.curves[e["c"]]["p"])
-    elif kind == "curve":
+    elif kind in ("curve", "section"):
         e["c"] = sk.spline(now["cv"], order=now["order"], bezier=True, weights=now["w"])
         e["p"] = list(sk.curves[e["c"]]["p"])
     else:
@@ -705,7 +1334,7 @@ def place_refs(obj, sk):
             continue
         e.pop("stale", None)
         size = max(1.0, sk.size())
-        if e["t"] == "curve":
+        if e["t"] in ("curve", "section"):
             changed |= _place_curve(sk, e, now, 1e-10 * size)
             continue
         pts = now[:len(e["p"])]
@@ -1059,7 +1688,15 @@ def _end_continuity(sk, sp, k, other, k2, tol):
         P0 = sk.pos(p0)
         L = float(np.linalg.norm(sk.pos(p1) - P0))
         what = sk._what(other)
-        if what in ("line", "axis", "pair"):
+        if what == "spline" and k2 is None:             # in the other curve's middle
+            uo = sk.nearest_u(other, P0)
+            _, T = sk.curve_at(other, uo, 1)
+            nT = float(np.linalg.norm(T))
+            if nT <= 0.0:
+                return None
+            u = T / nT
+            ko = sk.curvature(other, uo) * (1.0 if float(t @ u) >= 0.0 else -1.0)
+        elif what in ("line", "axis", "pair"):
             u, ko = sk._dir(other), 0.0
         elif what in ROUND:
             C = sk.pos(sk.curves[other]["c"])
@@ -1082,6 +1719,41 @@ def _end_continuity(sk, sp, k, other, k2, tol):
     if fac != 0.0 and ko is not None and abs(kap - ko) * L * L <= 8.0 * tol:
         return "curvature"
     return "tangent"
+
+
+def _mid_touch(sk, sp, ot, tol):
+    """Does the line, arc or circle `ot` touch the free-form curve sp in its
+    middle? {} (at a point the two share), {"u": about where} or None."""
+    c = sk.curves[ot]
+    cr = lambda a, b: float(a[0] * b[1] - a[1] * b[0])
+    try:
+        p = sk._on_both(sp, ot)
+        if p is not None:
+            P = sk.pos(p)
+            C, T = sk.curve_at(sp, sk.nearest_u(sp, P), 1)
+            nT = float(np.linalg.norm(T))
+            if nT <= 0.0 or float(np.linalg.norm(C - P)) > tol:
+                return None
+            if c["t"] == "line":
+                A, B = sk._seg(ot)
+                return {} if abs(cr(B - A, T)) / nT <= tol else None
+            return {} if abs(float((sk.pos(c["c"]) - P) @ T)) / nT <= tol else None
+        u = sk._mid_u(sp, ot)
+        b = sk.basis(sp)
+        if u is None or (not b.cyclic and not b.t0 < u < b.t1):
+            return None
+        C = sk.curve_at(sp, u)
+        if c["t"] == "line":
+            A, B = sk._seg(ot)
+            d = B - A
+            L = float(np.linalg.norm(d))
+            if L <= tol or abs(cr(d, C - A)) / L > tol or not (-tol / L <= float((C - A) @ d) / L ** 2 <= 1.0 + tol / L):
+                return None
+        elif abs(float(np.linalg.norm(C - sk.pos(c["c"]))) - c["r"]) > tol or (c["t"] == "arc" and not _on_arc(sk, ot, C, tol)):
+            return None
+        return {"u": float(u)}
+    except SketchError:
+        return None
 
 
 def _on_arc(sk, cid, P, tol):
@@ -1236,14 +1908,22 @@ def infer(sk, new=None, tol_rel=DRAWN_TOL, frame=False, wide=(), only=None, step
                 continue
             ca, cb = sk.curves[a], sk.curves[b]
             if "spline" in (ca["t"], cb["t"]):
-                # a free-form curve's end on a line, an arc or another curve's end: G1, G2
-                sp, ot = (a, b) if ca["t"] == "spline" else (b, a)
-                for k, k2 in sk._touch(sp, ot):
-                    if k2 is None and sk.curves[ot]["t"] == "spline":
-                        continue                        # its end On another curve's middle: G1 / G2 are at ends only
-                    kind = _end_continuity(sk, sp, k, ot, k2, tol)
-                    if kind:
-                        add(kind, sp, ot, end=[k] + ([k2] if k2 is not None else []))
+                # a free-form curve's end on a line, an arc, another curve's end or its middle: G1, G2
+                both = ca["t"] == cb["t"]
+                hits = False
+                for n_, (sp, ot) in enumerate(((a, b), (b, a)) if both else ((a, b),) if ca["t"] == "spline" else ((b, a),)):
+                    for k, k2 in (sk._touch(sp, ot) if sk.has_ends(sp) else []):
+                        hits = True
+                        if n_ and k2 is not None:
+                            continue                    # (two ends: that joint was looked at from the other curve)
+                        kind = _end_continuity(sk, sp, k, ot, k2, tol)
+                        if kind:
+                            add(kind, sp, ot, end=[k] + ([k2] if k2 is not None else []))
+                if not both and not hits:
+                    # a line, an arc or a circle touching the curve in its middle
+                    more = _mid_touch(sk, sp, ot, tol)
+                    if more is not None:
+                        add("tangent", sp, ot, mid=1, **more)
                 continue
             if ca["t"] == "line" and cb["t"] == "line":
                 if not (meet(a, b) or a in wide or b in wide):

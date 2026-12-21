@@ -1524,6 +1524,259 @@ sko.solve(A)
 check("B's plane turned into A's: the trace is gone (marked stale), the sketch stays as it was",
       next(e for e in sko.load(A).refs if e["id"] == rA).get("stale") and "Trace ?" in [g[1] for g in su.glyph_sites(sko.load(A))])
 
+# --- tangent and curvature in a free-form curve's middle; a curved face's section as a reference -------------------------------
+wipe()
+from blender_nurbs import sketchsolve as sso
+import time as _time
+cr2 = lambda a, b: float(a[0] * b[1] - a[1] * b[0])
+un2 = lambda v: np.asarray(v, float) / np.linalg.norm(v)
+CV5 = np.array([(0, 0), (1, 2), (3, 2.5), (5, 1), (6, -1)], float)
+b5 = sso.Basis(5, 4)
+Cm, Tm = (r @ CV5 for r in b5.rows(0.9, 1))
+tm = un2(Tm)
+Cn, Tn = (r @ CV5 for r in b5.rows(1.5, 1))
+tn = un2(Tn)
+z3 = lambda uv: tuple(float(x) for x in uv) + (0.0,)
+Tg = curve_obj([spec([z3(p) for p in CV5], order=4, endpoint=True),
+                spec([z3(Cm - 1.5 * tm), z3(Cm + 1.5 * tm)], order=2, endpoint=True),          # touches at u = 0.9, ends off the curve
+                spec([z3(Cn), z3(Cn + 2.0 * tn)], order=2, endpoint=True)],                    # leaves the curve at u = 1.5 along it
+               "touch", loc=(1, 2, 3), rot=(0.3, 0.2, 0.1))
+select(Tg)
+bpy.ops.nproto.sketch_constrain()
+sk = sko.load(Tg)
+fc = next(c for c, v in sk.curves.items() if v["t"] == "spline")
+l1, l2 = sorted(c for c, v in sk.curves.items() if v["t"] == "line")
+mids = [r for r in sk.relations if r["t"] == "tangent" and r.get("mid")]
+by = {r["on"][1]: r for r in mids}
+check("Constrain reads a line that touches a free-form curve in its middle as Tangent there, and one that leaves it along it as "
+      "On + Tangent", len(mids) == 2 and all(r["on"][0] == fc for r in mids) and abs(by[l1].get("u", 9) - 0.9) < 1e-4
+      and ("on", [sk.curves[l2]["p"][0], fc]) in [(r["t"], r["on"]) for r in sk.relations] and su.status(Tg)[0] == "15 DOF",
+      ([(r["t"], r["on"], r.get("u")) for r in sk.relations], su.status(Tg)))
+gl = [g for g in su.glyph_sites(sk) if g[0] in (by[l1]["id"], by[l2]["id"])]
+check("... each shows one T where the two touch", len(gl) == 2 and all(g[1] == "T" for g in gl)
+      and close(next(g[2] for g in gl if g[0] == by[l1]["id"]), Cm, 1e-4) and close(next(g[2] for g in gl if g[0] == by[l2]["id"]), Cn, 1e-4),
+      gl)
+for q_ in sk.curves[fc]["p"]:
+    su.relate(Tg, "fix", [("point", q_)])
+sk = sko.load(Tg)
+far = sk.curves[l1]["p"][1]
+rep = sko.drag(Tg, {far: sko.to_world(Tg, (6.0, 1.2))})
+sk = sko.load(Tg)
+A_, B_ = sk._seg(l1)
+ut = sk.relation(by[l1]["id"])["u"]
+Ct, Tt = sk.curve_at(fc, ut, 1)
+check("... the curve fixed and the touching line's end dragged: it rolls along the curve (the touching place moved on)",
+      rep["solved"] and ut > 1.0 and abs(cr2(un2(B_ - A_), Ct - A_)) < 1e-9 and abs(cr2(un2(B_ - A_), un2(Tt))) < 1e-9, (ut, rep["problems"]))
+wipe()
+W2 = curve_obj([spec([(0, 0, 0), (1, 3, 0), (2, -3, 0), (3, 3, 0), (4, -3, 0), (5, 0, 0)], order=4, endpoint=True),
+                spec([(0, 2.5, 0), (5, 2.2, 0)], order=2, endpoint=True)], "wavy")
+select(W2)
+bpy.ops.nproto.sketch_constrain()
+sk = sko.load(W2)
+wc = next(c for c, v in sk.curves.items() if v["t"] == "spline")
+wl = next(c for c, v in sk.curves.items() if v["t"] == "line")
+check("T applies to a line and a free-form curve that do not meet", "tangent" in su.applicable(sk, [("curve", wl), ("curve", wc)]))
+for q_ in sk.curves[wc]["p"]:
+    su.relate(W2, "fix", [("point", q_)])
+rep, made = su.relate(W2, "tangent", [("curve", wl), ("curve", wc)], {("curve", wc): (1.9, -0.5)})
+sk = sko.load(W2)
+rl = sk.relation(made[0])
+Ct, Tt = sk.curve_at(wc, rl["u"], 1)
+A_, B_ = sk._seg(wl)
+check("Tangent on a line and a wavy curve clicked in its valley: the line touches it there, not at the nearer crest",
+      rep["ok"] and rl.get("mid") and Ct[1] < 0.0 and abs(cr2(un2(B_ - A_), Ct - A_)) < 1e-9 and abs(cr2(un2(B_ - A_), un2(Tt))) < 1e-9
+      and su.status(W2)[0] == "3 DOF", (rl, Ct, su.status(W2)))
+try:
+    su.relate(W2, "curvature", [("curve", wl), ("curve", wc)])
+    why = ""
+except SketchError as exc:
+    why = str(exc)
+check("Curvature on the same pair is refused with the reason", "middle" in why, why)
+
+# a curved face's section
+wipe()
+Cy = curve_obj([exact_circle_spec(1.5)], "disc", loc=(10, 0, 0))
+bpy.ops.nproto.extrude(inputs=json.dumps([[Cy.name, "S0"]]), distance=4.0, direction="Z", body="NEW")
+Cyl = ctx.active_object
+Ff = curve_obj([spec([(0, 0, 0), (1, 1.5, 0), (2.5, -0.5, 0), (4, 1, 0), (5, 0.2, 0)], order=4, endpoint=True)], "ff")
+bpy.ops.nproto.extrude(inputs=json.dumps([[Ff.name, "S0"]]), distance=3.0, direction="Z", body="SURFACE")
+Sheet = ctx.active_object
+ctx.view_layer.update()
+Sq = curve_obj([spec([(0.5, 0.2, 0), (1.5, 0.6, 0)], order=2, endpoint=True)], "sq", loc=(10, 0, 2), rot=(0.5, 0, 0))
+select(Sq)
+bpy.ops.nproto.sketch_constrain()
+wall = next(i for i, f in enumerate(st.get_brep(Cyl).faces()) if not f.surface().is_planar())
+got, why = su.reference_of(("F", ("F", Cyl.name, wall), np.array([11.5, 0.0, 2.0])), None, None, "trace", Sq)
+t0_ = _time.perf_counter()
+r_se = su.add_reference(ctx, Sq, *got)
+t_add = _time.perf_counter() - t0_
+sk = sko.load(Sq)
+e_se = next(e for e in sk.refs if e["id"] == r_se)
+cse = sk.curves[e_se["c"]]
+ts_ = np.linspace(sk.basis(e_se["c"]).t0, sk.basis(e_se["c"]).t1, 201)
+Wse = np.array([sko.to_world(Sq, sk.curve_at(e_se["c"], t)) for t in ts_], float)
+rad = np.linalg.norm((Wse - np.array([10.0, 0.0, 0.0]))[:, :2], axis=1)
+check("Trace on a curved face: its section, the curve it cuts the sketch's plane in (a cylinder cut at a slant: the exact "
+      "ellipse, the circle's own 9 weighted CVs slid along the cylinder -- the kernel's own section is 4e-5 off)",
+      got[1] == "section" and e_se["t"] == "section" and cse.get("cons") and cse["order"] == 3 and len(cse["p"]) == 9
+      and cse.get("w") and all(p in sk.held for p in cse["p"])
+      and float(np.abs(rad - 1.5).max()) < 1.5e-8 and "Section" in [g[1] for g in su.glyph_sites(sk)],
+      (got[1], len(cse["p"]), float(np.abs(rad - 1.5).max()), f"{t_add * 1e3:.0f} ms"))
+check("... a reference's points are given to the solver, not solved for: nothing of it is free, and it adds no freedoms",
+      not any(any(sk.check()["free"][p]) for p in cse["p"]) and sk.check()["dof"] == 4, sk.check()["dof"])
+check("... a closed section starts and stops in one place, and reaches all the way round",
+      close(sk.pos(cse["p"][0]), sk.pos(cse["p"][-1]), 1e-12) and float(np.ptp(np.arctan2(Wse[:, 1], Wse[:, 0] - 10.0))) > 6.0)
+flat = next(i for i, f in enumerate(st.get_brep(Cyl).faces()) if f.surface().is_planar())
+gotf, _ = su.reference_of(("F", ("F", Cyl.name, flat), np.asarray(sko.matrix(Cyl)[:3, :3] @ np.asarray(st.get_brep(Cyl).faces()[flat].centroid(), float)
+                                                                  + sko.matrix(Cyl)[:3, 3])), None, None, "trace", Sq)
+check("... a flat face in the same mode is still a plane's trace", gotf[1] == "trace", gotf)
+# a line that ends on the section and is Tangent to it is tangent to the face
+bar = next(c for c in sk.curves if not sk.curves[c].get("cons"))
+p0 = sk.curves[bar]["p"][0]
+t0_ = _time.perf_counter()
+su.relate(Sq, "coincident", [("point", p0), ("curve", e_se["c"])])
+rep, made = su.relate(Sq, "tangent", [("curve", bar), ("curve", e_se["c"])])
+t_rel = _time.perf_counter() - t0_
+sk = sko.load(Sq)
+Wa, Wb = (np.asarray(sko.to_world(Sq, sk.pos(p)), float) for p in sk.curves[bar]["p"])
+nrm = np.array([Wa[0] - 10.0, Wa[1], 0.0]) / 1.5
+check("a sketch line that ends On the section, Tangent to it: it leaves the face along the face (square to the face's normal there)",
+      rep["ok"] and sk.relation(made[0]).get("mid") and abs(float(np.linalg.norm((Wa - np.array([10.0, 0.0, 0.0]))[:2])) - 1.5) < 1e-7
+      and abs(float(un2(Wb - Wa) @ nrm)) < 1e-7, (float(un2(Wb - Wa) @ nrm), f"{t_rel * 1e3:.0f} ms for 2 relations"))
+t0_ = _time.perf_counter()
+rep = sko.drag(Sq, {p0: sko.to_world(Sq, (-1.0, 1.2))})
+t_drag = _time.perf_counter() - t0_
+sk = sko.load(Sq)
+Wa, Wb = (np.asarray(sko.to_world(Sq, sk.pos(p)), float) for p in sk.curves[bar]["p"])
+nrm = np.array([Wa[0] - 10.0, Wa[1], 0.0]) / 1.5
+check("... its end dragged round the section: still on the face and along it",
+      rep["solved"] and abs(float(np.linalg.norm((Wa - np.array([10.0, 0.0, 0.0]))[:2])) - 1.5) < 1e-7 and abs(float(un2(Wb - Wa) @ nrm)) < 1e-7
+      and Wa[0] < 10.0, (Wa, float(un2(Wb - Wa) @ nrm), f"{t_drag * 1e3:.0f} ms"))
+Cyl.location.x += 0.5
+ctx.view_layer.update()
+sko.follow_refs(Sq)
+sk = sko.load(Sq)
+Wa = np.asarray(sko.to_world(Sq, sk.pos(sk.curves[bar]["p"][0])), float)
+check("the cylinder moved: the section and the line's end follow it",
+      abs(float(np.linalg.norm((Wa - np.array([10.5, 0.0, 0.0]))[:2])) - 1.5) < 1e-7, Wa)
+Cyl.location.z += 20.0
+ctx.view_layer.update()
+sko.follow_refs(Sq)
+check("... moved away from the plane: the section is marked stale and stays where it was",
+      next(e for e in sko.load(Sq).refs if e["id"] == r_se).get("stale") is True)
+# a free-form face
+So = curve_obj([spec([(0.5, 0.2, 0), (1.5, 0.6, 0)], order=2, endpoint=True)], "so", loc=(0, 0, 1.5), rot=(0.3, 0.2, 0.0))
+select(So)
+bpy.ops.nproto.sketch_constrain()
+r_ff = sko.add_reference(So, pn.element_ref(("F", Sheet.name, 0), at=(2.5, 0.3, 1.5)), "section")
+sk = sko.load(So)
+e_ff = next(e for e in sk.refs if e["id"] == r_ff)
+tsf = np.linspace(sk.basis(e_ff["c"]).t0, sk.basis(e_ff["c"]).t1, 81)
+Pff = np.array([tuple(np.float32(x) for x in p) for p in ((0, 0), (1, 1.5), (2.5, -0.5), (4, 1), (5, 0.2))], float)
+bff = sso.Basis(5, 4)                                   # (the wall stands on this curve: a point is on it when its x, y are)
+offs = []
+for t in tsf:
+    w_ = np.asarray(sko.to_world(So, sk.curve_at(e_ff["c"], t)), float)
+    offs.append(float(np.linalg.norm(bff.rows(bff.nearest(Pff, w_[:2]))[0] @ Pff - w_[:2])))
+ends_w = [np.asarray(sko.to_world(So, sk.pos(sk.curves[e_ff["c"]]["p"][k])), float) for k in (0, -1)]
+check("a free-form extruded face's section: exact (the profile's own cubic pieces), and it stops on the face's outline",
+      sk.curves[e_ff["c"]]["order"] == 4 and len(sk.curves[e_ff["c"]]["p"]) == 7 and not sk.curves[e_ff["c"]].get("w") and
+      max(offs) < 5e-8 and all(min(abs(w[2]), abs(w[2] - 3.0)) > 1e-3 for w in ends_w) and
+      all(min(float(np.linalg.norm(w[:2] - e)) for e in ((0.0, 0.0), (5.0, 0.2))) < 1e-6 for w in ends_w),
+      (max(offs), len(sk.curves[e_ff["c"]]["p"]), ends_w))
+# a cone: exact again (a conic); a revolved free-form profile: no closed form, quintic pieces through exact points
+# of the cut with the cut's own direction and bend, as many as bring it within 1e-8 of the face's size
+Kp = curve_obj([spec([(21, 0, 0), (22, 0, 3)], order=2, endpoint=True)], "kp")
+bpy.ops.nproto.revolve(inputs=json.dumps([[Kp.name, "S0"]]), angle=360.0, axis="PICKED", axis_point=(20, 0, 0), axis_dir=(0, 0, 1))
+Cone = ctx.active_object
+vp_ = [(1.0, 0.0), (2.0, 1.0), (0.75, 2.0), (1.5, 3.0)]
+Vp = curve_obj([spec([(30 + r_, 0, z_) for r_, z_ in vp_], order=4, endpoint=True)], "vp")
+bpy.ops.nproto.revolve(inputs=json.dumps([[Vp.name, "S0"]]), angle=360.0, axis="PICKED", axis_point=(30, 0, 0), axis_dir=(0, 0, 1))
+Vase = ctx.active_object
+ctx.view_layer.update()
+Sc = curve_obj([spec([(0.5, 0.2, 0), (1.5, 0.6, 0)], order=2, endpoint=True)], "sc", loc=(20, 0, 1.5), rot=(0.25, 0.1, 0.0))
+select(Sc)
+bpy.ops.nproto.sketch_constrain()
+r_co = sko.add_reference(Sc, pn.element_ref(("F", Cone.name, 0), at=(21.5, 0.0, 1.5)), "section")
+sk = sko.load(Sc)
+cco_id = next(e for e in sk.refs if e["id"] == r_co)["c"]
+cco = sk.curves[cco_id]
+Wco = np.array([sko.to_world(Sc, sk.curve_at(cco_id, t)) for t in np.linspace(sk.basis(cco_id).t0, sk.basis(cco_id).t1, 201)], float)
+offc = np.abs(np.linalg.norm(Wco[:, :2] - np.array([20.0, 0.0]), axis=1) - (1.0 + Wco[:, 2] / 3.0)) * 3.0 / math.sqrt(10.0)
+check("a cone's section: the exact conic, its circle's 9 CVs slid along the cone's rulings with their weights re-made",
+      cco["order"] == 3 and len(cco["p"]) == 9 and cco.get("w") and float(offc.max()) < 2e-8
+      and float(np.ptp(np.arctan2(Wco[:, 1], Wco[:, 0] - 20.0))) > 6.0, (cco["order"], len(cco["p"]), float(offc.max())))
+Sv = curve_obj([spec([(0.5, 0.2, 0), (1.5, 0.6, 0)], order=2, endpoint=True)], "sv", loc=(30, 0, 1.5), rot=(0.25, 0.1, 0.0))
+select(Sv)
+bpy.ops.nproto.sketch_constrain()
+t0_ = _time.perf_counter()
+r_va = sko.add_reference(Sv, pn.element_ref(("F", Vase.name, 0), at=(31.2, 0.0, 1.5)), "section")
+t_add = _time.perf_counter() - t0_
+sk = sko.load(Sv)
+cva_id = next(e for e in sk.refs if e["id"] == r_va)["c"]
+cva = sk.curves[cva_id]
+Pva = np.array([(np.float32(30 + r_) - 30.0, np.float32(z_)) for r_, z_ in vp_], float)
+bva = sso.Basis(4, 4)
+offv = []
+for t in np.linspace(sk.basis(cva_id).t0, sk.basis(cva_id).t1, 241):
+    w_ = np.asarray(sko.to_world(Sv, sk.curve_at(cva_id, t)), float)
+    q_ = np.array([math.hypot(w_[0] - 30.0, w_[1]), w_[2]])
+    offv.append(float(np.linalg.norm(bva.rows(bva.nearest(Pva, q_))[0] @ Pva - q_)))
+check("a revolved free-form face's section (no closed form): within 1e-8 of the face's size of the true cut all along, closed, "
+      "where the kernel's section curve is 1e-4 off",
+      cva["order"] == 6 and not cva.get("w") and max(offv) < 4e-8 and close(sk.pos(cva["p"][0]), sk.pos(cva["p"][-1]), 1e-9),
+      (max(offv), len(cva["p"]), f"{t_add * 1e3:.0f} ms"))
+bar = next(c for c in sk.curves if not sk.curves[c].get("cons"))
+p0 = sk.curves[bar]["p"][0]
+t0_ = _time.perf_counter()
+su.relate(Sv, "coincident", [("point", p0), ("curve", cva_id)])
+rep, made = su.relate(Sv, "tangent", [("curve", bar), ("curve", cva_id)])
+rep2 = sko.drag(Sv, {p0: sko.to_world(Sv, (-0.6, 1.0))})
+t_rel = _time.perf_counter() - t0_
+sk = sko.load(Sv)
+Wa, Wb = (np.asarray(sko.to_world(Sv, sk.pos(p)), float) for p in sk.curves[bar]["p"])
+qa_ = np.array([math.hypot(Wa[0] - 30.0, Wa[1]), Wa[2]])
+ta_ = bva.nearest(Pva, qa_)
+d1_ = bva.rows(ta_, 1)[1] @ Pva                         # the profile's direction there -> the face's normal
+ca_, sa_ = (Wa[0] - 30.0) / qa_[0], Wa[1] / qa_[0]
+nrm = un2(np.array([d1_[1] * ca_, d1_[1] * sa_, -d1_[0]]))
+check("... a line On it and Tangent to it, its end dragged along: on the face and along the face (square to its normal)",
+      rep["ok"] and rep2["solved"] and float(np.linalg.norm(bva.rows(ta_)[0] @ Pva - qa_)) < 4e-8
+      and abs(float(un2(Wb - Wa) @ nrm)) < 2e-6, (float(un2(Wb - Wa) @ nrm), f"{t_rel * 1e3:.0f} ms for 2 relations and a drag"))
+# a sketch through a revolved body's axis (the plane lathe parts are drawn in): the section is the profile itself,
+# round both poles, although a single-precision plane misses the axis by 1e-7 and the true cut swerves round each pole
+pill_ = [(0.0, -1.0), (1.0, -1.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+Pp = curve_obj([spec([(40 + r_, 0, z_) for r_, z_ in pill_], order=3, endpoint=True)], "pp")
+bpy.ops.nproto.revolve(inputs=json.dumps([[Pp.name, "S0"]]), angle=360.0, axis="PICKED", axis_point=(40, 0, 0), axis_dir=(0, 0, 1))
+Pill = ctx.active_object
+ctx.view_layer.update()
+Sp = curve_obj([spec([(0.2, 0.2, 0), (0.6, 0.5, 0)], order=2, endpoint=True)], "sp", loc=(40, 0, 0), rot=(math.pi / 2, 0, 0.3))
+select(Sp)
+bpy.ops.nproto.sketch_constrain()
+r_pi = sko.add_reference(Sp, pn.element_ref(("F", Pill.name, 0), at=(40.9, 0.28, 0.0)), "section")
+sk = sko.load(Sp)
+cpi_id = next(e for e in sk.refs if e["id"] == r_pi)["c"]
+cpi = sk.curves[cpi_id]
+Ppi = np.array([(np.float32(40 + r_) - 40.0, np.float32(z_)) for r_, z_ in pill_], float)
+bpi = sso.Basis(5, 3)
+offp, side = [], set()
+for t in np.linspace(sk.basis(cpi_id).t0, sk.basis(cpi_id).t1, 161):
+    w_ = np.asarray(sko.to_world(Sp, sk.curve_at(cpi_id, t)), float)
+    q_ = np.array([math.hypot(w_[0] - 40.0, w_[1]), w_[2]])
+    offp.append(float(np.linalg.norm(bpi.rows(bpi.nearest(Ppi, q_))[0] @ Ppi - q_)))
+    side.add(bool(sk.curve_at(cpi_id, t)[0] > 0.0))
+check("a revolved body cut through its axis: the section is its profile (the surface's own lines where the plane holds "
+      "the axis to 1e-7, fitted pieces beside the poles where it does not), on both sides of the axis, closed through both poles",
+      cpi["order"] in (3, 6) and len(cpi["p"]) <= 61 and max(offp) < 4e-7 and side == {True, False}
+      and close(sk.pos(cpi["p"][0]), sk.pos(cpi["p"][-1]), 1e-12), (cpi["order"], len(cpi["p"]), max(offp)))
+Fl = curve_obj([spec([(0, 0, 0), (4, 0, 0)], order=2, endpoint=True)], "fl", loc=(0, 0, 9))
+try:
+    sko.add_reference(Fl if False else So, pn.element_ref(("F", Cyl.name, wall), at=(12.0, 0.0, 22.0)), "section")
+    miss = ""
+except SketchError as exc:
+    miss = str(exc)
+check("a face the plane does not cut has no section", "cuts through" in miss, miss)
+
 # --- history: a body built from the sketch follows a dimension ------------------------------------------------
 wipe()
 R = curve_obj([rect_spec(4, 2)], "base")
@@ -1554,7 +1807,7 @@ su._tool.update(obj=R.name, hover=("point", 1), picks=[("point", 1)], typing={"p
 su.EXPR_BAD[("x", 1)] = "gone"
 fileload.flush()
 check("a file load empties the sketch overlay's state", su._state == {} and su.GLYPHS == {} and su.EXPR_BAD == {}
-      and su._tool == {"obj": None, "hover": None, "picks": [], "typing": None}, su._tool)
+      and su._tool == {"obj": None, "hover": None, "picks": [], "typing": None, "at": {}}, su._tool)
 
 print("ALL OK" if ok else "SOME FAILED")
 sys.stdout.flush()

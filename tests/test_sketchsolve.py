@@ -550,12 +550,10 @@ def free_form():
     c = s.curves[cv]
     check("a free-form curve: its CVs are points of the sketch, 8 freedoms + the line's 4", s.solve()["dof"] == 12
           and len(c["p"]) == 4 and s.end(cv, 0) == c["p"][0] and s.end(cv, 1) == c["p"][3])
-    try:
-        s.add("tangent", cv, ln)
-        msg = ""
-    except ss.SketchError as exc:
-        msg = str(exc)
-    check("tangent before the curve ends on the line is refused", "join" in msg, msg)
+    r_mid = s.add("tangent", cv, ln)
+    check("tangent before the curve ends on the line: the line is to touch the curve in its middle (see mid_tangent)",
+          s.relation(r_mid).get("mid") == 1 and "end" not in s.relation(r_mid), s.relation(r_mid))
+    s.remove(r_mid)
     s.add("coincident", c["p"][0], B)
     g1 = s.add("tangent", cv, ln)
     rep = s.solve()
@@ -832,6 +830,324 @@ def on_free_form():
 
 on_free_form()
 free_form()
+
+
+def mid_tangent():
+    """Tangent and Curvature in a free-form curve's middle."""
+    cross = lambda a, b: float(a[0] * b[1] - a[1] * b[0])
+    unit = lambda v: np.asarray(v, float) / np.linalg.norm(v)
+    b = ss.Basis(5, 4)
+    R = b.rows(1.3, 3)
+    h = 1e-4
+    num3 = (b.rows(1.3 + h, 2)[2] - b.rows(1.3 - h, 2)[2]) / (2 * h)
+    br = ss.Basis(5, 3, False, True, True, [1, .7, 1, .7, 1])
+    num3r = (br.rows(0.4 + h, 2)[2] - br.rows(0.4 - h, 2)[2]) / (2 * h)
+    check("the curve basis: third derivatives match differences (also rational)",
+          float(np.abs(R[3] - num3).max()) < 1e-6 and float(np.abs(br.rows(0.4, 3)[3] - num3r).max()) < 1e-5,
+          (float(np.abs(R[3] - num3).max()), float(np.abs(br.rows(0.4, 3)[3] - num3r).max())))
+
+    # the rows against differences
+    worst = {}
+    for trial in range(12):
+        for d in (2, 3):
+            uv = np.array([(0, 0), (1, 1.5), (2.5, -0.5), (4, 1), (5, 0.2)], float) + 0.15 * rng.normal(size=(5, 2))
+            uv2 = np.array([(2.0, -2), (2.4, -1), (2.2, 0.5), (3, 1.5), (2.5, 3)], float) + 0.15 * rng.normal(size=(5, 2))
+            C, T = (r @ uv for r in b.rows(1.3, 1))
+            t, n = T / np.linalg.norm(T), np.array([-T[1], T[0]]) / np.linalg.norm(T)
+            turn = lambda v, a: np.array([v[0] * math.cos(a) - v[1] * math.sin(a), v[0] * math.sin(a) + v[1] * math.cos(a)])
+            q = C + 0.05 * n + 0.1 * rng.normal() * t
+            la = C - 2.0 * t + 0.3 * n
+            lb = la + turn(4.0 * t, 0.1 * rng.normal())
+            c0 = C + (2.5 + 0.2 * rng.normal()) * n + 0.2 * rng.normal() * t
+            e1, e2 = q + turn(t, 0.2), q + turn(t, 0.2) + turn(t, 0.5)
+            if d == 2:
+                pl, lift = Plane(), lambda X: np.asarray(X, float)
+            else:
+                fr, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+                pl = Plane(fr[:, 0], fr[:, 1])
+                lift = lambda X: np.outer(np.atleast_2d(X)[:, 0], fr[:, 0]) + np.outer(np.atleast_2d(X)[:, 1], fr[:, 1])
+            z = np.concatenate([lift(uv).ravel(), lift(uv2).ravel()] + [lift(x).ravel() for x in (q, la, lb, c0, e1, e2)] + [[2.0]])
+            cv, cv2 = np.arange(5 * d).reshape(5, d), np.arange(5 * d, 10 * d).reshape(5, d)
+            iq, ia, ib, ic, i1, i2 = (np.arange(10 * d + k * d, 10 * d + (k + 1) * d) for k in range(6))
+            ir = 16 * d
+            S1, S2 = ss.dir_spline(iq, cv, b), ss.dir_spline(iq, cv2, b)
+            rows = {"line along a curve at a point": ss.row_sin_dirs(pl, ss.dir_line(ia, ib), S1),
+                    "circle along a curve at a point": ss.row_sin_dirs(pl, ss.dir_round(pl, iq, ic), S1),
+                    "two curves at a point": ss.row_sin_dirs(pl, S1, S2),
+                    "end bend = curve's bend there": ss.row_kappa(ss.kap_end(pl, iq, i1, i2, 0.6), ss.kap_spline(pl, iq, cv, b), -1.0),
+                    "a curve's centre of curvature": ss.row_osculate(pl, iq, ic, cv, b),
+                    "line touching a curve": ss.row_tan_line_spline(pl, ia, ib, cv, b, [1.3]),
+                    "circle touching a curve": ss.row_tan_round_spline(ic, ir, cv, b, [1.3], pl.ex)}
+            for name, row in rows.items():
+                scale = max(1.0, float(np.abs(row[1](z)[1]).max()))
+                key = ("3D " if d == 3 else "") + name
+                worst[key] = max(worst.get(key, 0.0), fd_error(row, z) / scale)
+    bad = {k_: v for k_, v in worst.items() if v > 2e-6}
+    check("tangent and curvature in a curve's middle: gradients match differences (2D and 3D)", not bad,
+          f"worst {max(worst.values()):.1e} {bad}")
+
+    def curve(fixed=False):
+        s = Sketch()
+        c = s.spline([(0, 0), (1, 2), (3, 2.5), (5, 1), (6, -1)], order=4)
+        if fixed:
+            for q_ in s.curves[c]["p"]:
+                s.add("fix", q_)
+        return s, c
+
+    def touch(s, c, ln):
+        """(the line's distance from the curve where the curve runs along it, the sine between them there)."""
+        A, B = s._seg(ln)
+        u = s._mid_u(c, ln, s.relation(rt)["u"])
+        C, T = s.curve_at(c, u, 1)
+        d = unit(B - A)
+        return abs(cross(d, C - A)), abs(cross(d, unit(T))), u
+
+    # a line touching the curve in its middle
+    s, c = curve()
+    ln = s.line((1.0, 4.0), (5.0, 4.3))
+    rt = s.add("tangent", ln, c)
+    rel = s.relation(rt)
+    rep = s.solve()
+    off, sin, u0 = touch(s, c, ln)
+    check("a line Tangent to a free-form curve it does not end on: it touches the curve in its middle (13 freedoms: 10 + 4 - 1)",
+          rep["ok"] and rep["dof"] == 13 and rel["on"] == [c, ln] and rel.get("mid") and off < 1e-10 and sin < 1e-9
+          and 0.0 < rel["u"] < 2.0, (rep["dof"], off, sin, rel))
+    s, c = curve(True)
+    ln = s.line((1.0, 4.0), (5.0, 4.3))
+    rt = s.add("tangent", c, ln)
+    s.solve()
+    u0 = s.relation(rt)["u"]
+    rep = s.drag({s.end(ln, 1): (6.0, 1.5)})
+    off, sin, u1 = touch(s, c, ln)
+    check("... the curve fixed and the line's end dragged down: the line rolls along the curve, touching further on",
+          rep["solved"] and rep["dof"] == 3 and off < 1e-10 and sin < 1e-9 and s.relation(rt)["u"] > u0 + 0.1
+          and abs(s.relation(rt)["u"] - u1) < 1e-9, (rep["dof"], off, sin, u0, s.relation(rt)["u"]))
+    rep = s.drag({s.end(ln, 0): (7.5, 3.0), s.end(ln, 1): (7.6, -3.0)})
+    off, sin, u2 = touch(s, c, ln)
+    check("... dragged to stand upright past the curve's end: it stops while it still touches (never past the end)",
+          rep["reached"] < 1.0 and off < 1e-9 and sin < 1e-8 and s.relation(rt)["u"] <= 2.0, (rep["reached"], off, sin, s.relation(rt)["u"]))
+    s, c = curve()
+    up = s.line((8.0, -1.0), (8.0, 3.0))
+    try:
+        s.add("tangent", up, c)
+        why = ""
+    except ss.SketchError as exc:
+        why = str(exc)
+    check("a line the curve runs along nowhere is refused, with the reason", "nowhere" in why, why)
+    wv = Sketch()
+    cw = wv.spline([(0, 0), (1, 3), (2, -3), (3, 3), (4, -3), (5, 0)], order=4)
+    for q_ in wv.curves[cw]["p"]:
+        wv.add("fix", q_)
+    lw = wv.line((0.0, 2.0), (5.0, 2.0))
+    wv.add("horizontal", lw)
+    ra = wv.add("tangent", lw, cw)
+    ua = wv.relation(ra)["u"]
+    wv.remove(ra)
+    valley = min(np.linspace(0.8, 2.2, 141), key=lambda t: wv.curve_at(cw, t)[1])
+    rb = wv.add("tangent", lw, cw, u=float(valley))
+    rep = wv.solve()
+    ub = wv.relation(rb)["u"]
+    ya, yb = wv.curve_at(cw, ua)[1], wv.curve_at(cw, ub)[1]
+    check("of several places the curve runs along the line: the one nearest touching, or the one near a given parameter",
+          rep["ok"] and ya > 0.5 and yb < -0.2 and abs(wv.pos(wv.end(lw, 0))[1] - yb) < 1e-10 and abs(ub - valley) < 0.02,
+          (ua, ub, ya, yb, wv.pos(wv.end(lw, 0))))
+
+    # ... at a point they share
+    s, c = curve()
+    ln = s.line((2.0, 3.0), (4.0, 4.5))
+    p = s.end(ln, 0)
+    s.add("on", p, c)
+    rt = s.add("tangent", ln, c)
+    rep = s.solve()
+    u = s.nearest_u(c, s.pos(p))
+    C, T = s.curve_at(c, u, 1)
+    A, B = s._seg(ln)
+    check("a line that ends on the curve's middle, Tangent: it leaves the curve along it (12 freedoms, nothing repeated)",
+          rep["ok"] and rep["dof"] == 12 and not rep["redundant"] and float(np.linalg.norm(C - s.pos(p))) < 1e-10
+          and abs(cross(unit(B - A), unit(T))) < 1e-9, (rep["dof"], rep["problems"], cross(unit(B - A), unit(T))))
+    rep = s.drag({p: (4.6, 0.5)})
+    u = s.nearest_u(c, s.pos(p))
+    C, T = s.curve_at(c, u, 1)
+    A, B = s._seg(ln)
+    check("... its end dragged along: still on the curve and along it",
+          rep["solved"] and float(np.linalg.norm(C - s.pos(p))) < 1e-9 and abs(cross(unit(B - A), unit(T))) < 1e-8, s.pos(p))
+
+    # a circle touching the curve
+    s, c = curve(True)
+    ci = s.circle((3.0, 4.5), 1.0)
+    rt = s.add("tangent", ci, c)
+    rep = s.solve()
+    near = lambda: float(np.linalg.norm(s.curve_at(c, s.nearest_u(c, s.pos(s.curves[ci]["c"]))) - s.pos(s.curves[ci]["c"])))
+    check("a circle Tangent to the curve: the curve's nearest point is one radius from its centre (2 freedoms left)",
+          rep["ok"] and rep["dof"] == 2 and abs(near() - s.radius(ci)) < 1e-10, (rep["dof"], near(), s.radius(ci)))
+    rep = s.drag({s.curves[ci]["c"]: (4.5, 3.0)})
+    check("... its centre dragged: it stays touching", rep["solved"] and abs(near() - s.radius(ci)) < 1e-10
+          and float(np.linalg.norm(s.pos(s.curves[ci]["c"]) - (4.5, 3.0))) < 1e-9, (near(), s.radius(ci)))
+    s.add("radius", ci, value=0.6)
+    rep = s.solve()
+    check("... and with a radius: still touching, 1 freedom", rep["ok"] and rep["dof"] == 1 and abs(near() - 0.6) < 1e-10, (rep["dof"], near()))
+    big = s.circle((3.0, -4.0), 5.0)
+    rb = s.add("tangent", big, c)
+    rep = s.solve()
+    Cb = s.pos(s.curves[big]["c"])
+    far = max(float(np.linalg.norm(s.curve_at(c, t) - Cb)) for t in np.linspace(0, 2, 401))
+    ub = s.relation(rb)["u"]
+    check("a circle the curve lies inside of: it touches from outside (the curve's farthest point is one radius from the centre)",
+          rep["ok"] and abs(float(np.linalg.norm(s.curve_at(c, ub) - Cb)) - s.radius(big)) < 1e-10 and far <= s.radius(big) + 1e-6,
+          (far, s.radius(big), ub))
+
+    # an arc that starts on the curve: tangent, then the curve's own circle there
+    s, c = curve(True)
+    ar = s.arc((3.2, 0.9), (2.2, 2.3), (4.6, 1.5))
+    try:
+        up_ = s.arc((3.5, 4.0), (4.8, 3.0), (2.5, 2.6))
+        s.add("on", s.curves[up_]["e"], c)
+        s.add("curvature", up_, c)
+        why = ""
+    except ss.SketchError as exc:
+        why = str(exc)
+    s.drop(curves=[up_])
+    check("an arc that bends the other way than the curve can't be its circle of curvature", "other way" in why, why)
+    p = s.curves[ar]["s"]
+    s.add("on", p, c)
+    rt = s.add("tangent", ar, c)
+    rep = s.solve()
+    u = s.nearest_u(c, s.pos(p))
+    C, T = s.curve_at(c, u, 1)
+    w = s.pos(s.curves[ar]["c"]) - s.pos(p)
+    check("an arc starting on the curve's middle, Tangent: its radius there is square to the curve",
+          rep["ok"] and s.relation(rt).get("mid") and abs(float(unit(w) @ unit(T))) < 1e-9
+          and float(np.linalg.norm(C - s.pos(p))) < 1e-10, (rep["dof"], float(unit(w) @ unit(T))))
+    s.remove(rt)
+    rk = s.add("curvature", ar, c)
+    rep = s.solve()
+    u = s.nearest_u(c, s.pos(p))
+    C, T = s.curve_at(c, u, 1)
+    w = s.pos(s.curves[ar]["c"]) - s.pos(p)
+    k = s.curvature(c, u)
+    check("... Curvature: the arc is the curve's circle of curvature there (same radius, centre on the side it bends to)",
+          rep["ok"] and abs(float(unit(w) @ unit(T))) < 1e-9 and abs(1.0 / s.radius(ar) - abs(k)) < 1e-9 and cross(T, w) * k > 0.0,
+          (rep["problems"], s.radius(ar), 1.0 / abs(k)))
+    try:
+        s2, c2 = curve()
+        s2.add("curvature", s2.line((1.0, 4.0), (5.0, 4.3)), c2)
+        why = ""
+    except ss.SketchError as exc:
+        why = str(exc)
+    check("Curvature between a line and a curve's middle is refused", "middle" in why, why)
+
+    # another free-form curve's end on the curve's middle
+    s, c = curve(True)
+    c2 = s.spline([(2.4, 3.0), (2.0, 4.0), (3.0, 5.0), (4.5, 5.0)], order=4)
+    e = s.end(c2, 0)
+    s.add("on", e, c)
+    rt = s.add("tangent", c, c2)
+    rel = s.relation(rt)
+    rep = s.solve()
+    u = s.nearest_u(c, s.pos(e))
+    C, T = s.curve_at(c, u, 1)
+    t2, k2 = s.end_bend(c2, 0)
+    check("a free-form curve's end on another's middle, Tangent (picked in either order): it leaves along the other curve",
+          rep["ok"] and rel["on"] == [c2, c] and rel["end"] == [0] and abs(cross(t2, unit(T))) < 1e-9
+          and float(np.linalg.norm(C - s.pos(e))) < 1e-10 and rep["dof"] == 6, (rep["dof"], rel, cross(t2, unit(T))))
+    sense = rel["sense"]
+    s.remove(rt)
+    rk = s.add("curvature", c2, c)
+    rep = s.solve()
+    u = s.nearest_u(c, s.pos(e))
+    C, T = s.curve_at(c, u, 1)
+    t2, k2 = s.end_bend(c2, 0)
+    check("... Curvature: it leaves with the other curve's bend there (G2 in a curve's middle)",
+          rep["ok"] and rep["dof"] == 5 and abs(cross(t2, unit(T))) < 1e-9 and abs(k2 - sense * s.curvature(c, u)) < 1e-8
+          and abs(k2) > 1e-3 and float(t2 @ unit(T)) * sense > 0.0, (rep["dof"], k2, s.curvature(c, u), sense))
+    rep = s.drag({e: (4.2, 1.2)})
+    u = s.nearest_u(c, s.pos(e))
+    C, T = s.curve_at(c, u, 1)
+    t2, k2 = s.end_bend(c2, 0)
+    check("... its end dragged along the other curve: on it, along it, with its bend, all the way",
+          rep["solved"] and float(np.linalg.norm(C - s.pos(e))) < 1e-9 and abs(cross(t2, unit(T))) < 1e-8
+          and abs(k2 - sense * s.curvature(c, u)) < 1e-7 and float(np.linalg.norm(s.pos(e) - (4.2, 1.2))) < 0.7,
+          (s.pos(e), k2, s.curvature(c, u)))
+
+    # two curves' middles
+    s, c = curve(True)
+    c2 = s.spline([(1.0, 4.0), (2.0, 3.0), (3.5, 3.2), (5.0, 4.5)], order=4)
+    try:
+        s.add("tangent", c, c2)
+        why = ""
+    except ss.SketchError as exc:
+        why = str(exc)
+    p = s.point(2.8, 2.7)
+    o1, o2 = s.add("on", p, c), s.add("on", p, c2)
+    rt = s.add("tangent", c, c2)
+    rep = s.solve()
+    T1 = s.curve_at(c, s.nearest_u(c, s.pos(p)), 1)[1]
+    T2 = s.curve_at(c2, s.nearest_u(c2, s.pos(p)), 1)[1]
+    check("two free-form curves' middles: Tangent at a point put on both (asked for when it is missing)",
+          "point on both" in why and rep["ok"] and abs(cross(unit(T1), unit(T2))) < 1e-9
+          and float(np.linalg.norm(s.curve_at(c2, s.nearest_u(c2, s.pos(p))) - s.pos(p))) < 1e-10, (why, rep["problems"]))
+    s2 = Sketch.from_dict(json.loads(json.dumps(s.to_dict())))
+    check("the record round-trips with the relations in a curve's middle", s2.check()["ok"] and s2.relation(rt).get("mid") == 1)
+    s.remove(o2)
+    rep = s.solve()
+    check("... the point taken off one curve: the Tangent has lost what it stood on and says so (a conflict to remove)",
+          not rep["ok"] and rt in rep["conflicting"] and rep["suggest"] == rt, rep["problems"])
+
+    # a touching line pulled away by hand
+    s, c = curve(True)
+    ln = s.line((1.0, 4.0), (5.0, 4.3))
+    rt = s.add("tangent", ln, c)
+    s.solve()
+    s.points[s.end(ln, 0)], s.points[s.end(ln, 1)] = [8.0, -1.0], [8.0, 3.0]
+    rep = s.check()
+    check("a touching line stood upright by hand, where the curve runs along it nowhere: the relation is reported unsolved",
+          not rep["solved"] and rt in rep["unsolved"], rep["problems"])
+
+
+mid_tangent()
+
+
+def held_points():
+    """Held points (references to other objects' geometry) are given, not solved for."""
+    dist = lambda p, q: float(np.linalg.norm(np.asarray(p, float) - np.asarray(q, float)))
+    s = Sketch()
+    a, b = s.point(1.0, 2.0), s.point(3.0, 2.5)
+    s.hold(a)
+    s.add("distance", a, b, value=3.0)
+    r = s.solve()
+    check("a held point is given to the solver: the other end of a distance moves, it does not, and it has no freedoms",
+          r["ok"] and close(s.pos(a), (1.0, 2.0), 0.0) and abs(dist(s.pos(a), s.pos(b)) - 3.0) < 1e-10 and r["dof"] == 1
+          and r["free"][a] == [False, False] and any(r["free"][b]), (r["dof"], r["free"]))
+    r = s.drag({a: (5.0, 5.0)})
+    check("... dragged: it stays", r["solved"] and close(s.pos(a), (1.0, 2.0), 0.0), s.pos(a))
+    c = s.point(4.0, 6.0)
+    s.hold(c)
+    k = s.add("distance", a, c, value=5.0)
+    r = s.solve()
+    check("a dimension between two held points that already holds repeats what is given", r["redundant"] == [k] and r["ok"], r["problems"])
+    s.remove(k)
+    k = s.add("distance", a, c, value=4.0)
+    r = s.solve()
+    check("... one that does not clashes, and nothing moved", r["conflicting"] == [k] and not r["ok"]
+          and close(s.pos(c), (4.0, 6.0), 0.0), r["problems"])
+    s.remove(k)
+    # a held curve of many CVs: a point on it is a 2-unknown piece, not one with every CV in it
+    n = 201
+    cv = [s.point(0.05 * i, math.sin(0.05 * i)) for i in range(n)]
+    for q in cv:
+        s.hold(q)
+    sp = s.spline(cv, order=4)
+    s.curves[sp]["cons"] = True
+    e = s.point(2.0, 1.5)
+    s.add("on", e, sp)
+    S, m = s._build()
+    r = s.solve()
+    check("a point On a held curve of 201 CVs: the system has 4 unknowns (the two free points), solved in one small piece",
+          S.n == 4 and r["ok"] and r["dof"] == 2 and abs(dist(s.pos(e), s.curve_at(sp, s.nearest_u(sp, s.pos(e))))) < 1e-9,
+          (S.n, r["dof"]))
+
+
+held_points()
 
 # --- the core on 3D points: the same rectangle on a tilted plane ------------------------------------
 q, _ = np.linalg.qr(rng.normal(size=(3, 3)))

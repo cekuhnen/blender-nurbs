@@ -133,6 +133,8 @@ direction, `cross(a, b)` the plane's signed area, `C, r` a centre and radius:
 | tangent, line and circle | `cross(u, C - A) - s r = 0`, `s` the stored side |
 | tangent, two circles | `|C2 - C1| - (s1 r1 + s2 r2) = 0`, signs by mode (outside, 2 in 1, 1 in 2) |
 | tangent where the two share a point P | line: `(P - C) . u = 0`; circles: `cross(P - C1, P - C2) = 0` |
+| tangent in a free-form curve's middle | shared point: `cross(d1, d2) = 0` of the two unit directions there; none: the curve's stationary point is on the line / one radius from the centre (Milestone 5) |
+| curvature in a free-form curve's middle | a curve's end there: `k1 - k2 = 0`; an arc at a shared point: `k cross(T, C - P) - 1 = 0` |
 | midpoint: point at a line's middle | `cross(u, P - A) = 0`, `(P - (A + B)/2) . u = 0` |
 | equal, two lines | `|B1 - A1| - |B2 - A2| = 0` |
 | equal, two arcs or circles | `r1 - r2 = 0` |
@@ -716,15 +718,148 @@ A pierce point on another sketch's curve is good to single precision (about
 curve end that stops on the plane counts as going through it to that
 tolerance.
 
+## Milestone 5: touching a curve's middle, a face's section
+
+### Tangent and Curvature in a free-form curve's middle
+
+Until here Tangent and Curvature with a free-form curve needed one of its
+ends. Now the other curve may touch it anywhere. Three forms, chosen from
+the sketch's structure (never from numbers), as for arcs:
+
+- **A point on both** (a line's end On the curve, a point On both curves).
+  The touching place is that point, so the rows are local: the sine between
+  the two directions there is zero (`row_sin_dirs`; the curve's direction is
+  taken at the parameter nearest the point, with its derivative through the
+  point and through the CVs). An arc may also have Curvature there: its
+  centre is the curve's centre of curvature at the point
+  (`row_osculate`: `k cross(T, C - P) - 1 = 0`). That row has no stored
+  side; an arc that bends the other way than the curve is refused when the
+  relation is made, because no continuous path turns a centre through
+  radius 0.
+- **A curve's end in another curve's middle** (`"end": [k]` with one entry):
+  the end is On the other curve, its end tangent along the other's tangent
+  there (a stored `sense` keeps it from flipping), and for Curvature the two
+  curvatures are equal (`row_kappa`).
+- **No shared point** (a line or circle that touches the curve somewhere).
+  One row: *the curve's point where it runs along the line is on the line*,
+  or *where its distance to the centre is stationary, is one radius away*
+  (`row_tan_line_spline`, `row_tan_round_spline`). The parameter of that
+  place is found each time by a safeguarded Newton from where it was (the
+  hint `rel["u"]`), so the touching place slides along the curve while the
+  line rolls. Because the place is a stationary point, its own derivative
+  drops out of the gradient (envelope theorem): the row costs a root-find,
+  not a bigger system.
+
+The tracked parameter only moves through the solver's guard: a sub-step in
+which the stationary place disappears (the line turned until the curve runs
+along it nowhere, or the place ran off an open curve's end) is refused. If
+the sketch is brought into such a state by hand, the relation is reported
+`unsolved` instead of silently jumping to another crest. A relation whose
+shared point was removed is reported as a conflict (`row_never`).
+
+Refused, with the reason: Curvature between a line and a curve's middle
+(the curve would have to be straight there: put a point on both and use the
+curve's shape), two curves' middles with no point on both, and a tangent
+with no place where the curve runs along the other ("turn or move it
+roughly tangent first").
+
+Constrain reads a line or arc that touches a curve's middle as Tangent
+there, and a click's place on the curve picks which crest of a wavy curve
+is meant.
+
+### A curved face's section as a reference
+
+"A pierce point of a surface" is, in a planar sketch, a curve: where the
+face goes through the sketch's plane. Kind `section` (**T** in the
+Reference tool on a face that is not flat; a flat face still gives its
+plane's trace).
+
+Why it is the relation one wants: the face's tangent plane meets the
+sketch's plane in the section's tangent. So a sketch curve that ends On the
+section is **tangent to the face in 3D exactly when it is Tangent to the
+section there**. Profiles that must leave a surface tangentially are two
+existing relations on one reference.
+
+How the curve is made (`sketch._cut_face`). The kernel's own
+plane-intersection curve is a fit, 4e-5 to 1e-3 of the size off the face,
+so it only says where to look:
+
+1. The kernel curves that lie on the picked face. It stops a cut at the
+   face's seams and poles, so the pieces that go on from one another are
+   chained into one cut; of several cuts, the one nearest the click.
+2. Points of it are pulled onto the true cut (closest point on the
+   surface, then Newton onto the plane); open ends are put on the face's
+   outline (edges cut by the plane, by bisection).
+3. The cut is split wherever it crosses one of the surface's knot lines or
+   its seam, and at poles, so every piece lies in one polynomial patch.
+4. **Closed forms**, tried first for every piece:
+   - *Extruded and conical faces* (`_ruled_cut`). Where the two rows of the
+     control net differ by one vector (an extrusion) or meet in one point
+     (a cone), the rulings cut by a plane are a NURBS curve over the
+     profile's own knots: its CVs are the control rulings cut by the plane,
+     its weights the profile's times `N . ruling`. A cylinder cut at a
+     slant is the exact ellipse with the circle's 9 CVs; a cone gives the
+     exact conic; an extruded cubic stays a cubic.
+   - *A line of the surface* (`_iso_spans`): where the cut keeps one
+     parameter, it is that isoparametric curve, taken from the control net.
+     A revolved body cut through its axis gives its profile; a torus cut
+     through its axis its circle (9 CVs); a cylinder cut along its axis a
+     straight line.
+
+   A closed form is taken where it is within `CLOSED_TOL` = 1e-7 of the
+   face's size of the true cut. That is not 0 because object matrices are
+   single precision: a sketch plane "through the axis" misses it by about
+   1e-7, and the true cut then swerves round each pole.
+5. **Any other piece**: quintic Bezier pieces through exact points of the
+   cut that match the cut's own first and second derivative there, both
+   taken from the surface (`_cut_piece`: once run by the surface parameter
+   that changes most, once by arc length with the curvature from
+   Meusnier's theorem; the closer of the two is kept). The pieces are
+   halved until the curve is within `SECTION_TOL` = 1e-8 of the face's
+   size of the true cut, at most 32 per patch crossed. A revolved cubic
+   profile cut at a slant: 161 CVs, 1e-8 off, 45 ms; the direction is good
+   to about 1e-6.
+
+Refused (the reference is not made, or goes stale): a plane that only
+touches the face or grazes it somewhere along the cut (a torus cut along
+its Villarceau circles), where no curve within 1e-6 of the size was
+reached, and a slanted cut that runs through a pole.
+
+Two kernel traps are handled in `_onto_cut`: its closest point of a pole
+can be the opposite pole (then a coarse search of our own starts Newton),
+and beside a pole Newton has no direction to turn in (one parameter is
+anyone's there), so it first steps off the pole along the line that gets
+nearest the plane.
+
+The section is cached per (sketch, object, face) with the object's
+revision and both transforms as the stamp, and the cache is emptied on
+file load. It follows the face like any reference; if the plane no longer
+cuts the face it is marked stale and stays.
+
+### Held points are constants
+
+A reference's points used to be unknowns with two "stay here" rows each.
+With a section's or a dense imported curve's hundreds of CVs every point
+On it pulled all of them into its piece (0.3 s per relation, 0.9 s per
+drag with 321 CVs). They are now constants behind the unknowns in the
+state vector (like the origin and the axes): a point On a 201-CV reference
+is a piece with 2 unknowns. Rows between constants only are checked once
+(holds: redundant; does not: conflict), a held point has no freedoms and a
+drag of one is ignored.
+
 ### Not built
 
 - A joint solve of several sketches at once (a dimension in one moving the
   other and back). The order above (traces by transform, pierce points by
   geometry) covers profiles on rails and continuity across planes; a true
   two-way hold between two sketches' curves would need one system for both.
-- Tangent to a free-form curve in its middle (only On there; G1 / G2 are at
-  ends).
-- A pierce point of a surface, and a sketch point on a face's silhouette.
+- Tangent between two free-form curves' middles with no point on both, and
+  Curvature between a line or circle and a curve's middle.
+- Curvature continuity to a face through its section (the section's
+  curvature is the face's normal curvature over the cosine of the tilt, so
+  G2 to the face is not "Curvature with the section" unless the sketch's
+  plane holds the face's normal there).
+- A sketch point on a face's silhouette.
 - Expressions do not re-evaluate on every scene change (see above).
 - The fixed colour is near-black as the proposal says; on Blender's dark
   theme it is low in contrast and may want a theme-aware colour.

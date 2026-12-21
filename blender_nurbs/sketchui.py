@@ -64,7 +64,7 @@ _state = {}                 # object name -> {"raw", "sk", "rep", "lines"}: the 
 GLYPHS = {}                 # region pointer -> [(relation id, x0, y0, x1, y1)]
 EXPR_BAD = {}               # (object name, relation id) -> why a dimension's expression has no value now
 _expr_seen = {}             # the same -> (expression, variables, pin names) it failed with: not tried again as is
-_tool = {"obj": None, "hover": None, "picks": [], "typing": None}
+_tool = {"obj": None, "hover": None, "picks": [], "typing": None, "at": {}}       # at: pick -> where it was clicked (u, v)
 
 
 # --------------------------------------------------------------------------
@@ -385,18 +385,23 @@ def applicable(sk, picks):
     return [k for k in KEYS.values() if relations_for(sk, k, picks)]
 
 
-def relate(obj, kind, picks):
+def relate(obj, kind, picks, at=None):
     """Add the relation `kind` on the picks and solve. Returns (report, new
-    relation ids); raises SketchError when it does not apply."""
+    relation ids); raises SketchError when it does not apply. at: {pick:
+    (u, v)} where a pick was clicked (a line or circle that is to touch a
+    free-form curve in its middle does so near there)."""
     sk = sko.load(obj)
     todo = relations_for(sk, kind, picks)
     if not todo:
         raise SketchError(f"{NAMES.get(kind, kind)} does not apply to what is picked")
     for k, on in todo:
         if k == "curvature":                            # G2 holds G1: a Tangent between the two would only repeat it
-            for r in [r for r in sk.relations if r["t"] == "tangent" and "end" in r and set(map(str, r["on"])) == set(map(str, on))]:
+            for r in [r for r in sk.relations if r["t"] == "tangent" and ("end" in r or r.get("mid"))
+                      and set(map(str, r["on"])) == set(map(str, on))]:
                 sk.remove(r["id"])
-    made = [sk.add(k, *on) for k, on in todo]
+    near = lambda k, on: {"near": at[("curve", on[0])]} if at and k == "tangent" and ("curve", on[0]) in at \
+        and not isinstance(on[0], list) and on[0] in sk.curves and sk.curves[on[0]]["t"] == "spline" else {}
+    made = [sk.add(k, *on, **near(k, on)) for k, on in todo]
     return sko._finish(obj, sk, sk.solve()), made
 
 
@@ -1076,9 +1081,9 @@ class NPROTO_OT_sketch_remove_relation(bpy.types.Operator):
 
 
 REF_MODES = (None, "pierce", "trace")
-REF_MODE_NAMES = {None: "drop onto the sketch", "pierce": "pierce point", "trace": "plane's trace"}
+REF_MODE_NAMES = {None: "drop onto the sketch", "pierce": "pierce point", "trace": "trace / section"}
 REF_NAMES = {"point": "a point", "line": "a line", "circle": "a circle", "curve": "a curve", "pierce": "a pierce point",
-             "trace": "a plane's trace", "face": "a face's outline"}
+             "trace": "a plane's trace", "section": "a face's section", "face": "a face's outline"}
 
 
 def reference_of(tg, el, snap_obj, mode=None, sketch=None):
@@ -1087,7 +1092,8 @@ def reference_of(tg, el, snap_obj, mode=None, sketch=None):
     dropped onto the sketch's plane: a point, a line, a circle, a free
     curve, or "face": a face's outline), "pierce" (the point where a curve
     goes through the plane) or "trace" (the line in which a flat face's, a
-    sketch's or a flat curve's plane cuts it)."""
+    sketch's or a flat curve's plane cuts it; a curved face: "section", the
+    curve it cuts the plane in)."""
     from . import measurepin
     if tg is None:
         return None, "nothing there"
@@ -1097,13 +1103,18 @@ def reference_of(tg, el, snap_obj, mode=None, sketch=None):
         return (measurepin.element_ref(tg[1], at=tg[2]), "pierce"), ""
     if mode == "trace":
         if tg[0] == "F":
-            return (measurepin.element_ref(tg[1], at=tg[2]), "trace"), ""
+            ref = measurepin.element_ref(tg[1], at=tg[2])
+            try:
+                flat = (measurepin.resolve(ref) or [{}])[0].get("type") == "plane"
+            except Exception:
+                flat = True
+            return (ref, "trace" if flat else "section"), ""
         if tg[0] == "L":
             other = bpy.data.objects.get(tg[1][1])
             if sko._own_plane(other):
                 return ({"t": "obj", "obj": other.name}, "trace"), ""
             return (measurepin.element_ref(tg[1]), "trace"), ""
-        return None, "Trace: a flat face, a sketch or a flat curve"
+        return None, "Trace: a face, a sketch or a flat curve"
     if tg[0] == "point":
         return (measurepin.point_ref(tg[1], snap_obj), "point"), ""
     if tg[0] == "L":
@@ -1203,11 +1214,12 @@ class NPROTO_OT_sketch_reference(SketchMixin, TargetMixin, bpy.types.Operator):
         draw.sketch_overlay["refs"] = refs
         ask = {None: "click a point, a curve, an edge or a face of another object",
                "pierce": "click a curve or an edge that goes through the sketch's plane",
-               "trace": "click a flat face, a sketch or a flat curve: the line its plane cuts the sketch in"}[self._mode]
+               "trace": "click a flat face, a sketch or a flat curve: the line its plane cuts the sketch in "
+                        "(a curved face: the curve it cuts it in)"}[self._mode]
         hints.show(context, f"Reference · {self._name}",
                    [status(obj)[0] if obj is not None else "", (f"{self._made} added · " if self._made else "") + ask],
                    [("Pick", [hints.toggle("P", "pierce point", self._mode == "pierce"),
-                              hints.toggle("T", "plane's trace", self._mode == "trace"),
+                              hints.toggle("T", "trace / section", self._mode == "trace"),
                               hints.key("Alt", "a point on what is under the mouse"),
                               hints.key("Esc", "done")])],
                    [("MOUSE_LMB", "Add reference"), ("MOUSE_RMB", "Done"), ("EVENT_ESC", "Done")])
@@ -1507,6 +1519,9 @@ def glyph_sites(sk, unit=1.0):
             out.append((rid, lab, 0.5 * (sk.pos(on[0]) + sk.pos(on[1]))))
         elif "end" in r:                                # a free-form curve's end: at the joint
             out.append((rid, "G1" if t == "tangent" else lab, sk.pos(sk.end(on[0], r["end"][0]))))
+        elif r.get("mid"):                              # in a free-form curve's middle: where the two touch
+            p = sk._on_both(on[0], on[1])
+            out.append((rid, lab, sk.pos(p) if p is not None else sk.curve_at(on[0], r.get("u", 0.0))))
         elif t == "tangent":
             a, b = on
             if isinstance(a, list) or a in ("X", "Y") or sk.curves[a]["t"] == "line":
@@ -1531,7 +1546,7 @@ def glyph_sites(sk, unit=1.0):
     for e in sk.refs:                                   # a reference says so (a click removes it)
         at = mid(e["c"]) if e.get("c") in sk.curves else sk.pos(e["p"][0]) if e["p"] and e["p"][0] in sk.points else None
         if at is not None:
-            lab = {"pierce": "Pierce", "trace": "Trace"}.get(e["t"], "Ref")
+            lab = {"pierce": "Pierce", "trace": "Trace", "section": "Section"}.get(e["t"], "Ref")
             out.append((("ref", e["id"]), lab + " ?" if e.get("stale") else lab, at))
     return out
 
@@ -1795,7 +1810,7 @@ value (Ctrl-click: driving / reference)"""
     def _relation(self, context, kind):
         obj = self._obj()
         try:
-            rep, made = relate(obj, kind, _tool["picks"])
+            rep, made = relate(obj, kind, _tool["picks"], _tool.get("at"))
         except SketchError as exc:
             self.report({'WARNING'}, str(exc))
             return
@@ -1925,6 +1940,9 @@ value (Ctrl-click: driving / reference)"""
             if not event.shift and len(_tool["picks"]) >= 3:
                 _tool["picks"] = []
             _tool["picks"].append(d["what"])
+            if d.get("P0") is not None and self._obj() is not None:
+                Mi = np.linalg.inv(sko.matrix(self._obj()))
+                _tool.setdefault("at", {})[d["what"]] = tuple(float(x) for x in (Mi[:3, :3] @ np.asarray(d["P0"], float) + Mi[:3, 3])[:2])
 
     def _type(self, context, event):
         from . import annotate
