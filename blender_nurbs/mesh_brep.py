@@ -48,8 +48,17 @@ insertion clamps it to a cubic of one span per cage face, (n + 2) CVs a side,
 exact. Cage CVs takes the vertices as they are -- the cage, not the subdivided
 mesh -- as the CVs of one NURBS surface with the same U x V layout: up to 8 x 8 vertices is
 one span of degree vertices - 1 each way (degree 7 at most); a larger grid
-gets uniform spans of the highest degree. Auto uses it for a sheet that is one
-rectangular quad grid with a Subdivision Surface modifier.
+gets uniform spans of the highest degree. Fit takes Match SubD's exact surface
+and fits it with the degree and spans asked for, or the fewest spans within
+Fit Tolerance (meshfit.py): for a dense cage snapped onto a scan, a patch of
+few calm CVs whose edges follow the cage's limit edges. Auto uses CV Patch for
+a sheet that is one rectangular quad grid with a Subdivision Surface modifier.
+
+A mesh of edges only (no faces) becomes a curve object, every chain of edges
+one NURBS curve fitted the same way (Degree U, Spans U or Fit Tolerance): with
+a Subdivision Surface modifier to the curve it makes of the edges (Blender
+subdivides loose edges as the cubic B-spline on their vertices, ends kept),
+without one to the cubic through the vertices.
 
 Faceted (convert_faceted) keeps the mesh's look: every face -- of the
 subdivided mesh or of its cage -- one BREP face, a flat face a plane on its
@@ -1759,10 +1768,11 @@ def subd_limit_cvs(P, axis):
     return np.moveaxis(Q[2:-2], 0, axis)
 
 
-def convert_cage(context, obj, max_degree=CAGE_MAX_DEGREE, fit='SUBD'):
+def convert_cage(context, obj, max_degree=CAGE_MAX_DEGREE, fit='SUBD', fit_opts=None):
     """(new NURBS object, summary, warning or None): one NURBS patch from a quad-grid cage. fit 'SUBD': the
     surface the Subdivision Surface modifier makes (its limit: cubic, one span per cage face, exact for sharp
-    borders); 'CAGE': the cage vertices themselves the CVs, degree up to max_degree."""
+    borders); 'CAGE': the cage vertices themselves the CVs, degree up to max_degree; 'FIT': that limit surface
+    fitted with fit_opts' degrees and spans (or the fewest spans within its tolerance, spans 0)."""
     from .geom import clamped_uniform_knots
     me = obj.data
     Cw, _ = cage_cvs(obj)
@@ -1771,11 +1781,21 @@ def convert_cage(context, obj, max_degree=CAGE_MAX_DEGREE, fit='SUBD'):
     Mi = np.array(M.inverted())
     C = Cw @ Mi[:3, :3].T + Mi[:3, 3]                           # nu x nv x 3 in the new object's frame
     nu, nv = C.shape[:2]
-    if fit == 'SUBD':
+    dev = None
+    if fit in ('SUBD', 'FIT'):
         C = subd_limit_cvs(subd_limit_cvs(C, 0), 1)
         nu, nv = C.shape[:2]
         du = dv = 3
-        Ku, Kv = clamped_uniform_knots(nu, 3), clamped_uniform_knots(nv, 3)
+        if fit == 'FIT':
+            from . import meshfit
+            o = dict(FIT_DEFAULTS, **(fit_opts or {}))
+            du, dv = (max(1, min(CAGE_MAX_DEGREE, int(o[k]))) for k in ("degree_u", "degree_v"))
+            src = meshfit.SurfaceSource(C)
+            # (C is in the new object's frame: its place and turn, the scale in the CVs, so lengths are world)
+            C, su, sv, dev = meshfit.fit_surface_auto(src, du, dv, int(o["spans_u"]), int(o["spans_v"]),
+                                                      float(o["tol"]))
+            nu, nv = C.shape[:2]
+        Ku, Kv = clamped_uniform_knots(nu, du), clamped_uniform_knots(nv, dv)
     else:
         du, Ku, dv, Kv = cage_layout(nu, nv, max_degree)
     _, ext = store._k()
@@ -1790,9 +1810,14 @@ def convert_cage(context, obj, max_degree=CAGE_MAX_DEGREE, fit='SUBD'):
     for mat in me.materials:
         new.data.materials.append(mat)
     spans = (nu - du, nv - dv)
-    summary = ("SubD patch" if fit == 'SUBD' else "CV patch") + f" {nu} x {nv} CVs, degree {du} x {dv}" + (
-        "" if spans == (1, 1) else f", {spans[0]} x {spans[1]} spans")
+    summary = {"SUBD": "SubD patch", "CAGE": "CV patch", "FIT": "fitted SubD patch"}[fit] + \
+        f" {nu} x {nv} CVs, degree {du} x {dv}" + ("" if spans == (1, 1) else f", {spans[0]} x {spans[1]} spans")
     notes = []
+    if dev is not None:
+        summary += f", max deviation {_length(context, dev)}"
+        o = dict(FIT_DEFAULTS, **(fit_opts or {}))
+        if not (o["spans_u"] and o["spans_v"]) and dev > float(o["tol"]) * (1.0 + 1e-6):
+            notes.append(f"the fit stays {_length(context, dev)} off, above the tolerance: raise the degree")
     cr = me.attributes.get("crease_edge")
     if cr is not None and any(d.value > 0.0 for d in cr.data):
         notes.append("edge creases are not carried over (the patch is smooth)")
@@ -1800,6 +1825,59 @@ def convert_cage(context, obj, max_degree=CAGE_MAX_DEGREE, fit='SUBD'):
     if fit == 'SUBD' and subs and subs[-1].boundary_smooth == 'ALL':
         notes.append("the modifier smooths the corners (Smooth All): the patch keeps them, as Keep Corners does")
     return new, summary, "; ".join(notes) or None
+
+
+FIT_DEFAULTS = {"degree_u": 3, "degree_v": 3, "spans_u": 0, "spans_v": 0, "tol": 1e-4}
+
+
+def is_edge_mesh(obj):
+    """A mesh object of loose edges only (no faces): a curve to fit."""
+    me = obj.data
+    return len(me.polygons) == 0 and len(me.edges) > 0
+
+
+def convert_curve(context, obj, fit_opts=None):
+    """(new curve object, summary, warning or None): every chain of the mesh's edges one NURBS curve, fitted
+    with fit_opts' degree_u and spans_u (spans 0: the fewest within its tolerance). With a Subdivision Surface
+    modifier the chain stands for the curve the modifier makes (the uniform cubic B-spline on its vertices,
+    ends kept), else for the cubic through its vertices."""
+    from . import flow, meshfit
+    from .curvetools import rebuilt_spec
+    from .scanfit import chain_edges
+    from . import geom
+    o = dict(FIT_DEFAULTS, **(fit_opts or {}))
+    me = obj.data
+    if not is_edge_mesh(obj):
+        raise RuntimeError("a curve needs a mesh of edges only (no faces)")
+    V = np.empty(len(me.vertices) * 3)
+    me.vertices.foreach_get("co", V)
+    W = np.array(geom.world_matrix(obj))
+    V = V.reshape(-1, 3) @ W[:3, :3].T + W[:3, 3]
+    E = np.empty(len(me.edges) * 2, np.int64)
+    me.edges.foreach_get("vertices", E)
+    subd = has_subsurf(obj)
+    specs, worst, cvs, degs = [], 0.0, [], set()
+    for path, closed in chain_edges(E.reshape(-1, 2)):
+        if len(path) < (3 if closed else 2):
+            continue
+        src = meshfit.CurveSource(V[path], closed, subd)
+        X, deg, e, cl = meshfit.fit_curve(src, int(o["degree_u"]), int(o["spans_u"]), float(o["tol"]))
+        specs.append(rebuilt_spec(X, deg, cl))
+        worst = max(worst, e)
+        cvs.append(len(X))
+        degs.add(deg)
+    if not specs:
+        raise RuntimeError("no chain of edges to fit")
+    new = flow.new_curve_object(context, obj, obj.name + " Curve", specs)
+    if context.collection and new.name in context.collection.objects and context.collection not in obj.users_collection:
+        context.collection.objects.unlink(new)
+    what = "SubD curve" if subd else "curve"
+    summary = (f"fitted {what}{'s' if len(specs) > 1 else ''} degree {'/'.join(map(str, sorted(degs)))}, "
+               f"{' + '.join(map(str, cvs))} CVs, max deviation {_length(context, worst)}")
+    note = None
+    if not o["spans_u"] and worst > float(o["tol"]) * (1.0 + 1e-6):
+        note = f"the fit stays {_length(context, worst)} off, above the tolerance"
+    return new, summary, note
 
 
 def convert_faceted(context, obj, subdivided=True, rel_tol=1e-5):
@@ -1865,8 +1943,9 @@ MESH_SHOW = ("Wire", "Hidden", "Shown")         # how the meshes are drawn while
 class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
     """Rebuild the selected mesh objects as NURBS: as bodies (flat faces planes, round holes and cylinders exact
     cylinders, round tapers exact cones, bevels fillets that stay editable), as one CV patch (a Subdivision
-    Surface cage: its vertices the CVs) or faceted (every face one BREP face). The result is shown before it is
-    made; the meshes are kept (hidden)"""
+    Surface cage: its limit surface, its vertices as CVs, or fitted with your degree and spans) or faceted (every
+    face one BREP face). Meshes of edges only become fitted NURBS curves. The result is shown before it is made;
+    the meshes are kept (hidden)"""
     bl_idname = "nproto.mesh_to_brep"
     bl_label = "Mesh to BREP"
     bl_options = {'REGISTER', 'UNDO'}
@@ -1876,11 +1955,33 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
                             items=[('SUBD', "Match SubD", "The surface the Subdivision Surface modifier makes: "
                                                           "cubic, one span per cage face (exact with Keep Corners)"),
                                    ('CAGE', "Cage CVs", "The cage vertices themselves become the CVs, degree up "
-                                                        "to Max Degree")],
-                            description="CV Patch: the subdivided surface, or the cage vertices as CVs")
+                                                        "to Max Degree"),
+                                   ('FIT', "Fit", "The Subdivision Surface fitted with your degree and spans, or "
+                                                  "the fewest spans within Fit Tolerance: fewer, calmer CVs (for a "
+                                                  "cage snapped onto a scan)")],
+                            description="CV Patch: the subdivided surface, the cage vertices as CVs, or the "
+                                        "subdivided surface fitted")
     max_degree: IntProperty(name="Max Degree", default=CAGE_MAX_DEGREE, min=1, max=CAGE_MAX_DEGREE,
                             description="CV Patch, Cage CVs: highest degree each way. A grid of up to degree + 1 vertices "
                                         "is one span of degree vertices - 1; more vertices make more spans")
+    fit_by: EnumProperty(name="Fit By", default='TOLERANCE',
+                         items=[('TOLERANCE', "Tolerance", "The fewest spans each way that keep the fit within "
+                                                           "Fit Tolerance of the subdivided surface or curve"),
+                                ('SPANS', "Spans", "Exactly Spans U x V (a curve: Spans U); the deviation is "
+                                                   "reported")],
+                         description="Fit and curves: how many spans")
+    degree_u: IntProperty(name="Degree U", default=3, min=1, max=CAGE_MAX_DEGREE,
+                          description="Fit: the patch's degree along U; a curve's degree")
+    degree_v: IntProperty(name="Degree V", default=3, min=1, max=CAGE_MAX_DEGREE,
+                          description="Fit: the patch's degree along V")
+    spans_u: IntProperty(name="Spans U", default=2, min=1, max=64,
+                         description="Fit By Spans: spans along U; a curve's spans")
+    spans_v: IntProperty(name="Spans V", default=2, min=1, max=64,
+                         description="Fit By Spans: spans along V")
+    fit_tolerance: FloatProperty(name="Fit Tolerance", default=1e-4, min=1e-7, soft_max=0.1, precision=6,
+                                 unit='LENGTH',
+                                 description="Fit By Tolerance: the largest distance allowed between the fit and "
+                                             "the subdivided surface or curve")
     faceted_from: EnumProperty(name="Faces Of", default='SUBDIVIDED',
                                items=[('SUBDIVIDED', "Subdivided", "The mesh as its modifiers make it (a "
                                                                    "Subdivision Surface at its viewport level)"),
@@ -1916,6 +2017,21 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
         sub = col.column()
         sub.active = self.patch_fit == 'CAGE'
         sub.prop(self, "max_degree")
+        curves = any(o.type == 'MESH' and not store.is_nurbs(o) and is_edge_mesh(o)
+                     for o in context.selected_objects)
+        box = lay.box().column()
+        box.active = curves or (self.patch_fit == 'FIT' and self.mode in ('AUTO', 'CV_PATCH'))
+        box.label(text="Fit (patches) · Curves (meshes of edges)", icon='MOD_REMESH')
+        box.row().prop(self, "fit_by", expand=True)
+        row = box.row(align=True)
+        row.prop(self, "degree_u", text="Degree U")
+        row.prop(self, "degree_v", text="V")
+        if self.fit_by == 'SPANS':
+            row = box.row(align=True)
+            row.prop(self, "spans_u", text="Spans U")
+            row.prop(self, "spans_v", text="V")
+        else:
+            box.prop(self, "fit_tolerance")
         col = lay.column()
         col.active = self.mode == 'FACETED'
         col.prop(self, "faceted_from", expand=True)
@@ -1929,6 +2045,12 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
         col.prop(self, "tolerance")
         lay.prop(self, "hide_original")
 
+    def _fit_opts(self):
+        by_spans = self.fit_by == 'SPANS'
+        return {"degree_u": self.degree_u, "degree_v": self.degree_v,
+                "spans_u": self.spans_u if by_spans else 0, "spans_v": self.spans_v if by_spans else 0,
+                "tol": self.fit_tolerance}
+
     def _as_patch(self, obj):
         if self.mode == 'AUTO':
             return has_subsurf(obj) and cage_grid(obj) is not None
@@ -1938,14 +2060,17 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
         made, lines, warn = [], [], []
         for src in srcs:
             try:
-                if self.mode == 'FACETED':
+                if is_edge_mesh(src):
+                    new, summary, note = convert_curve(context, src, self._fit_opts())
+                elif self.mode == 'FACETED':
                     new, summary, note = convert_faceted(context, src, self.faceted_from == 'SUBDIVIDED',
                                                          self.tolerance)
                 elif self._as_patch(src):
-                    new, summary, note = convert_cage(context, src, self.max_degree, self.patch_fit)
+                    new, summary, note = convert_cage(context, src, self.max_degree, self.patch_fit,
+                                                      self._fit_opts())
                 else:
                     new, summary, note = convert(context, src, self.tolerance, self.fillets, self.rings, self.cones)
-            except (jobs.JobError, RuntimeError) as exc:
+            except (jobs.JobError, RuntimeError, ValueError, np.linalg.LinAlgError) as exc:
                 warn.append(f"{src.name}: not converted ({exc})")
                 continue
             made.append((src, new))
@@ -2021,7 +2146,8 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
 
     def _rebuild(self, context):
         import time
-        key = (self.mode, self.patch_fit, self.max_degree, self.faceted_from)
+        key = (self.mode, self.patch_fit, self.max_degree, self.faceted_from, self.fit_by, self.degree_u,
+               self.degree_v, self.spans_u, self.spans_v, self.fit_tolerance)
         if key != self._key:
             self._key = key
             self._drop_made()
@@ -2046,12 +2172,22 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
         if self._secs > 0.3:
             state.append(f"{self._secs:.1f} s")
         rows = [("Convert", [hints.cycle("Tab", names, cur)])]
+        fits = {'SUBD': "Match SubD", 'CAGE': "Cage CVs", 'FIT': "Fit"}
+        curves = any(is_edge_mesh(o) for o in self._sources())
         if self.mode in ('AUTO', 'CV_PATCH'):
-            row = [hints.cycle("C", ["Match SubD", "Cage CVs"],
-                               "Match SubD" if self.patch_fit == 'SUBD' else "Cage CVs")]
+            row = [hints.cycle("C", list(fits.values()), fits[self.patch_fit])]
             if self.patch_fit == 'CAGE':
                 row.append(hints.key("+ -", f"Max Degree {self.max_degree}"))
             rows.append(("CV Patch", row))
+        if curves or (self.mode in ('AUTO', 'CV_PATCH') and self.patch_fit == 'FIT'):
+            row = [hints.cycle("T", ["Tolerance", "Spans"], "Spans" if self.fit_by == 'SPANS' else "Tolerance",
+                               "fit by"),
+                   hints.key("D", f"Degree {self.degree_u} x {self.degree_v}")]
+            if self.fit_by == 'SPANS':
+                row.append(hints.key("+ -", f"Spans {self.spans_u} x {self.spans_v}"))
+            else:
+                row.append(hints.key("+ -", f"Fit Tolerance {_length(context, self.fit_tolerance)}"))
+            rows.append(("Fit", row))
         if self.mode == 'FACETED':
             rows.append(("Faceted", [hints.cycle("S", ["Subdivided", "Cage"],
                                                  "Subdivided" if self.faceted_from == 'SUBDIVIDED' else "Cage",
@@ -2100,12 +2236,24 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
         keys = [k for k, _, _ in MODE_ITEMS]
         if et == 'TAB':
             self.mode = keys[(keys.index(self.mode) + (-1 if event.shift else 1)) % len(keys)]
-        elif et in {'NUMPAD_PLUS', 'UP_ARROW'} or ch in "+=" and ch:
-            self.max_degree = min(CAGE_MAX_DEGREE, self.max_degree + 1)
-        elif et in {'NUMPAD_MINUS', 'DOWN_ARROW'} or ch in "-_" and ch:
-            self.max_degree = max(1, self.max_degree - 1)
+        elif et in {'NUMPAD_PLUS', 'UP_ARROW', 'NUMPAD_MINUS', 'DOWN_ARROW'} or ch and ch in "+=-_":
+            up = et in {'NUMPAD_PLUS', 'UP_ARROW'} or ch in "+="
+            fitting = self.patch_fit == 'FIT' or any(is_edge_mesh(o) for o in self._sources())
+            if self.patch_fit == 'CAGE' and not fitting:
+                self.max_degree = max(1, min(CAGE_MAX_DEGREE, self.max_degree + (1 if up else -1)))
+            elif self.fit_by == 'SPANS':
+                self.spans_u = max(1, min(64, self.spans_u + (1 if up else -1)))
+                self.spans_v = max(1, min(64, self.spans_v + (1 if up else -1)))
+            else:                                       # a finer (+) or coarser (-) tolerance
+                self.fit_tolerance = max(1e-7, self.fit_tolerance * (0.5 if up else 2.0))
         elif et == 'C':
-            self.patch_fit = 'CAGE' if self.patch_fit == 'SUBD' else 'SUBD'
+            order = ['SUBD', 'CAGE', 'FIT']
+            self.patch_fit = order[(order.index(self.patch_fit) + (-1 if event.shift else 1)) % 3]
+        elif et == 'T':
+            self.fit_by = 'SPANS' if self.fit_by == 'TOLERANCE' else 'TOLERANCE'
+        elif et == 'D':
+            d = self.degree_u % CAGE_MAX_DEGREE + 1 if not event.shift else (self.degree_u - 2) % CAGE_MAX_DEGREE + 1
+            self.degree_u = self.degree_v = d
         elif et == 'S':
             self.faceted_from = 'CAGE' if self.faceted_from == 'SUBDIVIDED' else 'SUBDIVIDED'
         elif et == 'H':
