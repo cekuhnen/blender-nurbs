@@ -568,8 +568,9 @@ def _ruled_cut(d, O, N, size):
     """The exact section of an extruded or conical face: (the profile's
     axis, [its Bezier pieces: homogeneous world CVs, one per knot span]) or
     None. d: the surface's CVs (ext.surface_cvs).
-    Where every ruling of the control net is the same vector (an extrusion)
-    or they all meet in one point (a cone), the surface's rulings cut by
+    Where every ruling of the control net (its first row to its last, any
+    rows between on the way) is the same vector (an extrusion) or they all
+    meet in one point (a cone), the surface's rulings cut by
     the plane are a NURBS curve over the profile's own knots: its CVs are
     the control rulings cut by the plane, their weights the profile's times
     N . (ruling)."""
@@ -577,14 +578,27 @@ def _ruled_cut(d, O, N, size):
     nu, nv = int(d["count_u"]), int(d["count_v"])
     P = np.array(d["points"], float).reshape(nu, nv, 3)
     W = np.array(d["weights"], float).reshape(nu, nv) if d.get("weights") else np.ones((nu, nv))
-    if int(d["degree_u"]) == 1 and nu == 2:
-        ax, A, B, wa, wb, deg, U = 1, P[0], P[1], W[0], W[1], int(d["degree_v"]), d["knots_v"]
-    elif int(d["degree_v"]) == 1 and nv == 2:
-        ax, A, B, wa, wb, deg, U = 0, P[:, 0], P[:, 1], W[:, 0], W[:, 1], int(d["degree_u"]), d["knots_u"]
-    else:
+    def ruled(Pm, Wm):
+        """The first and last row where every row between is the first plus one share of the way to the
+        last (the same share for all its CVs), with the first row's weights: then the surface is the one
+        ruled between those two rows, whatever its degree and knots that way."""
+        A, B = Pm[0], Pm[-1]
+        R = B - A
+        den = float((R * R).sum())
+        if den <= 1e-24 * size * size:
+            return None
+        for row, wr in zip(Pm[1:], Wm[1:]):
+            if float(np.abs(wr - Wm[0]).max()) > 1e-12 * float(np.abs(Wm[0]).max()):
+                return None
+            if float(np.abs(row - A - (float(((row - A) * R).sum()) / den) * R).max()) > 1e-11 * size:
+                return None
+        return A, B, Wm[0]
+    got, ax, deg, U = ruled(P, W), 1, int(d["degree_v"]), d["knots_v"]
+    if got is None:
+        got, ax, deg, U = ruled(P.transpose(1, 0, 2), W.T), 0, int(d["degree_u"]), d["knots_u"]
+    if got is None:
         return None
-    if float(np.abs(wa - wb).max()) > 1e-12 * float(np.abs(wa).max()):
-        return None
+    A, B, wa = got
     # B_j = a A_j + Q for one number a and one vector Q: a = 1 an extrusion along Q, else a cone
     dA, dB = A - A.mean(axis=0), B - B.mean(axis=0)
     den = float((dA * dA).sum())
@@ -1756,6 +1770,34 @@ def _mid_touch(sk, sp, ot, tol):
         return None
 
 
+def _mid_touch_curves(sk, a, b, tol):
+    """Do the free-form curves a and b touch in their middles? {} (at a
+    point the two share), {"u": about where on a} or None."""
+    try:
+        Pa, Pb = sk._cvs(a), sk._cvs(b)
+        if bool(np.any(Pa.min(axis=0) > Pb.max(axis=0) + tol)) or bool(np.any(Pb.min(axis=0) > Pa.max(axis=0) + tol)):
+            return None                                 # (their CVs' boxes are apart)
+        p = sk._on_both(a, b)
+        if p is not None:
+            P = sk.pos(p)
+            (Ca, Ta), (Cb, Tb) = (sk.curve_at(c, sk.nearest_u(c, P), 1) for c in (a, b))
+            na, nb = float(np.linalg.norm(Ta)), float(np.linalg.norm(Tb))
+            if min(na, nb) <= 0.0 or max(float(np.linalg.norm(Ca - P)), float(np.linalg.norm(Cb - P))) > tol:
+                return None
+            reach = min(float(np.ptp(Pa, axis=0).max()), float(np.ptp(Pb, axis=0).max()))
+            return {} if abs(float(Ta[0] * Tb[1] - Ta[1] * Tb[0])) / (na * nb) * reach <= tol else None
+        pair = sk._mid_pair(a, b)
+        if pair is None or pair[2] > tol:
+            return None
+        for c, t in ((a, pair[0]), (b, pair[1])):
+            bs = sk.basis(c)
+            if not bs.cyclic and not bs.t0 < t < bs.t1:
+                return None
+        return {"u": float(pair[0])}
+    except SketchError:
+        return None
+
+
 def _on_arc(sk, cid, P, tol):
     c = sk.curves[cid]
     C = sk.pos(c["c"])
@@ -1919,11 +1961,11 @@ def infer(sk, new=None, tol_rel=DRAWN_TOL, frame=False, wide=(), only=None, step
                         kind = _end_continuity(sk, sp, k, ot, k2, tol)
                         if kind:
                             add(kind, sp, ot, end=[k] + ([k2] if k2 is not None else []))
-                if not both and not hits:
-                    # a line, an arc or a circle touching the curve in its middle
-                    more = _mid_touch(sk, sp, ot, tol)
+                if not hits:
+                    # a line, an arc, a circle or another free-form curve touching the curve in its middle
+                    more = _mid_touch_curves(sk, a, b, tol) if both else _mid_touch(sk, sp, ot, tol)
                     if more is not None:
-                        add("tangent", sp, ot, mid=1, **more)
+                        add("tangent", *((a, b) if both else (sp, ot)), mid=1, **more)
                 continue
             if ca["t"] == "line" and cb["t"] == "line":
                 if not (meet(a, b) or a in wide or b in wide):

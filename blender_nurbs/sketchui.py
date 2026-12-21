@@ -399,7 +399,7 @@ def relate(obj, kind, picks, at=None):
             for r in [r for r in sk.relations if r["t"] == "tangent" and ("end" in r or r.get("mid"))
                       and set(map(str, r["on"])) == set(map(str, on))]:
                 sk.remove(r["id"])
-    near = lambda k, on: {"near": at[("curve", on[0])]} if at and k == "tangent" and ("curve", on[0]) in at \
+    near = lambda k, on: {"near": at[("curve", on[0])]} if at and k in ("tangent", "curvature") and ("curve", on[0]) in at \
         and not isinstance(on[0], list) and on[0] in sk.curves and sk.curves[on[0]]["t"] == "spline" else {}
     made = [sk.add(k, *on, **near(k, on)) for k, on in todo]
     return sko._finish(obj, sk, sk.solve()), made

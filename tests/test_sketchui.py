@@ -1586,12 +1586,48 @@ A_, B_ = sk._seg(wl)
 check("Tangent on a line and a wavy curve clicked in its valley: the line touches it there, not at the nearer crest",
       rep["ok"] and rl.get("mid") and Ct[1] < 0.0 and abs(cr2(un2(B_ - A_), Ct - A_)) < 1e-9 and abs(cr2(un2(B_ - A_), un2(Tt))) < 1e-9
       and su.status(W2)[0] == "3 DOF", (rl, Ct, su.status(W2)))
-try:
-    su.relate(W2, "curvature", [("curve", wl), ("curve", wc)])
-    why = ""
-except SketchError as exc:
-    why = str(exc)
-check("Curvature on the same pair is refused with the reason", "middle" in why, why)
+rep, made = su.relate(W2, "curvature", [("curve", wl), ("curve", wc)], {("curve", wc): (1.9, -0.5)})
+sk = sko.load(W2)
+rl = sk.relation(made[0])
+Ct, Tt = sk.curve_at(wc, rl["u"], 1)
+A_, B_ = sk._seg(wl)
+check("Curvature on the same pair: it replaces the Tangent, and the line lies along the curve at the inflection nearest the click",
+      rep["ok"] and rl.get("slide") and not [r for r in sk.relations if r["t"] == "tangent"] and abs(sk.curvature(wc, rl["u"])) < 1e-9
+      and abs(cr2(un2(B_ - A_), Ct - A_)) < 1e-9 and abs(cr2(un2(B_ - A_), un2(Tt))) < 1e-9 and abs(Ct[0] - 1.9) < 0.8,
+      (rl, Ct, sk.curvature(wc, rl["u"]), su.status(W2)))
+gl = [g for g in su.glyph_sites(sk) if g[0] == rl["id"]]
+check("... its G2 mark is shown at that place", len(gl) == 1 and gl[0][1] == "G2" and close(gl[0][2], Ct, 1e-6), gl)
+
+# two free-form curves that touch in their middles
+wipe()
+cb_ = np.array([(1, 5), (2, 3.2), (3.5, 3.0), (5, 4), (6, 6)], float)
+Ct_, Tt_ = (r @ CV5 for r in b5.rows(0.8, 1))
+Cb_, Tb_ = (r @ cb_ for r in b5.rows(0.9, 1))
+ang_ = math.atan2(Tt_[1], Tt_[0]) - math.atan2(Tb_[1], Tb_[0])
+rot_ = np.array([[math.cos(ang_), -math.sin(ang_)], [math.sin(ang_), math.cos(ang_)]])
+cb2 = (cb_ - Cb_) @ rot_.T + Ct_                        # turned and moved to touch the first curve at its u = 0.8
+T2 = curve_obj([spec([z3(p) for p in CV5], order=4, endpoint=True), spec([z3(p) for p in cb2], order=4, endpoint=True)],
+               "kiss", loc=(1, 2, 3), rot=(0.3, 0.2, 0.1))
+select(T2)
+bpy.ops.nproto.sketch_constrain()
+sk = sko.load(T2)
+mids = [r for r in sk.relations if r["t"] == "tangent" and r.get("mid")]
+ca_, cb_id = sorted(c for c, v in sk.curves.items() if v["t"] == "spline")
+check("Constrain reads two free-form curves that touch in their middles as Tangent there (19 freedoms: 20 - 1)",
+      len(mids) == 1 and mids[0].get("slide") and sorted(mids[0]["on"]) == [ca_, cb_id] and su.status(T2)[0] == "19 DOF"
+      and min(abs(mids[0]["u"] - 0.8), abs(mids[0]["u"] - 0.9)) < 1e-3, ([(r["t"], r["on"], r.get("u"), r.get("v")) for r in sk.relations], su.status(T2)))
+for q_ in sk.curves[ca_]["p"]:
+    su.relate(T2, "fix", [("point", q_)])
+sk = sko.load(T2)
+rep = sko.drag(T2, {sk.curves[cb_id]["p"][0]: sko.to_world(T2, sk.pos(sk.curves[cb_id]["p"][0]) + np.array([-0.8, 0.6]))})
+sk = sko.load(T2)
+rl = sk.relation(mids[0]["id"])
+(Xa, Ta_), (Xb, Tb2) = sk.curve_at(rl["on"][0], rl["u"], 1), sk.curve_at(rl["on"][1], rl["v"], 1)
+check("... one fixed, a CV of the other dragged: they still touch, further along",
+      rep["solved"] and float(np.linalg.norm(Xa - Xb)) < 1e-9 and abs(cr2(un2(Ta_), un2(Tb2))) < 1e-9
+      and abs(rl["u"] - mids[0]["u"]) > 1e-3, (float(np.linalg.norm(Xa - Xb)), mids[0]["u"], rl["u"]))
+gl = [g for g in su.glyph_sites(sk) if g[0] == rl["id"]]
+check("... one T where they touch", len(gl) == 1 and gl[0][1] == "T" and close(gl[0][2], Xa, 1e-6), gl)
 
 # a curved face's section
 wipe()
@@ -1684,6 +1720,24 @@ check("a free-form extruded face's section: exact (the profile's own cubic piece
       max(offs) < 5e-8 and all(min(abs(w[2]), abs(w[2] - 3.0)) > 1e-3 for w in ends_w) and
       all(min(float(np.linalg.norm(w[:2] - e)) for e in ((0.0, 0.0), (5.0, 0.2))) < 1e-6 for w in ends_w),
       (max(offs), len(sk.curves[e_ff["c"]]["p"]), ends_w))
+# the cylinder primitive (4 spans and 5 rows of CVs along its length): the same closed form, from its first and last row
+bpy.ops.nproto.add_primitive(kind="CYLINDER", radius=1.0, height=8.0, caps=False)
+Tube = ctx.active_object
+Tube.rotation_euler, Tube.location = (0.0, 1.2, 0.0), (50.0, -5.0, 0.0)
+ctx.view_layer.update()
+St = curve_obj([spec([(0.5, 0.2, 0), (1.5, 0.6, 0)], order=2, endpoint=True)], "st", loc=(50, 0, 0))
+select(St)
+bpy.ops.nproto.sketch_constrain()
+r_tu = sko.add_reference(St, pn.element_ref(("F", Tube.name, 0), at=(50.0 + math.sin(1.2), -5.0, 1.0)), "section")
+sk = sko.load(St)
+ctu = sk.curves[next(e for e in sk.refs if e["id"] == r_tu)["c"]]
+ctu_id = next(e for e in sk.refs if e["id"] == r_tu)["c"]
+Wtu = np.array([sko.to_world(St, sk.curve_at(ctu_id, t)) for t in np.linspace(sk.basis(ctu_id).t0, sk.basis(ctu_id).t1, 161)], float)
+cs_ = math.cos(float(np.float32(1.2)))
+offt = np.abs(np.hypot((Wtu[:, 0] - 50.0) * cs_, Wtu[:, 1] + 5.0) - 1.0)
+check("a cylinder with several rows of CVs along its length (the primitive), cut at a slant across its knot lines: the exact "
+      "ellipse again, in rational arcs", ctu["order"] == 3 and ctu.get("w") and len(ctu["p"]) <= 21 and float(offt.max()) < 2e-7
+      and float(np.ptp(Wtu[:, 0])) > 5.0, (ctu["order"], len(ctu["p"]), float(offt.max())))
 # a cone: exact again (a conic); a revolved free-form profile: no closed form, quintic pieces through exact points
 # of the cut with the cut's own direction and bend, as many as bring it within 1e-8 of the face's size
 Kp = curve_obj([spec([(21, 0, 0), (22, 0, 3)], order=2, endpoint=True)], "kp")
@@ -1743,7 +1797,94 @@ nrm = un2(np.array([d1_[1] * ca_, d1_[1] * sa_, -d1_[0]]))
 check("... a line On it and Tangent to it, its end dragged along: on the face and along the face (square to its normal)",
       rep["ok"] and rep2["solved"] and float(np.linalg.norm(bva.rows(ta_)[0] @ Pva - qa_)) < 4e-8
       and abs(float(un2(Wb - Wa) @ nrm)) < 2e-6, (float(un2(Wb - Wa) @ nrm), f"{t_rel * 1e3:.0f} ms for 2 relations and a drag"))
-# a sketch through a revolved body's axis (the plane lathe parts are drawn in): the section is the profile itself,
+# curvature continuity with a face: Curvature with its section. A curve in the sketch's plane lies on the face to
+# second order exactly when it has the section's curvature (Meusnier: both are the face's normal curvature over
+# the same tilt), so the face's own second derivatives are what it is checked against here
+def section_bend(Xu, Xv, Xuu, Xuv, Xvv, Npl):
+    """(the face's unit normal, the curvature a curve in the plane square to Npl has when it lies on the face to second order)."""
+    N = un2(np.cross(Xu, Xv))
+    tv = un2(np.cross(Npl, N))
+    a_, b_ = np.linalg.lstsq(np.array([Xu, Xv]).T, tv, rcond=None)[0]
+    kn = a_ * a_ * float(Xuu @ N) + 2.0 * a_ * b_ * float(Xuv @ N) + b_ * b_ * float(Xvv @ N)
+    return N, abs(kn / float(np.cross(Npl, tv) @ N))
+
+
+def vase_bend(W, Npl):
+    th = math.atan2(W[1], W[0] - 30.0)
+    tp = bva.nearest(Pva, np.array([math.hypot(W[0] - 30.0, W[1]), W[2]]))
+    (r, z), (r1, z1), (r2, z2) = (R_ @ Pva for R_ in bva.rows(tp, 2))
+    c, s_ = math.cos(th), math.sin(th)
+    return section_bend(np.array([r1 * c, r1 * s_, z1]), np.array([-r * s_, r * c, 0.0]), np.array([r2 * c, r2 * s_, z2]),
+                        np.array([-r1 * s_, r1 * c, 0.0]), np.array([-r * c, -r * s_, 0.0]), Npl)
+
+
+def end_bend_world(obj, cid, k=0):
+    """(a free-form sketch curve's end in world space, its unit direction there, its curvature there)."""
+    sk_ = sko.load(obj)
+    b_ = sk_.basis(cid)
+    C, T, C2 = sk_.curve_at(cid, b_.t1 if k else b_.t0, 2)
+    M_ = np.array(obj.matrix_world, float)
+    return (np.asarray(sko.to_world(obj, C), float), un2(M_[:3, :3] @ np.array([T[0], T[1], 0.0])),
+            abs(cr2(T, C2)) / float(np.linalg.norm(T)) ** 3)
+
+
+Sg = curve_obj([spec([(-0.9, 0.9, 0), (-0.2, 1.6, 0), (0.8, 1.9, 0), (1.9, 1.4, 0)], order=4, endpoint=True)], "sg",
+               loc=(30, 0, 1.5), rot=(0.25, 0.1, 0.0))
+select(Sg)
+bpy.ops.nproto.sketch_constrain()
+r_g = sko.add_reference(Sg, pn.element_ref(("F", Vase.name, 0), at=(31.2, 0.0, 1.5)), "section")
+sk = sko.load(Sg)
+sec_g = next(e for e in sk.refs if e["id"] == r_g)["c"]
+fg = next(c for c in sk.curves if c != sec_g and sk.curves[c]["t"] == "spline")
+pg = sk.curves[fg]["p"][0]
+Npl_g = un2(np.array(Sg.matrix_world, float)[:3, 2])
+su.relate(Sg, "coincident", [("point", pg), ("curve", sec_g)])
+t0_ = _time.perf_counter()
+rep, made = su.relate(Sg, "curvature", [("curve", fg), ("curve", sec_g)])
+t_k = _time.perf_counter() - t0_
+Wg, Tg_, kg = end_bend_world(Sg, fg)
+Ng, kface = vase_bend(Wg, Npl_g)
+check("a curve's end On a face's section, Curvature: it leaves the face along it and with the face's own bend there "
+      "(curvature continuous with the face; 5 freedoms: 8 - 3)",
+      rep["ok"] and su.status(Sg)[0] == "5 DOF" and sko.load(Sg).relation(made[0]).get("end") == [0]
+      and abs(float(Tg_ @ Ng)) < 2e-6 and abs(kg - kface) < 2e-5 * kface, (su.status(Sg), float(Tg_ @ Ng), kg, kface, f"{t_k * 1e3:.0f} ms"))
+t0_ = _time.perf_counter()
+rep = sko.drag(Sg, {pg: sko.to_world(Sg, (-0.3, 1.3))})
+t_k = _time.perf_counter() - t0_
+Wg2, Tg_, kg = end_bend_world(Sg, fg)
+Ng, kface = vase_bend(Wg2, Npl_g)
+check("... its end dragged along the section: still along the face with the face's bend there (another one)",
+      rep["solved"] and float(np.linalg.norm(Wg2 - Wg)) > 0.3 and abs(float(Tg_ @ Ng)) < 2e-6 and abs(kg - kface) < 2e-5 * kface,
+      (float(Tg_ @ Ng), kg, kface, f"{t_k * 1e3:.0f} ms"))
+# ... and from where the face ends: a curve joined to the end of an open face's section carries the face on
+Sh = curve_obj([spec([(0.5, 0.2, 0), (1.5, 0.6, 0)], order=2, endpoint=True)], "sh", loc=(0, 0, 1.5), rot=(0.3, 0.2, 0.0))
+select(Sh)
+bpy.ops.nproto.sketch_constrain()
+r_h = sko.add_reference(Sh, pn.element_ref(("F", Sheet.name, 0), at=(2.5, 0.3, 1.5)), "section")
+sk = sko.load(Sh)
+sec_h = next(e for e in sk.refs if e["id"] == r_h)["c"]
+ends_h = [sk.curves[sec_h]["p"][k] for k in (0, -1)]
+e_far = max(ends_h, key=lambda q_: sko.to_world(Sh, sk.pos(q_))[0])            # the end at the profile's x = 5
+E_ = sk.pos(e_far)
+out_ = un2(E_ - sk.pos(ends_h[0] if e_far == ends_h[1] else ends_h[1]))
+Sh2 = curve_obj([spec([tuple(np.asarray(sko.to_world(Sh, E_ + out_ * d_ + np.array([-out_[1], out_[0]]) * h_), float))
+                       for d_, h_ in ((0.05, 0.1), (0.8, 0.3), (1.6, 0.1), (2.4, 0.5))], order=4, endpoint=True)], "sh2")
+_, new_h, _ = sko.absorb(Sh, [Sh2], auto=False)
+sk = sko.load(Sh)
+fh = next(c for c in new_h if c in sk.curves and sk.curves[c]["t"] == "spline")
+su.relate(Sh, "coincident", [("point", sk.curves[fh]["p"][0]), ("point", e_far)])
+rep, made = su.relate(Sh, "curvature", [("curve", fh), ("curve", sec_h)])
+sk = sko.load(Sh)
+Wh, Th_, kh = end_bend_world(Sh, fh)
+(_, d1h, d2h) = (R_ @ Pff for R_ in bff.rows(bff.t1, 2))
+Nh, kface = section_bend(np.array([d1h[0], d1h[1], 0.0]), np.array([0.0, 0.0, 1.0]), np.array([d2h[0], d2h[1], 0.0]),
+                         np.zeros(3), np.zeros(3), un2(np.array(Sh.matrix_world, float)[:3, 2]))
+check("a curve joined to the end of an open face's section, Curvature: it carries the face on past its edge, along it and "
+      "with its bend (the two ends' G2; 8 freedoms: 12 - 4)",
+      rep["ok"] and len(sk.relation(made[0]).get("end", [])) == 2 and su.status(Sh)[0] == "8 DOF"
+      and float(np.linalg.norm(Wh[:2] - (5.0, 0.2))) < 1e-6 and abs(float(Th_ @ Nh)) < 1e-7 and abs(kh - kface) < 1e-6 * max(kface, 1.0),
+      (su.status(Sh), Wh, float(Th_ @ Nh), kh, kface))
+
 # round both poles, although a single-precision plane misses the axis by 1e-7 and the true cut swerves round each pole
 pill_ = [(0.0, -1.0), (1.0, -1.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
 Pp = curve_obj([spec([(40 + r_, 0, z_) for r_, z_ in pill_], order=3, endpoint=True)], "pp")

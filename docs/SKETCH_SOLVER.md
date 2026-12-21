@@ -133,8 +133,8 @@ direction, `cross(a, b)` the plane's signed area, `C, r` a centre and radius:
 | tangent, line and circle | `cross(u, C - A) - s r = 0`, `s` the stored side |
 | tangent, two circles | `|C2 - C1| - (s1 r1 + s2 r2) = 0`, signs by mode (outside, 2 in 1, 1 in 2) |
 | tangent where the two share a point P | line: `(P - C) . u = 0`; circles: `cross(P - C1, P - C2) = 0` |
-| tangent in a free-form curve's middle | shared point: `cross(d1, d2) = 0` of the two unit directions there; none: the curve's stationary point is on the line / one radius from the centre (Milestone 5) |
-| curvature in a free-form curve's middle | a curve's end there: `k1 - k2 = 0`; an arc at a shared point: `k cross(T, C - P) - 1 = 0` |
+| tangent in a free-form curve's middle | shared point: `cross(d1, d2) = 0` of the two unit directions there; none: the curve's stationary point is on the line / one radius from the centre; two curves: no gap where they run side by side (Milestone 5) |
+| curvature in a free-form curve's middle | a curve's end there: `k1 - k2 = 0`; an arc at a shared point: `k cross(T, C - P) - 1 = 0`; a line at a shared point: tangent, and `k = 0`; no shared point: the line through and along the curve's inflection, the circle's centre one radius across the curve where `k = +-1/r` (two rows each) |
 | midpoint: point at a line's middle | `cross(u, P - A) = 0`, `(P - (A + B)/2) . u = 0` |
 | equal, two lines | `|B1 - A1| - |B2 - A2| = 0` |
 | equal, two arcs or circles | `r1 - r2 = 0` |
@@ -757,15 +757,60 @@ the sketch is brought into such a state by hand, the relation is reported
 `unsolved` instead of silently jumping to another crest. A relation whose
 shared point was removed is reported as a conflict (`row_never`).
 
-Refused, with the reason: Curvature between a line and a curve's middle
-(the curve would have to be straight there: put a point on both and use the
-curve's shape), two curves' middles with no point on both, and a tangent
-with no place where the curve runs along the other ("turn or move it
-roughly tangent first").
+Refused, with the reason: a tangent with no place where the curve runs
+along the other ("turn or move it roughly tangent first"), and Curvature
+between two curves' middles (it holds at an end of one).
 
-Constrain reads a line or arc that touches a curve's middle as Tangent
-there, and a click's place on the curve picks which crest of a wavy curve
-is meant.
+Constrain reads a line, an arc or another free-form curve that touches a
+curve's middle as Tangent there, and a click's place on the curve picks
+which crest of a wavy curve is meant.
+
+### Places that slide, with no point on both (`"slide": 1`)
+
+Three more relations have no shared point to stand on. Each finds its
+place on the curve anew at every evaluation, from where it was, and
+follows it through the solver's guard exactly like the line that rolls:
+
+- **Two free-form curves, Tangent** (`row_tan_splines`). The place is a
+  *pair* of parameters `(s, t)`: where the curves run side by side, that
+  is `A'(s)` along `B'(t)` and `A(s) - B(t)` square to both
+  (`_touch_pair`, a 2 x 2 Newton, both parameters stored as `u` and `v`).
+  One row: the gap between the two points, measured across B, is zero.
+  As before the place's own derivative drops out of the gradient: moving
+  `s` moves A along the common direction, moving `t` moves B along it and
+  turns the normal about a vector the gap is parallel to. So the row's
+  gradient is just the two basis rows times the normal. 20 unknowns for
+  two 5-CV curves leave 19 freedoms.
+  Where it starts: local minima of the sampled distance between the two
+  (one sample of A at a time against B's samples, never all pairs at
+  once), each polished by the Newton; the closest to touching wins, or the
+  one nearest the click.
+- **A line, Curvature** (`rows_curv_line_spline`). A line has no
+  curvature, so the place is an inflection of the curve: the parameter
+  with `k(t) = 0` nearest the hint (`_bent_at`: sign changes of the
+  sampled curvature, then a safeguarded Newton with the third
+  derivative). Two rows: that point is on the line, and the curve runs
+  along the line there. Here the place is *not* stationary for the rows,
+  so its derivative is carried: `dt/dCVs = -k_CVs / k_t`. A curve with no
+  inflection is refused ("give it one, or put a point on both first").
+  With a point on both, the relation is the local pair instead: tangent
+  at the point, and `k = 0` at the point (`kap_spline` as a row).
+- **A circle or arc, Curvature** (`rows_curv_round_spline`). The place is
+  where the curve is bent like the circle, `k(t) = side / r`, with the
+  centre's `side` of the curve stored when the relation is made (the
+  closer of the two candidates then). Two rows: the centre is one radius
+  across the curve there, and not along it. The place moves with the CVs
+  and with the radius (`dt/dr = -(side / r^2) / k_t`). A fixed curve and a
+  free circle leave 1 freedom: the circle rolls along the curve as its
+  circle of curvature, its radius following the curve's bend. A radius
+  the curve is bent to nowhere is refused when the relation is made, and
+  reported unsolved when a dimension asks for it later.
+
+`_spline_at` (the curve's point nearest a sketch point, with its
+derivatives) keeps its last 8 answers per curve: a Tangent and a Curvature
+row on the same end ask for the same place, and the guards ask again for
+the state before and after a sub-step. Curvature with a 161-CV section
+went from 156 to 79 ms.
 
 ### A curved face's section as a reference
 
@@ -793,9 +838,11 @@ so it only says where to look:
 3. The cut is split wherever it crosses one of the surface's knot lines or
    its seam, and at poles, so every piece lies in one polynomial patch.
 4. **Closed forms**, tried first for every piece:
-   - *Extruded and conical faces* (`_ruled_cut`). Where the two rows of the
-     control net differ by one vector (an extrusion) or meet in one point
-     (a cone), the rulings cut by a plane are a NURBS curve over the
+   - *Extruded and conical faces* (`_ruled_cut`). Where the first and last
+     row of the control net differ by one vector (an extrusion) or meet in
+     one point (a cone), and any rows between lie on the way from the one
+     to the other (the cylinder primitive has 5), the rulings cut by a
+     plane are a NURBS curve over the
      profile's own knots: its CVs are the control rulings cut by the plane,
      its weights the profile's times `N . ruling`. A cylinder cut at a
      slant is the exact ellipse with the circle's 9 CVs; a cone gives the
@@ -836,6 +883,27 @@ revision and both transforms as the stamp, and the cache is emptied on
 file load. It follows the face like any reference; if the plane no longer
 cuts the face it is marked stale and stays.
 
+### Curvature continuity with a face
+
+A curve in the sketch's plane that leaves the face tangentially lies on the
+face *to second order* exactly when its curvature is the section's. Both
+are bound by the same equation (Meusnier): curvature times the cosine of
+the tilt between the plane and the face's normal equals the face's normal
+curvature in that direction, and the plane, the direction and the normal
+are the same for both. So **G2 with a face is Curvature with its
+section**, at any tilt of the sketch's plane, and no new relation is
+needed. (An earlier version of this page said the plane had to hold the
+face's normal. That was wrong.)
+
+What it rests on is the section's own curvature. Closed forms have it
+exactly. Fitted pieces match the cut's second derivative at their ends and
+are within 6e-6 of the true curvature between them (the revolved cubic
+profile cut at a slant, 1601 samples against the face's own second
+derivatives). In the tests a curve's end On that section with Curvature
+has the face's bend to 1e-6, also after its end is dragged along; and a
+curve joined to the *end* of an open face's section carries the face on
+past its edge (the two ends' G2, exact for an extruded face).
+
 ### Held points are constants
 
 A reference's points used to be unknowns with two "stay here" rows each.
@@ -853,12 +921,9 @@ drag of one is ignored.
   other and back). The order above (traces by transform, pierce points by
   geometry) covers profiles on rails and continuity across planes; a true
   two-way hold between two sketches' curves would need one system for both.
-- Tangent between two free-form curves' middles with no point on both, and
-  Curvature between a line or circle and a curve's middle.
-- Curvature continuity to a face through its section (the section's
-  curvature is the face's normal curvature over the cosine of the tilt, so
-  G2 to the face is not "Curvature with the section" unless the sketch's
-  plane holds the face's normal there).
+- Curvature between two free-form curves' middles (it holds at an end of
+  one), and Constrain does not read a line at an inflection or a circle of
+  curvature from geometry (only Tangent is read in a curve's middle).
 - A sketch point on a face's silhouette.
 - Expressions do not re-evaluate on every scene change (see above).
 - The fixed colour is near-black as the proposal says; on Blender's dark

@@ -9,10 +9,13 @@ Ctrl-click turns it into a reference and back; a Horizontal put on an
 upright side conflicts (red, the relation to remove marked) and a click on
 its glyph removes it; a click on the Equal glyph removes that. Constrain
 again switches the sketch off: the curves stay.
+A wavy free-form curve and a line: T with the curve clicked in a valley
+makes the line touch it there, K with it clicked at an inflection lays the
+line along it there. Reference with T on a tilted tube gives its section.
     python3 tools/run_headless.py tests/test_sketch_gui.py
 The background run writes an empty .blend, starts a GUI Blender with
 --enable-event-simulate on it, and reads back what that run found."""
-import json, os, subprocess, sys, tempfile
+import json, math, os, subprocess, sys, tempfile
 
 import bpy
 
@@ -457,6 +460,145 @@ def gui():
         bpy.data.objects.remove(rail)
         bpy.data.objects.remove(wall)
         bpy.data.objects.remove(post)
+        yield 0.3
+
+        # --- touching a curve's middle: T and K on a line and a wavy curve, the click's place picks where ---------
+        r3.view_location = Vector((5.5, -3.0, 0.0))
+        r3.view_distance = 26.0
+        cu = bpy.data.curves.new("wave", 'CURVE')
+        cu.dimensions = '3D'
+        s_ = cu.splines.new('NURBS')
+        s_.points.add(5)
+        for q_, P_ in zip(s_.points, [(0, -5, 0), (1, -2, 0), (2, -8, 0), (3, -2, 0), (4, -8, 0), (5, -5, 0)]):
+            q_.co = (*P_, 1.0)
+        s_.use_endpoint_u, s_.order_u = True, 4
+        wave = bpy.data.objects.new("wave", cu)
+        ctx.collection.objects.link(wave)
+        bar = poly("bar", [(0.0, -2.6, 0.0), (5.0, -2.9, 0.0)])
+        yield 0.5
+        sko.absorb(S, [wave, bar], auto=False)
+        bpy.data.objects.remove(wave, do_unlink=True)
+        bpy.data.objects.remove(bar, do_unlink=True)
+        yield 0.3
+        sk = sk_()
+        cw = next(c_ for c_, cc in sk.curves.items() if cc["t"] == "spline" and not cc.get("cons"))
+        lb = next(c_ for c_, cc in sk.curves.items() if cc["t"] == "line" and not cc.get("cons")
+                  and all(sk.pos(q_)[1] < -1.0 for q_ in cc["p"]))
+        for q_ in sk.curves[cw]["p"]:
+            su.relate(S, "fix", [("point", q_)])
+        sk = sk_()
+        b_ = sk.basis(cw)
+        ts_ = np.linspace(b_.t0, b_.t1, 601)
+        ys_ = np.array([sk.curve_at(cw, t_)[1] for t_ in ts_])
+        u_val = float(ts_[int(np.argmin(np.where(ts_ < 0.5 * (b_.t0 + b_.t1), ys_, 1e9)))])      # the first valley
+        ks_ = np.array([sk.curvature(cw, t_) for t_ in ts_])
+        # (the inflection after the next crest: the one before it is under the Tangent's own mark)
+        u_inf = float(next(ts_[k_] for k_ in range(len(ts_) - 1) if ts_[k_] > u_val + 0.6 and ks_[k_] * ks_[k_ + 1] < 0.0))
+        scr = lambda uv: wpx(sko.to_world(S, uv))
+        inside = lambda q_: region.x + 20 < q_[0] < region.x + region.width - 20 and region.y + 20 < q_[1] < region.y + region.height - 20
+        with over():
+            bpy.ops.nproto.sketch_edit('INVOKE_DEFAULT')
+        yield 0.4
+
+        def pick_line():
+            """Move onto the bar where nothing else is under the mouse."""
+            A_, B_ = sk_()._seg(lb)
+            for f_ in (0.06, 0.94, 0.5, 0.25, 0.75):
+                move(scr(A_ + f_ * (B_ - A_)))
+                yield 0.25
+                if su._tool["hover"] == ("curve", lb):
+                    return
+        move(scr(sk.curve_at(cw, u_val))); yield 0.3
+        check("the wavy curve's valley is on screen and under the mouse", inside(at) and su._tool["hover"] == ("curve", cw),
+              (at, su._tool["hover"]))
+        click(); yield 0.2
+        yield from pick_line()
+        click(); yield 0.2
+        check("the curve and the line picked", sorted(su._tool["picks"]) == sorted([("curve", cw), ("curve", lb)]), su._tool["picks"])
+        key('T'); yield 0.4
+        sk = sk_()
+        tg = [r for r in sk.relations if r["t"] == "tangent" and r.get("mid")]
+        cr_ = lambda a_, b_: float(a_[0] * b_[1] - a_[1] * b_[0])
+        un_ = lambda v_: np.asarray(v_, float) / np.linalg.norm(v_)
+
+        def lies(u_):
+            A_, B_ = sk._seg(lb)
+            C_, T_ = sk.curve_at(cw, u_, 1)
+            return abs(cr_(un_(B_ - A_), C_ - A_)), abs(cr_(un_(B_ - A_), un_(T_)))
+        check("T: the line touches the curve in the valley that was clicked, not at the crest it was nearer to",
+              len(tg) == 1 and max(lies(tg[0]["u"])) < 1e-8 and abs(tg[0]["u"] - u_val) < 0.05
+              and sk.curve_at(cw, tg[0]["u"])[1] < -5.5, (tg, u_val, tg and lies(tg[0]["u"])))
+        area.tag_redraw(); yield 0.4
+        shot("5g_touch_valley")
+        move(scr(sk.curve_at(cw, u_inf))); yield 0.3
+        dbg = [su._tool["hover"]]
+        click(); yield 0.2
+        yield from pick_line()
+        click(); yield 0.2
+        dbg.append(list(su._tool["picks"]))
+        key('K'); yield 0.4
+        sk = sk_()
+        kv = [r for r in sk.relations if r["t"] == "curvature" and r.get("mid")]
+        check("K on the two, the curve clicked where it changes its bend: the line lies along the curve at that inflection, "
+              "and the Tangent is replaced", len(kv) == 1 and kv[0].get("slide") and not [r for r in sk.relations if r["t"] == "tangent"
+                                                                                       and r.get("mid")]
+              and max(lies(kv[0]["u"])) < 1e-8 and abs(sk.curvature(cw, kv[0]["u"])) < 1e-8 and abs(kv[0]["u"] - u_inf) < 0.05,
+              (kv, u_inf, kv and lies(kv[0]["u"]), kv and sk.curvature(cw, kv[0]["u"]), dbg))
+        q = glyph_px(kv[0]["id"]) if kv else None
+        check("its G2 mark is on screen", q is not None and inside(q), q)
+        area.tag_redraw(); yield 0.4
+        shot("5h_along_inflection")
+        key('ESC'); yield 0.3
+
+        # --- Reference with T on a curved face: its section ------------------------------------------------------
+        from blender_nurbs import store
+        with over():
+            bpy.ops.nproto.add_primitive(kind="CYLINDER", radius=1.0, height=8.0, caps=False)
+        tube = ctx.active_object
+        tube.rotation_euler = (0.0, 1.2, 0.0)
+        tube.location = (10.0, -5.0, 0.0)
+        with over():
+            ctx.view_layer.objects.active = S
+            for o_ in ctx.selected_objects:
+                o_.select_set(o_ is S)
+            S.select_set(True)
+        yield 0.5
+        n0 = len(sk_().refs)
+        with over():
+            bpy.ops.nproto.sketch_reference('INVOKE_DEFAULT')
+        yield 0.3
+        move(wpx((10.0 + math.sin(1.2), -5.0, 0.0))); yield 0.4    # over its axis, clear of its origin and rims: the wall facing the view
+        key('T'); yield 0.3
+        area.tag_redraw(); yield 0.3
+        shot("5i_reference_section")
+        click(); yield 0.5
+        key('ESC'); yield 0.3
+        sk = sk_()
+        se = next((e for e in sk.refs[n0:] if e["t"] == "section"), None)
+        offs = []
+        if se is not None:
+            b_ = sk.basis(se["c"])
+            for t_ in np.linspace(b_.t0, b_.t1, 97):
+                W_ = np.asarray(sko.to_world(S, sk.curve_at(se["c"], t_)), float)
+                offs.append(abs(math.hypot((W_[0] - 10.0) * math.cos(1.2), W_[1] + 5.0) - 1.0) + abs(W_[2]))
+        check("Reference with T on a tilted tube's wall: its section with the sketch's plane, the exact ellipse "
+              "(rational arcs from the tube's own circle)", se is not None and sk.curves[se["c"]]["order"] == 3
+              and len(sk.curves[se["c"]]["p"]) <= 21 and sk.curves[se["c"]].get("w") and max(offs) < 1e-6,
+              ([(e["t"], e["ref"]) for e in sk.refs[n0:]], offs and max(offs),
+               se and (sk.curves[se["c"]]["order"], len(sk.curves[se["c"]]["p"]), bool(sk.curves[se["c"]].get("w")))))
+        if se is not None:
+            with over():
+                bpy.ops.nproto.sketch_edit('INVOKE_DEFAULT')
+            yield 0.3
+            move(wpx((10.0, -4.0, 0.0))); yield 0.3
+            check("in the Sketch tool the section is under the mouse like a curve", su._tool["hover"] == ("curve", se["c"]),
+                  su._tool["hover"])
+            check("its Section mark is on screen", glyph_px(("ref", se["id"])) is not None, su.GLYPHS.get(region.as_pointer()))
+            area.tag_redraw(); yield 0.3
+            shot("5j_section")
+            key('ESC'); yield 0.3
+            sko.remove_reference(S, se["id"])
+        bpy.data.objects.remove(tube)
         yield 0.3
 
         # --- Constrain again: off, the curves stay ---------------------------------------------------------------

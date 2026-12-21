@@ -1034,7 +1034,7 @@ def mid_tangent():
         why = ""
     except ss.SketchError as exc:
         why = str(exc)
-    check("Curvature between a line and a curve's middle is refused", "middle" in why, why)
+    check("Curvature between a line and a curve with no inflection is refused, with the reason", "inflection" in why, why)
 
     # another free-form curve's end on the curve's middle
     s, c = curve(True)
@@ -1072,19 +1072,15 @@ def mid_tangent():
     # two curves' middles
     s, c = curve(True)
     c2 = s.spline([(1.0, 4.0), (2.0, 3.0), (3.5, 3.2), (5.0, 4.5)], order=4)
-    try:
-        s.add("tangent", c, c2)
-        why = ""
-    except ss.SketchError as exc:
-        why = str(exc)
     p = s.point(2.8, 2.7)
     o1, o2 = s.add("on", p, c), s.add("on", p, c2)
     rt = s.add("tangent", c, c2)
     rep = s.solve()
     T1 = s.curve_at(c, s.nearest_u(c, s.pos(p)), 1)[1]
     T2 = s.curve_at(c2, s.nearest_u(c2, s.pos(p)), 1)[1]
-    check("two free-form curves' middles: Tangent at a point put on both (asked for when it is missing)",
-          "point on both" in why and rep["ok"] and abs(cross(unit(T1), unit(T2))) < 1e-9
+    why = ""
+    check("two free-form curves' middles: Tangent at a point put on both",
+          not s.relation(rt).get("slide") and rep["ok"] and abs(cross(unit(T1), unit(T2))) < 1e-9
           and float(np.linalg.norm(s.curve_at(c2, s.nearest_u(c2, s.pos(p))) - s.pos(p))) < 1e-10, (why, rep["problems"]))
     s2 = Sketch.from_dict(json.loads(json.dumps(s.to_dict())))
     check("the record round-trips with the relations in a curve's middle", s2.check()["ok"] and s2.relation(rt).get("mid") == 1)
@@ -1105,6 +1101,203 @@ def mid_tangent():
 
 
 mid_tangent()
+
+
+def mid_slide():
+    """Relations in a curve's middle with no point on both: two free-form
+    curves touching, a line along a curve's inflection, a circle as a
+    curve's circle of curvature."""
+    cross = lambda a, b: float(a[0] * b[1] - a[1] * b[0])
+    unit = lambda v: np.asarray(v, float) / np.linalg.norm(v)
+    b = ss.Basis(5, 4)
+    worst, seen = {}, {}
+    for trial in range(12):
+        for d in (2, 3):
+            uv = np.array([(0, 0), (1, 1.5), (2.5, -0.5), (4, 1), (5, 0.2)], float) + 0.1 * rng.normal(size=(5, 2))
+            uv2 = np.array([(0.5, 3), (1.5, 1.2), (2.5, 3.5), (3.5, 1.4), (4.5, 3)], float) + 0.1 * rng.normal(size=(5, 2))
+            if d == 2:
+                pl, lift = Plane(), lambda X: np.asarray(X, float)
+            else:
+                fr, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+                pl = Plane(fr[:, 0], fr[:, 1])
+                lift = lambda X: np.outer(np.atleast_2d(X)[:, 0], fr[:, 0]) + np.outer(np.atleast_2d(X)[:, 1], fr[:, 1])
+            ts = b.samples()[0]
+            T, B = b.slopes() @ uv, b.bends() @ uv
+            ks = np.array([cross(x, y) for x, y in zip(T, B)]) / np.linalg.norm(T, axis=1) ** 3
+            infl = [float(ts[k]) for k in range(len(ts) - 1) if ks[k] * ks[k + 1] < 0.0]
+            kk = int(np.argmin(np.abs(np.abs(ks) - 0.5 * np.abs(ks).max())))
+            r0, side = 1.0 / abs(ks[kk]), 1.0 if ks[kk] > 0.0 else -1.0
+            tn = T[kk] / np.linalg.norm(T[kk])
+            c0 = b.rows(ts[kk])[0] @ uv + side * r0 * np.array([-tn[1], tn[0]]) + 0.05 * rng.normal(size=2)
+            la, lb = np.array([0.0, 1.0]) + 0.1 * rng.normal(size=2), np.array([5.0, 0.2]) + 0.1 * rng.normal(size=2)
+            z = np.concatenate([lift(uv).ravel(), lift(uv2).ravel()] + [lift(x).ravel() for x in (la, lb, c0)] + [[r0 * 1.03]])
+            cv, cv2 = np.arange(5 * d).reshape(5, d), np.arange(5 * d, 10 * d).reshape(5, d)
+            ia, ib, ic = (np.arange(10 * d + k * d, 10 * d + (k + 1) * d) for k in range(3))
+            rows = {}
+            (s0, t0), okp = ss._touch_pair(pl, b, z[cv], b, z[cv2], 1.0, 1.0)
+            if okp:
+                rows["two curves touching"] = ss.row_tan_splines(pl, cv, b, cv2, b, [s0, t0])
+            if infl:
+                rows["line at an inflection: on it"], rows["line at an inflection: along it"] = \
+                    ss.rows_curv_line_spline(pl, ia, ib, cv, b, [infl[0]])
+            two = ss.rows_curv_round_spline(pl, ic, 13 * d, cv, b, [float(ts[kk])], side)
+            if two[0][1].locate(z)[1]:
+                rows["circle of curvature: across"], rows["circle of curvature: along"] = two
+            for name, row in rows.items():
+                scale = max(1.0, float(np.abs(row[1](z)[1]).max()))
+                key = ("3D " if d == 3 else "") + name
+                worst[key] = max(worst.get(key, 0.0), fd_error(row, z) / scale)
+                seen[key] = seen.get(key, 0) + 1
+    bad = {k_: v for k_, v in worst.items() if v > 2e-6}
+    check("touching places that slide along a curve: gradients match differences (2D and 3D, all 5 rows)", not bad and len(worst) == 10
+          and min(seen.values()) >= 6, f"worst {max(worst.values()):.1e} {bad} {seen}")
+
+    def gap(s, rel):
+        (A, Ta), (B, Tb) = s.curve_at(rel["on"][0], rel["u"], 1), s.curve_at(rel["on"][1], rel["v"], 1)
+        return float(np.linalg.norm(A - B)), abs(cross(unit(Ta), unit(Tb)))
+
+    # two curves, nothing on both
+    s = Sketch()
+    a = s.spline([(0, 0), (1, 2), (3, 2.5), (5, 1), (6, -1)], order=4)
+    for q_ in s.curves[a]["p"]:
+        s.add("fix", q_)
+    c2 = s.spline([(1, 5), (2, 3.2), (3.5, 3.0), (5, 4), (6, 6)], order=4)
+    before = pos(s, *s.curves[c2]["p"]).copy()
+    rt = s.add("tangent", c2, a)
+    rel = s.relation(rt)
+    rep = s.solve()
+    g, sn = gap(s, rel)
+    check("two free-form curves with no point on both, Tangent: they touch where they ran side by side (9 freedoms: 10 - 1), "
+          "in the middle of both", rep["ok"] and rep["dof"] == 9 and rel.get("slide") and g < 1e-10 and sn < 1e-9
+          and 0.0 < rel["u"] < 2.0 and 0.0 < rel["v"] < 2.0 and float(np.abs(pos(s, *s.curves[c2]["p"]) - before).max()) < 1.5,
+          (rep["dof"], g, sn, rel))
+    u0 = rel["u"]
+    rep = s.drag({s.curves[c2]["p"][0]: (0.0, 3.0)})
+    g, sn = gap(s, rel)
+    check("... a CV dragged: still touching, the place moved along both",
+          rep["solved"] and g < 1e-10 and sn < 1e-9 and abs(rel["u"] - u0) > 0.01, (g, sn, u0, rel["u"]))
+    s2 = Sketch.from_dict(json.loads(json.dumps(s.to_dict())))
+    r2 = s2.relation(rt)
+    check("... the record round-trips with the two parameters", s2.check()["ok"] and r2.get("slide") == 1
+          and abs(r2["u"] - rel["u"]) < 1e-12 and abs(r2["v"] - rel["v"]) < 1e-12, r2)
+    s = Sketch()
+    a = s.spline([(0, 0), (1, 2), (3, 2.5), (5, 1), (6, -1)], order=4)
+    c2 = s.spline([(1, 5), (2, 3.2), (3.5, 3.0), (5, 4), (6, 6)], order=4)
+    rt = s.add("tangent", a, c2)
+    rep = s.solve()
+    g, sn = gap(s, s.relation(rt))
+    check("... both curves free: 19 freedoms (20 - 1)", rep["ok"] and rep["dof"] == 19 and g < 1e-10 and sn < 1e-9, (rep["dof"], g, sn))
+    s = Sketch()
+    a = s.spline([(0, 0), (1, 0.2), (2, 0.1), (3, 0.3), (4, 0)], order=4)
+    c2 = s.spline([(6, 0), (6.2, 1), (6.1, 2), (6.3, 3), (6, 4)], order=4)
+    try:
+        s.add("tangent", a, c2)
+        why = ""
+    except ss.SketchError as exc:
+        why = str(exc)
+    check("two curves that run side by side nowhere are refused, with the reason", "side by side nowhere" in why, why)
+    s = Sketch()
+    a = s.spline([(0, 0), (1, 2), (3, 2.5), (5, 1), (6, -1)], order=4)
+    c2 = s.spline([(1, 5), (2, 3.2), (3.5, 3.0), (5, 4), (6, 6)], order=4)
+    try:
+        s.add("curvature", a, c2)
+        why = ""
+    except ss.SketchError as exc:
+        why = str(exc)
+    check("Curvature between two curves' middles is refused", "end of one" in why, why)
+
+    # a line along a curve's inflection
+    wave = [(0, 0), (1, 2), (3, 2.5), (4, 0.5), (5, -1.5), (7, -1), (8, 1)]
+    s = Sketch()
+    c = s.spline(wave, order=4)
+    for q_ in s.curves[c]["p"]:
+        s.add("fix", q_)
+    ln = s.line((2.0, 3.0), (6.0, -1.0))
+    rk = s.add("curvature", ln, c)
+    rel = s.relation(rk)
+    rep = s.solve()
+
+    def flat(s, c, ln, rel):
+        A, B = s._seg(ln)
+        C, T = s.curve_at(c, rel["u"], 1)
+        return abs(s.curvature(c, rel["u"])), abs(cross(unit(B - A), C - A)), abs(cross(unit(B - A), unit(T)))
+    k, off, sn = flat(s, c, ln, rel)
+    check("a line, Curvature with a free-form curve it does not end on: it lies along the curve at its inflection "
+          "(2 freedoms: its two ends along itself)", rep["ok"] and rep["dof"] == 2 and rel["on"] == [c, ln] and rel.get("slide")
+          and k < 1e-9 and off < 1e-10 and sn < 1e-9, (rep["dof"], k, off, sn, rel))
+    s = Sketch()
+    c = s.spline(wave, order=4)
+    ln = s.line((2.0, 1.0), (6.0, 1.0))
+    for q_ in s.curves[ln]["p"]:
+        s.add("fix", q_)
+    rk = s.add("curvature", c, ln)
+    rel = s.relation(rk)
+    rep = s.solve()
+    k, off, sn = flat(s, c, ln, rel)
+    check("... the line fixed instead: the curve brings its inflection onto the line, along it (12 freedoms: 14 - 2)",
+          rep["ok"] and rep["dof"] == 12 and k < 1e-9 and off < 1e-10 and sn < 1e-9, (rep["dof"], k, off, sn))
+    u0 = rel["u"]
+    rep = s.drag({s.curves[c]["p"][3]: (4.5, 2.0)})
+    k, off, sn = flat(s, c, ln, rel)
+    check("... a CV dragged: the inflection stays on the line and along it, and has moved along the curve",
+          rep["solved"] and k < 1e-9 and off < 1e-10 and sn < 1e-9 and abs(rel["u"] - u0) > 0.01, (k, off, sn, u0, rel["u"]))
+    s = Sketch()
+    c = s.spline(wave, order=4)
+    ln = s.line((3.5, 1.5), (6.0, -2.0))
+    p = s.end(ln, 0)
+    s.add("on", p, c)
+    rk = s.add("curvature", ln, c)
+    rep = s.solve()
+    u = s.nearest_u(c, s.pos(p))
+    A, B = s._seg(ln)
+    C, T = s.curve_at(c, u, 1)
+    check("a line that ends on the curve's middle, Curvature: the curve has no curvature there and runs along the line "
+          "(15 freedoms: 14 + 4 - 3)", rep["ok"] and rep["dof"] == 15 and not s.relation(rk).get("slide")
+          and abs(s.curvature(c, u)) < 1e-9 and abs(cross(unit(B - A), unit(T))) < 1e-9
+          and float(np.linalg.norm(C - s.pos(p))) < 1e-10, (rep["dof"], s.curvature(c, u), rep["problems"]))
+
+    # a circle as the curve's circle of curvature somewhere along it
+    s = Sketch()
+    c = s.spline([(0, 0), (1, 2), (3, 2.5), (5, 1), (6, -1)], order=4)
+    for q_ in s.curves[c]["p"]:
+        s.add("fix", q_)
+    ci = s.circle((3.0, 0.0), 2.0)
+    rk = s.add("curvature", ci, c)
+    rel = s.relation(rk)
+    rep = s.solve()
+
+    def osc():
+        C, T = s.curve_at(c, rel["u"], 1)
+        k = s.curvature(c, rel["u"])
+        N = np.array([-T[1], T[0]]) / np.linalg.norm(T)
+        return float(np.linalg.norm(C + N / k - s.pos(s.curves[ci]["c"]))), abs(1.0 / abs(k) - s.radius(ci))
+    check("a circle, Curvature with a free-form curve: it is the curve's circle of curvature somewhere along it "
+          "(1 freedom: which place)", rep["ok"] and rep["dof"] == 1 and rel.get("slide") and rel["side"] == -1
+          and max(osc()) < 1e-9, (rep["dof"], osc(), rel))
+    u0, r0 = rel["u"], s.radius(ci)
+    rep = s.drag({s.curves[ci]["c"]: (4.0, -0.5)})
+    check("... its centre dragged: it rolls along the curve, its radius following the curve's bend",
+          rep["solved"] and max(osc()) < 1e-9 and abs(rel["u"] - u0) > 0.01 and abs(s.radius(ci) - r0) > 0.01,
+          (osc(), u0, rel["u"], r0, s.radius(ci)))
+    rr = s.add("radius", ci, value=2.5)
+    rep = s.solve()
+    check("... with a radius the curve is bent to somewhere: there, no freedom left",
+          rep["ok"] and rep["dof"] == 0 and max(osc()) < 1e-9 and abs(s.radius(ci) - 2.5) < 1e-10, (rep["dof"], osc(), s.radius(ci)))
+    s.set_value(rr, 1.5)
+    rep = s.solve()
+    check("... with a radius the curve is bent to nowhere: not solved, and said so", not rep["ok"] and rep["problems"], rep["problems"])
+    s = Sketch()
+    c = s.spline([(0, 0), (1, 2), (3, 2.5), (5, 1), (6, -1)], order=4)
+    ci = s.circle((3.0, 0.0), 0.3)
+    s.add("radius", ci, value=0.3)
+    try:
+        s.add("curvature", ci, c)
+        why = ""
+    except ss.SketchError as exc:
+        why = str(exc)
+    check("a circle smaller than the curve bends anywhere is refused, with the reason", "bent like the circle nowhere" in why, why)
+
+mid_slide()
 
 
 def held_points():
