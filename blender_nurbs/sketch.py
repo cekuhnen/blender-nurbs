@@ -559,13 +559,15 @@ def _on_arc(sk, cid, P, tol):
     return tol / max(c["r"], 1e-300) < t < sk.sweep(cid) - tol / max(c["r"], 1e-300)
 
 
-def infer(sk, new=None, tol_rel=DRAWN_TOL, frame=False, wide=(), only=None):
+def infer(sk, new=None, tol_rel=DRAWN_TOL, frame=False, wide=(), only=None, steps=False):
     """Add the relations the curves `new` (ids; None: all) hold exactly, to
     within tol_rel of the sketch's size: joined ends, an end on a curve or in
     the middle of a line, horizontal and vertical lines, lines and arcs
     tangent where they meet, lines square or parallel where they meet. With
     `frame` also a point on the sketch's origin. `wide`: lines that
     are checked for parallel / square against every line (drawn with A).
+    `steps`: a line at a whole 15 degrees from the sketch's X (drawn with
+    Shift) keeps that angle.
     The sketch is solved onto them, and relations that repeat what is already
     held are left out; `only`: the kinds to keep (None: all). Returns the ids
     kept."""
@@ -672,6 +674,14 @@ def infer(sk, new=None, tol_rel=DRAWN_TOL, frame=False, wide=(), only=None):
         elif abs(u[0]) * L <= tol:
             add("vertical", cid)
             level[cid] = "v"
+        elif steps:
+            ang = math.degrees(math.atan2(u[1], u[0]))
+            rev = int(abs(ang) > 90.0)                  # measured from X to the line's nearer way: 15 .. 75
+            if rev:
+                ang -= math.copysign(180.0, ang)
+            step = round(ang / 15.0) * 15.0
+            if step != 0.0 and abs(math.radians(ang - step)) * L <= tol:
+                add("angle", "X", cid, value=abs(step), rev=(0, rev))
     for a in new:
         for b in sorted(sk.curves):
             if b == a or (b in newset and b > a):
@@ -833,7 +843,7 @@ def add_segments(obj, segs, auto=True, wide=()):
             c = sk.point(*C)
             new.append(sk.arc(c, pa, pb) if ccw else sk.arc(c, pb, pa))
     kept = infer(sk, new, DRAWN_TOL, frame=True, wide=[new[i] for i in wide if 0 <= i < len(new)],
-                 only=None if auto else ("coincident",))
+                 only=None if auto else ("coincident",), steps=True)
     rep = sk.solve()
     sk.splines = layout(sk)
     return _finish(obj, sk, rep), new, kept

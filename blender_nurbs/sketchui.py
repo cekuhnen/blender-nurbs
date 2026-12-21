@@ -573,8 +573,8 @@ def _candidate(obj, sk, d):
         return ("radius", [cid], {}), ""
     if kind == "length":
         cid = sid("a", "L")
-        if ctype(cid) != "line":
-            return None, "only a line's length can drive"
+        if ctype(cid) not in ("line", "arc"):
+            return None, "only a line's or an arc's length can drive"
         if any(len(sp["curves"]) > 1 for sp in (sk.splines or []) if any(c == cid for c, _ in sp["curves"])):
             return None, "it measures the whole chain, not one line"
         return ("length", [cid], {}), ""

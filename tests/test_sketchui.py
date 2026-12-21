@@ -221,6 +221,24 @@ check("A (parallel to a line): Parallel kept between lines that do not touch",
 n0 = len(sk.relations)
 su.take_lines(ctx, Op(), [seg((-3, 5), (-2, 6.5))])                      # the same direction with no lock: free
 check("... without the lock the same direction keeps nothing", len(sko.load(K).relations) == n0)
+n0 = len(sko.load(K).relations)
+c30, s30 = math.cos(math.radians(30.0)), math.sin(math.radians(30.0))
+su.take_lines(ctx, Op(), [seg((10, 0), (10 + 2 * c30, 2 * s30))])          # Shift: 30 degrees from X
+su.take_lines(ctx, Op(), [seg((10, 3), (10 - 2 * s30, 3 - 2 * c30))])      # 240 degrees: 60 from X, the other way round
+su.take_lines(ctx, Op(), [seg((10, 5), (11.9, 5.7))])                      # no step: nothing
+sk = sko.load(K)
+angs = [r for r in sk.relations[n0:]]
+check("lines drawn at whole 15 degree steps (Shift) keep their angle to the sketch's X: 30 and 60; any other angle nothing",
+      [(r["t"], r["on"][0], r["value"]) for r in angs] == [("angle", "X", 30.0), ("angle", "X", 60.0)]
+      and all(abs(sk.measure(r["id"]) - r["value"]) < 1e-9 for r in angs), [(r["t"], r["on"], r.get("value")) for r in angs])
+lab = [s_[1] for s_ in su.glyph_sites(sk) if s_[0] == angs[0]["id"]]
+check("... shown as a glyph with its value (30 degrees)", lab == ["30\u00b0"], lab)
+far = sk.curves[angs[0]["on"][1]]["p"][1]
+sko.drag(K, {far: W(13.0, 0.2)})
+sk = sko.load(K)
+a_, b_ = (sk.pos(q) for q in sk.curves[angs[0]["on"][1]]["p"])
+check("... dragged by its end: the line keeps its 30 degrees",
+      abs(math.degrees(math.atan2((b_ - a_)[1], (b_ - a_)[0])) - 30.0) < 1e-8, b_ - a_)
 K.data.nproto_sketch_auto = False
 n0 = len(sko.load(K).relations)
 su.take_lines(ctx, Op(), [seg((0, 2), (0, 4)), seg((0, 4), (2, 4))])
@@ -352,6 +370,30 @@ check("typed 3 (a diameter): radius 1.5, still touching the bottom side, the lab
       abs(sk.curves[circ]["r"] - 1.5) < 1e-10 and abs(abs(sk.pos(sk.curves[circ]["c"])[1]) - 1.5) < 1e-10
       and an.evaluate_pin(D4) is not None and abs(an.evaluate_pin(D4)["value"] - 3.0) < 1e-5,
       (sk.curves[circ], an.evaluate_pin(D4) and an.evaluate_pin(D4)["value"]))
+
+# an arc's length drives
+A2 = curve_obj([exact_arc_spec(2.0, 90.0)], "arc2", loc=(20, 0, 0))
+select(A2)
+bpy.ops.nproto.sketch_constrain()
+DL = an.add(ctx.scene, {"kind": "length", "a": pn.element_ref(("S", A2.name, "S0"), at=sko.to_world(A2, (math.sqrt(2), math.sqrt(2)))),
+                        "lead": [0.5, 0.5, 0.0]})
+pin = lambda label: next(p_ for p_ in ctx.scene.nproto_pins if p_.label == label)
+D1, D2, D3, D4 = (pin(x.label) if x.label else x for x in (D1, D2, D3, D4)) if all(x.label for x in (D1, D2, D3, D4)) \
+    else (pin("D1"), pin("D2"), pin("D3"), pin("D4"))       # (adding a pin can move the others in memory)
+howL = su.adopt(ctx, DL)
+ska = sko.load(A2)
+arc2 = next(iter(ska.curves))
+for q in (ska.curves[arc2]["c"], ska.curves[arc2]["s"]):
+    su.relate(A2, "fix", [("point", q)])
+if howL == "driving":
+    su.set_dim(ctx, DL, "4")
+    ska = sko.load(A2)
+    check("a Length dimension on an arc drives its length: 4 m on radius 2 is a sweep of 2 radians",
+          abs(ska.sweep(arc2) - 2.0) < 1e-9 and abs(ska.curves[arc2]["r"] - 2.0) < 1e-9 and pn.text(ctx, DL)[0].startswith("L 4"),
+          (ska.sweep(arc2), pn.text(ctx, DL)))
+else:
+    check("a Length dimension on an arc drives", False, howL)
+select(R)
 
 # the sketch turned and moved: nothing re-solves, the dimensions read the same and still drive
 raw = R.data[sko.PROP]
