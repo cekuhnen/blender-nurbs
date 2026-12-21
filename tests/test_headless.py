@@ -9903,6 +9903,30 @@ _sdr["... its faces by star points: degree 6, 12 x 12 CVs, knots [0^7, .5^5, 1^7
     all(c_["degree_u"] == 6 and c_["degree_v"] == 6 and c_["count_u"] == 12 and c_["count_v"] == 12
         and np.allclose(c_["knots_u"], [0.0] * 7 + [0.5] * 5 + [1.0] * 7) for c_ in _cvs)
 print("   SubD cube:", s_, f"| measured G1 {_g1:.4f} deg, deviation {_dv * 1000:.3f} mm")
+def _dissolved_cube(cuts=0):
+    """A cube with the edge at one corner dissolved: its two ends keep two edges each (smooth two-edge points)."""
+    def build(b_):
+        _bmx.ops.create_cube(b_, size=1.0)
+        if cuts:
+            _bmx.ops.subdivide_edges(b_, edges=b_.edges[:], cuts=cuts, use_grid_fill=True)
+        corner_ = lambda v_: all(abs(abs(c_) - 0.5) < 1e-6 for c_ in v_.co)
+        e_ = next(e_ for e_ in b_.edges if corner_(e_.verts[0]) and (cuts or corner_(e_.verts[1])))
+        _bmx.ops.dissolve_edges(b_, edges=[e_], use_verts=False)
+    return build
+for nm_, cuts_, kw_ in (("G2", 0, {}), ("G1", 0, {"g2": False}), ("G2 degree 5, 3x3x3", 2, {"degree": 5})):
+    _o2 = _sd_obj("SD_Dissolved", _dissolved_cube(cuts_), levels=4)
+    _deg2 = np.bincount(np.array([e_.vertices[:] for e_ in _o2.data.edges]).ravel())
+    n_, s_, no_, b_ = _sd_run(_o2, reuse=False, **kw_)
+    _g1, _sh = _sd_seams(b_)
+    _dv = _sd_dev(_o2, b_)
+    _sdr[f"a cube with one edge dissolved (two points of two edges each), {nm_}: a closed solid, G1 within 0.01 "
+         f"degrees along every edge, also at those points (the faces' corners fold flat there, exactly), within "
+         f"0.2% of its size of the SubD surface"] = \
+        int(np.sum(_deg2 == 2)) == (1 if cuts_ else 2) and b_.is_manifold_solid() and _g1 < 0.01 and _sh == 0 \
+        and _dv < 2e-3 * math.sqrt(3) and no_ is None and "G1 within 0.000°" in s_
+    print(f"   SubD dissolved-edge cube {nm_}:", s_, f"| measured G1 {_g1:.4f} deg, deviation {_dv * 1000:.3f} mm")
+    bpy.data.objects.remove(n_)
+    bpy.data.objects.remove(_o2)
 def _torus(b_, R_=1.0, r_=0.4, nu_=8, nv_=6):
     vs_ = [b_.verts.new(((R_ + r_ * math.cos(v2_)) * math.cos(u2_), (R_ + r_ * math.cos(v2_)) * math.sin(u2_), r_ * math.sin(v2_)))
            for u2_ in np.linspace(0, 2 * math.pi, nu_ + 1)[:-1] for v2_ in np.linspace(0, 2 * math.pi, nv_ + 1)[:-1]]
