@@ -99,8 +99,8 @@ SUGGEST = {
     "FACES": (                                       # faces picked (Face mode)
         ("Faces", ("nproto.push_pull", "nproto.move_face", "nproto.rotate_face", "nproto.replace_face",
                    "nproto.extrude", "nproto.shell")),
-        ("Edit Faces", ("nproto.remove_faces", "nproto.unjoin", "nproto.remove_fillets", "nproto.edit_cvs",
-                        "nproto.face_material")),
+        ("Edit Faces", ("nproto.remove_faces", "nproto.unjoin", "nproto.duplicate_faces", "nproto.remove_fillets",
+                        "nproto.edit_cvs", "nproto.face_material")),
     ),
     "EDGES": (                                       # edges picked (Edge mode)
         ("Edges", ("nproto.edge_fillet", "nproto.extend", "nproto.blend_curve", "nproto.remove_edges",

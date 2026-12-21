@@ -5358,6 +5358,7 @@ _not_tools = {"add_primitive", "cvs_cancel", "cvs_done", "click_continuity", "cy
               "annot_select", "annot_click", "annot_edit", "annot_move", "annot_restyle",   # Measurements: Select by Type, rows
               "export_drawing",   # Export Drawing: File > Export and the Measurements header
               "delete_faces_key", "remove_edges_key", "remove_faces_key",   # X / Delete / Shift with picks (keymap)
+              "duplicate_faces_key",   # Shift+D with faces picked (keymap); the panel has Duplicate Faces
               "square"}     # Square: merged into Patch (Quad Sided); kept for older files, off the menus
 _all_tools = {"nproto." + n for n in dir(bpy.ops.nproto)
               if n not in _not_tools and not n.startswith("workplane_")}   # the Work Planes panel's own
