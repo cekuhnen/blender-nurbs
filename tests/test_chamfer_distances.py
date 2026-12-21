@@ -364,7 +364,7 @@ for cls, kw in ((NPROTO_OT_edge_fillet, {"same_distance": False}), (NPROTO_OT_ed
     o_ = _Op()
     for k_, v_ in kw.items():
         setattr(o_, k_, v_)
-    for m in ("_setback", "_two", "_variable"):
+    for m in ("_setback", "_two", "_variable", "_ends_apply"):
         if hasattr(cls, m):
             setattr(_Op, m, getattr(cls, m))
     try:
