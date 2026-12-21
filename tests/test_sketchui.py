@@ -715,6 +715,164 @@ check("Relations from Snaps off: the next curve is only joined", [r["t"] for r i
       [r["t"] for r in sko.load(K).relations[n0:]])
 K.data.nproto_sketch_auto = True
 
+# --- variables, and dimensions that follow an expression ---------------------------------------------------------------
+from blender_nurbs import variables as va
+wipe()
+ctx.scene.pop(va.PROP, None)
+R = curve_obj([rect_spec(4, 2)], "plate")
+select(R)
+bpy.ops.nproto.sketch_constrain()
+su.relate(R, "coincident", [("point", next(p for p, q in sko.load(R).points.items() if close(q, (0, 0)))), ("point", "O")])
+mk = lambda a, b, mode, off: an.add(ctx.scene, {"kind": "linear", "a": pn.point_ref(sko.to_world(R, a)), "b": pn.point_ref(sko.to_world(R, b)),
+                                                "mode": mode, "off": off, "frame": {"obj": "", "x": [1.0, 0, 0], "y": [0, 1.0, 0]}})
+su.adopt(ctx, mk((0, 0), (4, 0), "h", -0.5))
+su.adopt(ctx, mk((4, 0), (4, 2), "v", 0.5))
+pin = lambda label: next(p_ for p_ in ctx.scene.nproto_pins if p_.label == label)
+size = lambda o=None: (max(p[0] for p in pts(o or R)), max(p[1] for p in pts(o or R)))
+va.set_var(ctx.scene, "W", "6")
+va.set_var(ctx.scene, "t", "250mm")
+va.set_var(ctx.scene, "half", "=W/2")
+check("variables: a number, a length with its unit, an expression of another; used by name in any typed value",
+      [r["name"] for r in va.table(ctx.scene)] == ["W", "t", "half"] and abs(dt.parse_length(ctx, "=W") - 6.0) < 1e-6
+      and abs(dt.parse_length(ctx, "=half+1") - 4.0) < 1e-6 and abs(dt.parse_length(ctx, "=t*2") - 0.5) < 1e-6
+      and abs(dt.parse_length(ctx, "=w/4") - 1.5) < 1e-6 and abs(dt.parse_number(ctx, "=W*10", "ANGLE") - 60.0) < 1e-9,
+      (dt.parse_length(ctx, "=W"), dt.parse_length(ctx, "=half+1"), dt.parse_length(ctx, "=t*2")))
+errs = []
+for name, expr in (("mm", "3"), ("w", "3"), ("D1", "3"), ("2x", "3"), ("x", ""), ("loop", "=loop+1")):
+    try:
+        va.set_var(ctx.scene, name, expr)
+        errs.append("")
+    except ValueError as exc:
+        errs.append(str(exc))
+check("a name can't be a unit, a name in use, a measurement's, or malformed; a variable needs a value, and not itself",
+      all(errs) and len(va.table(ctx.scene)) == 3, errs)
+va.set_var(ctx.scene, "a", "=half")
+try:
+    va.set_var(ctx.scene, "half", "=a+1", index=2)
+    loop = ""
+except ValueError as exc:
+    loop = str(exc)
+check("... nor through another (a = half, half = a + 1): refused, the table as it was",
+      "itself" in loop and va.table(ctx.scene)[2]["expr"] == "=W/2", loop)
+va.remove_var(ctx.scene, 3)
+
+rep = su.set_dim(ctx, pin("D1"), "=W")
+check("a dimension typed =W: 6 wide, and it keeps the expression (drawn in its own colour)",
+      size() == (6.0, 2.0) and su.expression_of(pn._data(pin("D1"))) == "W" and su.pin_colour(pn._data(pin("D1"))) == su.COL_EXPR, size())
+su.set_dim(ctx, pin("D2"), "=D1/2 + t")
+check("another typed =D1/2 + t: it follows the first dimension and a variable (3.25)", size() == (6.0, 3.25), size())
+va.set_var(ctx.scene, "W", "8", index=0)
+ch = su.refresh(ctx)
+check("W changed to 8: both dimensions follow (8 wide, 4.25 high)", size() == (8.0, 4.25) and len(ch) == 2, (size(), ch))
+r = bpy.ops.nproto.var_set(index=0, name="W", expr="10")
+check("... changed through the panel's operator: followed at once", r == {'FINISHED'} and size() == (10.0, 5.25), size())
+# a second sketch following a dimension of the first
+span = lambda o: max(p[0] for p in pts(o)) - min(p[0] for p in pts(o))      # (the bar grows both ways: nothing holds an end)
+S2 = curve_obj([spec([(0, 0, 0), (1, 0, 0)], order=2, endpoint=True)], "bar", loc=(0, 5, 0))
+select(S2)
+bpy.ops.nproto.sketch_constrain()
+DL = an.add(ctx.scene, {"kind": "linear", "a": pn.point_ref(sko.to_world(S2, (0, 0))), "b": pn.point_ref(sko.to_world(S2, (1, 0))),
+                        "mode": "h", "off": -0.5, "frame": {"obj": "", "x": [1.0, 0, 0], "y": [0, 1.0, 0]}})
+su.adopt(ctx, DL)
+su.set_dim(ctx, pin(DL.label), "=D2*2")
+check("a dimension in another sketch typed =D2*2: 10.5 long", abs(span(S2) - 10.5) < 1e-9, span(S2))
+su.set_dim(ctx, pin("D2"), "3")
+check("D2 typed as a plain number: no expression any more; the other sketch follows it (6 long)",
+      su.expression_of(pn._data(pin("D2"))) is None and size() == (10.0, 3.0) and abs(span(S2) - 6.0) < 1e-9, (size(), span(S2)))
+select(R)
+sk = sko.load(R)
+top = next(p for p, q in sk.points.items() if close(q, (10, 3)))
+sko.drag(R, {top: sko.to_world(R, (10.0, 4.0))})          # held by D2 = 3: stays
+su.unbind(ctx.scene, pin("D2"))
+sko.drag(R, {top: sko.to_world(R, (10.0, 4.5))})
+ch = su.refresh(ctx)
+check("D2 made a reference and the plate dragged to 4.5 high: the bar follows the measured value (9 long)",
+      size() == (10.0, 4.5) and abs(span(S2) - 9.0) < 1e-9, (size(), span(S2), ch))
+va.remove_var(ctx.scene, 0)
+su.refresh(ctx)
+d1 = pn._data(pin("D1"))
+check("W removed: its dimension keeps 10, and is marked as having no value",
+      size()[0] == 10.0 and (R.name, d1["drive"]["rid"]) in su.EXPR_BAD and su.pin_colour(d1) == su.COL_WARN, su.EXPR_BAD)
+va.set_var(ctx.scene, "W", "7")
+su.refresh(ctx)
+check("W back as 7: followed again, the mark gone", size()[0] == 7.0 and not su.EXPR_BAD, (size(), su.EXPR_BAD))
+va.set_var(ctx.scene, "ang", "30")
+G1 = curve_obj([spec([(0, 0, 0), (3, 0, 0)], order=2, endpoint=True)], "ga", loc=(0, 9, 0))
+G2 = curve_obj([spec([(0, 0, 0), (2, 2, 0)], order=2, endpoint=True)], "gb", loc=(0, 9, 0))
+select(G1, G2)
+bpy.ops.nproto.sketch_constrain()
+G = ctx.view_layer.objects.active
+DA = an.add(ctx.scene, {"kind": "angle", "a": pn.point_ref(sko.to_world(G, (0, 0))), "b": pn.point_ref(sko.to_world(G, (3, 0))),
+                        "c": pn.point_ref(sko.to_world(G, (2, 2))), "off": 1.0})
+su.adopt(ctx, DA)
+su.set_dim(ctx, pin(DA.label), "=ang*2")
+ev = an.evaluate_pin(pin(DA.label))
+check("an angle dimension typed =ang*2: 60 degrees", ev is not None and abs(ev["value"] - 60.0) < 1e-4, ev and ev["value"])
+ctx.scene.pop(va.PROP, None)
+
+# --- Edit Mode: the sketch follows the points being moved ---------------------------------------------------------------
+wipe()
+R = curve_obj([rect_spec(4, 2)], "live", loc=(1, 2, 0), rot=(0, 0, 0.4))
+select(R)
+bpy.ops.nproto.sketch_constrain()
+su.relate(R, "fix", [("point", next(p for p, q in sko.load(R).points.items() if close(q, (0, 0))))])
+
+
+def spline_co(o):
+    return np.array([[q.co[0], q.co[1]] for sp_ in o.data.splines for q in sp_.points], float)
+
+
+srt = lambda C: sorted((round(float(a), 5) + 0.0, round(float(b), 5) + 0.0) for a, b in C)
+
+
+def edit_move(o, at, by):
+    """Edit Mode: select the spline point at `at` (sketch coordinates), move it by `by` (local)."""
+    flat = [q for sp_ in o.data.splines for q in sp_.points]
+    for q in flat:
+        q.select = False
+    next(q for q in flat if close((q.co[0], q.co[1]), at, 1e-5)).select = True
+    bpy.ops.transform.translate(value=(by[0], by[1], 0.0), orient_type='LOCAL')
+    ctx.view_layer.update()
+
+
+bpy.ops.object.mode_set(mode='EDIT')
+edit_move(R, (4, 2), (1.0, 0.5))
+C = spline_co(R)
+check("Edit Mode: a corner moved with G; the rectangle stays one (its neighbours follow), the fixed corner stays",
+      close(srt(C), [(0, 0), (0, 2.5), (5, 0), (5, 2.5)], 1e-5) and pts(R) == [(0.0, 0.0), (0.0, 2.5), (5.0, 0.0), (5.0, 2.5)]
+      and su.status(R)[0] == "2 DOF", (C, pts(R), su.status(R)))
+edit_move(R, (0, 0), (0.7, 0.3))
+check("... the fixed corner moved: it goes back", close(srt(spline_co(R)), [(0, 0), (0, 2.5), (5, 0), (5, 2.5)], 1e-5), spline_co(R))
+check("... the header and the panel read the sketch in Edit Mode", su.editing(ctx) is R and su.current(ctx) is None)
+R.data.nproto_sketch_live = False
+edit_move(R, (5, 2.5), (1.0, 1.0))
+check("Solve While Editing off: the point moves alone", close(srt(spline_co(R)), [(0, 0), (0, 2.5), (5, 0), (6, 3.5)], 1e-5), spline_co(R))
+R.data.nproto_sketch_live = True
+bpy.ops.object.mode_set(mode='OBJECT')
+select(R)
+bpy.ops.nproto.sketch_solve()
+check("... back in Object Mode, Solve follows the hand-moved point (6 by 3.5)", pts(R) == [(0.0, 0.0), (0.0, 3.5), (6.0, 0.0), (6.0, 3.5)], pts(R))
+# a slot: arcs' middle CVs are the sketch's own
+wipe()
+S = curve_obj([slot_spec()], "liveslot")
+select(S)
+bpy.ops.nproto.sketch_constrain()
+bpy.ops.object.mode_set(mode='EDIT')
+C0 = spline_co(S)
+edit_move(S, (5, 1), (0.4, 0.3))
+check("an arc's middle CV moved in Edit Mode: it goes back (the sketch derives it)", close(spline_co(S), C0, 1e-5), spline_co(S) - C0)
+edit_move(S, (4, 2), (0.0, 1.0))
+sk = sko.load(S)
+arcs = [c for c in sk.curves if sk.curves[c]["t"] == "arc"]
+check("an arc's end moved: the slot stays tangent, level and closed",
+      su.status(S)[0].endswith("DOF") and len(arcs) == 2 and not sk.check()["unsolved"]
+      and abs(max(q[1] for q in sk.points.values() if True) - 3.0) < 0.6, (su.status(S), pts(S)))
+bpy.ops.curve.select_all(action='SELECT')
+bpy.ops.curve.subdivide()
+ctx.view_layer.update()
+check("points added in Edit Mode: the sketch is left alone and says Edited", su.status(S)[0] == "Edited", su.status(S))
+bpy.ops.object.mode_set(mode='OBJECT')
+
 # --- history: a body built from the sketch follows a dimension ------------------------------------------------
 wipe()
 R = curve_obj([rect_spec(4, 2)], "base")
@@ -742,8 +900,9 @@ except Exception as exc:
 su.reading(R)
 su.GLYPHS[123] = [(1, 0, 0, 1, 1)]
 su._tool.update(obj=R.name, hover=("point", 1), picks=[("point", 1)], typing={"pid": "x", "buf": "1", "label": "D1"})
+su.EXPR_BAD[("x", 1)] = "gone"
 fileload.flush()
-check("a file load empties the sketch overlay's state", su._state == {} and su.GLYPHS == {}
+check("a file load empties the sketch overlay's state", su._state == {} and su.GLYPHS == {} and su.EXPR_BAD == {}
       and su._tool == {"obj": None, "hover": None, "picks": [], "typing": None}, su._tool)
 
 print("ALL OK" if ok else "SOME FAILED")

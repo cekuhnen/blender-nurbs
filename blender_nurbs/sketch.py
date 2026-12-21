@@ -207,6 +207,28 @@ def sync(obj):
     return "moved"
 
 
+def follow(obj):
+    """Points being moved in Edit Mode: the sketch follows them as a drag
+    and the other points are written where its relations put them. A point
+    the sketch derives (an arc's middle CV) goes back to its place. Returns
+    "ok", "moved", "reset" or "edited" (splines added or removed: left alone)."""
+    sk = load(obj)
+    moved = moved_points(obj, sk)
+    if moved is None:
+        return "edited"
+    if moved:
+        _finish(obj, sk, sk.drag(moved, diagnose=False))
+        return "moved"
+    for s, w in zip(obj.data.splines, specs(sk)):
+        co = np.empty(len(s.points) * 4, np.float32)
+        s.points.foreach_get("co", co)
+        exp = np.array([(u, v, 0.0, wt) for (u, v), wt in zip(w["points"], w["weights"])], np.float32)
+        if float(np.abs(co.reshape(-1, 4) - exp).max()) > 1e-6 * max(1.0, float(np.abs(exp).max())):
+            write_splines(obj, sk)
+            return "reset"
+    return "ok"
+
+
 def write_splines(obj, sk):
     """The object's splines from the sketch (points in place while the shape
     of every spline is unchanged, else all rebuilt in the layout's order)."""

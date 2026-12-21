@@ -39,6 +39,7 @@ COL_WARN = (1.0, 0.6, 0.15, 1.0)
 COL_HOT = (1.0, 0.9, 0.3, 1.0)
 COL_PICK = (1.0, 0.5, 0.1, 1.0)
 COL_DRIVE = (0.96, 0.96, 0.96, 1.0)
+COL_EXPR = (0.80, 0.62, 1.0, 1.0)      # a dimension that follows an expression (Solid Edge's purple)
 COL_X = (1.0, 0.2, 0.32, 0.85)
 COL_Y = (0.55, 0.86, 0.0, 0.85)
 GLYPH_BG = (0.10, 0.10, 0.10, 0.88)
@@ -60,6 +61,7 @@ MODE_NAMES = {"free": "Free", "rigid": "Rigid", "scalable": "Scalable"}
 
 _state = {}                 # object name -> {"raw", "sk", "rep", "lines"}: the overlay's reading of a sketch
 GLYPHS = {}                 # region pointer -> [(relation id, x0, y0, x1, y1)]
+EXPR_BAD = {}               # (object name, relation id) -> why a dimension's expression has no value now
 _tool = {"obj": None, "hover": None, "picks": [], "typing": None}
 
 
@@ -95,6 +97,46 @@ def active_frame(context):
     """The current sketch's plane as a work plane frame, or None."""
     obj = current(context)
     return None if obj is None else frame(obj)
+
+
+def editing(context):
+    """The constrained sketch open in Edit Mode (its points move under its
+    relations while Solve While Editing is on), or None."""
+    if getattr(context, "mode", 'OBJECT') != 'EDIT_CURVE':
+        return None
+    obj = getattr(context, "edit_object", None)
+    return obj if obj is not None and sko.is_sketch(obj) else None
+
+
+_busy = [False]
+
+
+@bpy.app.handlers.persistent
+def _on_depsgraph(scene, depsgraph):
+    """Edit Mode: a sketch whose points were just moved follows them."""
+    if _busy[0]:
+        return
+    names = set()
+    for u in depsgraph.updates:
+        idb = u.id
+        if isinstance(idb, bpy.types.Curve):
+            names.add(idb.original.name)
+        elif isinstance(idb, bpy.types.Object) and idb.type == 'CURVE' and u.is_updated_geometry:
+            names.add(idb.original.data.name)
+    if not names:
+        return
+    _busy[0] = True
+    try:
+        for obj in scene.objects:
+            if obj.type != 'CURVE' or obj.mode != 'EDIT' or obj.data.name not in names or not sko.is_sketch(obj) \
+                    or not getattr(obj.data, "nproto_sketch_live", True):
+                continue
+            try:
+                sko.follow(obj)
+            except Exception as exc:
+                print(f"NURBS sketch ({obj.name}): {exc}")
+    finally:
+        _busy[0] = False
 
 
 def reading(obj):
@@ -684,36 +726,117 @@ def set_dim(context, p, text):
     """Give the driving dimension pin p the typed value (a number in the
     scene's unit, with units, arithmetic, or a pinned measurement: =M1) and
     solve. Returns the solver's report; raises SketchError / ValueError."""
-    from . import drawtools, measurefield, movetool
+    from . import measurefield
     d = _pin_data(p)
     dr = drive_of(d)
     if dr is None:
         raise SketchError(f"{p.label} is a reference dimension (Ctrl-click makes it drive)")
     obj, rel = dr
-    if rel["t"] == "angle":
-        v = measurefield.single(context, text, "ANGLE")
-        if v is None:
-            v = movetool.parse_angle(text.strip().lstrip("="))
-        if v is None:
-            raise ValueError(f"'{text}' is no angle")
-    else:
-        v = measurefield.single(context, text, "LENGTH")        # a pinned measurement alone: exactly its value
-        if v is None:
-            v = drawtools.parse_length(context, text)
-            if context.scene.unit_settings.system != 'NONE':
-                v = float(str(np.float32(v)))                   # Blender's unit parser is single precision: 250cm is 2.5
-        if rel["t"] == "radius" and d.get("dia"):
-            v *= 0.5
-        if not v > 0.0:
-            raise ValueError("a length above zero")
-    old = rel["value"]
+    v = _typed(context, rel["t"], bool(d.get("dia")), text)
+    old = sko.value(obj, rel["id"])
     rep = sko.set_value(obj, rel["id"], v)
     if not rep["solved"] or rel["id"] in rep["unsolved"] or rel["id"] in rep["conflicting"]:
-        sk = sko.load(obj)
-        sk.set_value(rel["id"], old)
-        sko._finish(obj, sk, sk.solve())
+        sko.set_value(obj, rel["id"], old)
         raise SketchError(f"No solution with {text.strip()}: {p.label} keeps its value")
+    # typed with a variable's or a measurement's name: the dimension keeps the expression and follows it
+    expr = text.strip().lstrip("=").strip() if measurefield.has_names(context, text) else None
+    sk = sko.load(obj)
+    r = sk.relation(rel["id"])
+    if expr != r.get("expr"):
+        if expr is None:
+            r.pop("expr", None)
+        else:
+            r["expr"] = expr
+        sko.save(obj, sk)
+    EXPR_BAD.pop((obj.name, rel["id"]), None)
+    refresh(context)                                    # what follows this dimension, or the sketch it moved
     return rep
+
+
+def _typed(context, kind, dia, text):
+    """A typed dimension value: an angle in degrees, a length in Blender
+    units (a diameter halved). Raises ValueError."""
+    from . import drawtools, measurefield
+    if kind == "angle":
+        v = measurefield.single(context, text, "ANGLE")
+        if v is None:
+            try:
+                v = drawtools.parse_number(context, text.strip().rstrip("\u00b0"), "ANGLE")
+            except Exception:
+                v = None
+        if v is None or not math.isfinite(v):
+            raise ValueError(f"'{text.strip()}' is no angle")
+        return float(v)
+    v = measurefield.single(context, text, "LENGTH")            # a pinned measurement alone: exactly its value
+    if v is None:
+        try:
+            v = drawtools.parse_length(context, text)
+        except ValueError:
+            raise
+        except Exception:
+            raise ValueError(f"'{text.strip()}' is no length")
+        if context.scene.unit_settings.system != 'NONE':
+            v = float(str(np.float32(v)))                       # Blender's unit parser is single precision: 250cm is 2.5
+    if dia:
+        v *= 0.5
+    if not v > 0.0:
+        raise ValueError("a length above zero")
+    return float(v)
+
+
+def expression_of(d):
+    """The expression a driving dimension (its pin data d) follows, or None."""
+    dr = drive_of(d)
+    return None if dr is None else dr[1].get("expr")
+
+
+def refresh(context, rounds=8):
+    """Bring every sketch dimension that follows an expression (a variable,
+    a measurement: =W/2, =M1+2mm) up to its value now, and solve its sketch.
+    Repeats while dimensions feed one another. Returns [(object name,
+    relation id)] of the ones that changed; EXPR_BAD names those without a
+    value (an unknown name, a stale measurement, no solution)."""
+    scene = context.scene
+    dia = {}
+    for p in _pins(scene):
+        d = _pin_data(p)
+        if d.get("drive"):
+            dia[(d["drive"].get("obj"), d["drive"].get("rid"))] = bool(d.get("dia"))
+    changed, bad = [], {}
+    for k in range(rounds):
+        again = False
+        for obj in scene.objects:
+            if not sko.is_sketch(obj):
+                continue
+            sk = reading(obj)["sk"]
+            if sk is None or not any("expr" in r for r in sk.relations):
+                continue
+            for rel in [r for r in sk.relations if "expr" in r and "value" in r]:
+                key = (obj.name, rel["id"])
+                try:
+                    v = _typed(context, rel["t"], dia.get(key, False), "=" + rel["expr"])
+                    old = sko.value(obj, rel["id"])
+                    if abs(v - old) <= 1e-9 * max(1.0, abs(v)):
+                        bad.pop(key, None)
+                        continue
+                    if k == rounds - 1:
+                        raise ValueError("it follows itself")
+                    rep = sko.set_value(obj, rel["id"], v)
+                    if not rep["solved"] or rel["id"] in rep["unsolved"] or rel["id"] in rep["conflicting"]:
+                        sko.set_value(obj, rel["id"], old)
+                        raise ValueError(f"no solution with {rel['expr']}")
+                    bad.pop(key, None)
+                    changed.append(key)
+                    again = True
+                except (ValueError, SketchError, SyntaxError, NameError, TypeError, ZeroDivisionError) as exc:
+                    bad[key] = str(exc) or "no value"
+        if not again:
+            break
+    EXPR_BAD.clear()
+    EXPR_BAD.update(bad)
+    if changed:
+        _redraw()
+    return changed
 
 
 def pin_colour(d):
@@ -724,6 +847,8 @@ def pin_colour(d):
     rep = reading(dr[0])["rep"]
     if rep is not None and (dr[1]["id"] in rep["conflicting"] or dr[1]["id"] in rep["unsolved"]):
         return COL_BAD
+    if "expr" in dr[1]:
+        return COL_WARN if (dr[0].name, dr[1]["id"]) in EXPR_BAD else COL_EXPR
     return COL_DRIVE
 
 
@@ -741,7 +866,8 @@ class NPROTO_OT_sketch_dim_value(bpy.types.Operator):
         k, p = annotate.pin_by_id(context.scene, self.pin)
         if p is None:
             return {'CANCELLED'}
-        self.value = dim_text(context, p)
+        expr = expression_of(_pin_data(p))
+        self.value = "=" + expr if expr else dim_text(context, p)
         return context.window_manager.invoke_props_dialog(self, width=220)
 
     def execute(self, context):
@@ -822,6 +948,7 @@ class NPROTO_OT_sketch_solve(bpy.types.Operator):
                 return {'CANCELLED'}
             prune(context.scene)
             rep = sko.solve(obj)
+            refresh(context)                            # dimensions that follow a variable or a measurement
         except SketchError as exc:
             self.report({'WARNING'}, str(exc))
             return {'CANCELLED'}
@@ -933,10 +1060,18 @@ def draw_view(ctx):
     one with its origin and axes, and the Sketch tool's hover and picks."""
     import gpu
     from . import draw
-    if getattr(ctx, "mode", 'OBJECT') != 'OBJECT':
-        return
     sp = ctx.space_data
     if sp is None or not getattr(sp.overlay, "show_overlays", True):
+        return
+    ed = editing(ctx)
+    if ed is not None:                                  # Edit Mode: its origin and axes (the curve is Blender's to draw)
+        e = reading(ed)
+        if e["sk"] is not None:
+            M, L = sko.matrix(ed), _axis_len(e)
+            draw._draw_lines(_world(M, [(-L, 0), (L, 0)]), COL_X, 1.5)
+            draw._draw_lines(_world(M, [(0, -L), (0, L)]), COL_Y, 1.5)
+        return
+    if getattr(ctx, "mode", 'OBJECT') != 'OBJECT':
         return
     cur = current(ctx)
     objs = [o for o in ctx.selected_objects if sko.is_sketch(o)]
@@ -1061,7 +1196,7 @@ def draw_px(ctx, region, rv3d, box):
     from mathutils import Vector
     rp = region.as_pointer()
     GLYPHS.pop(rp, None)
-    obj = current(ctx)
+    obj = current(ctx) or editing(ctx)
     sp = ctx.space_data
     if obj is None or sp is None or not getattr(sp.overlay, "show_overlays", True):
         return
@@ -1117,6 +1252,12 @@ def header(layout, context):
     """The freedoms still open, in the 3D view's header (a click starts the Sketch tool)."""
     obj = current(context)
     if obj is None:
+        obj = editing(context)
+        if obj is not None:                             # Edit Mode: the state only
+            text, icon, alert = status(obj)
+            row = layout.row(align=True)
+            row.alert = alert
+            row.label(text=text, icon=icon)
         return
     text, icon, alert = status(obj)
     row = layout.row(align=True)
@@ -1422,6 +1563,7 @@ value (Ctrl-click: driving / reference)"""
         if d is None:
             return
         if d["moved"]:
+            refresh(context)                            # dimensions that follow what the drag changed
             bpy.ops.ed.undo_push(message="Drag Sketch")
             return
         if d["what"] in _tool["picks"]:
@@ -1535,6 +1677,18 @@ class VIEW3D_PT_nproto_sketch(bpy.types.Panel):
         from . import annotate
         lay = self.layout
         obj = current(context)
+        ed = editing(context)
+        if ed is not None:
+            text, icon, alert = status(ed)
+            row = lay.row()
+            row.alert = alert
+            row.label(text=text, icon=icon)
+            lay.prop(ed.data, "nproto_sketch_live")
+            if not reading(ed)["step"]:
+                col = lay.column(align=True)
+                col.label(text="Points were added or removed:")
+                col.label(text="Constrain (Object Mode) reads it again")
+            return
         lay.operator("nproto.sketch_constrain", text="Constrain", icon='CON_KINEMATIC', depress=obj is not None)
         if obj is None:
             col = lay.column(align=True)
@@ -1550,6 +1704,7 @@ class VIEW3D_PT_nproto_sketch(bpy.types.Panel):
             lay.label(text="Curves were edited: Constrain reads them again")
             return
         lay.prop(obj.data, "nproto_sketch_auto")
+        lay.prop(obj.data, "nproto_sketch_live")
         col = lay.column(align=True)
         col.operator("nproto.sketch_edit", text="Relations / Drag", icon='RESTRICT_SELECT_OFF')
         col.operator("nproto.draw_line", text="Draw Line", icon='IPO_LINEAR')
@@ -1571,7 +1726,11 @@ class VIEW3D_PT_nproto_sketch(bpy.types.Panel):
                              icon='DRIVER' if driving else 'DRIVER_DISTANCE').pin = d.get("id", "")
                 sub = row.row(align=True)
                 sub.enabled = driving
-                sub.operator("nproto.sketch_dim_value", text=f"{p.label}   {annotate.pin_text(context, p)[0]}").pin = d.get("id", "")
+                expr = expression_of(d)
+                bad = EXPR_BAD.get((obj.name, (d.get("drive") or {}).get("rid")))
+                sub.alert = bool(bad)
+                sub.operator("nproto.sketch_dim_value", text=f"{p.label}   {annotate.pin_text(context, p)[0]}"
+                             + (f"   = {expr}" if expr else "") + (f"   ({bad})" if bad else "")).pin = d.get("id", "")
         if rep is not None and rep["problems"] and sk is not None:
             box = lay.box()
             box.label(text="To remove", icon='ERROR')
@@ -1594,8 +1753,19 @@ def register():
         description="Keep the relations the drawing tools' snaps make in this sketch (end on end, on a curve, "
                     "midpoint, horizontal, vertical, perpendicular, tangent, parallel); off: only the ends you "
                     "join stay joined")
+    bpy.types.Curve.nproto_sketch_live = bpy.props.BoolProperty(
+        name="Solve While Editing", default=True,
+        description="In Edit Mode the sketch follows the points you move: its relations and dimensions hold "
+                    "while you drag (G, the gizmo, typed values). Off: points move freely, and the sketch "
+                    "follows them at the next sketch action")
+    if _on_depsgraph not in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph)
 
 
 def unregister():
+    if _on_depsgraph in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph)
+    if hasattr(bpy.types.Curve, "nproto_sketch_live"):
+        del bpy.types.Curve.nproto_sketch_live
     if hasattr(bpy.types.Curve, "nproto_sketch_auto"):
         del bpy.types.Curve.nproto_sketch_auto
