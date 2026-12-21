@@ -446,9 +446,20 @@ def _row(rim, p, n, r, top=None):
 
 def _skinned(sm, ext, nodes, between, r, tol):
     """(surface, nodes) through the sections nodes [(key, row)]; between(key a, key b) -> (key, row) is
-    added halfway wherever the surface misses that section."""
+    added halfway wherever the surface misses that section. A section whose angle to the ball's normal
+    halving its gap did not halve is left as it is (the angle has a floor there: more sections only cost
+    time); if the skin then cannot be finished, every section is held to the tolerance (a joined Loft
+    Rails band: its strip ends keep needing sections, and the rounds run out first)."""
+    known = {}                                 # (gap -> the section halfway: shared by both tries)
+    try:
+        return _skin(sm, ext, list(nodes), between, r, tol, known, True)
+    except NoFit:
+        return _skin(sm, ext, list(nodes), between, r, tol, known, False)
+
+
+def _skin(sm, ext, nodes, between, r, tol, known, stall):
     import secfillet
-    known, was = {}, {}                        # (gap -> the section halfway; gap -> its angle before it was halved)
+    was = {}                                   # (gap -> its angle before it was halved)
     for _round in range(20):
         try:
             S = secfillet.skin(ext, None, [x[1][0] for x in nodes], 2, False)
@@ -469,7 +480,7 @@ def _skinned(sm, ext, nodes, between, r, tol):
             off, turn = _miss(sm, S, *known[key][1], r, tol, at=at(k))
             if max(off, turn) <= 1.0:
                 continue
-            if off <= 0.2:
+            if stall and off <= 0.2:
                 if turn > 0.5 * was.get(key, 1e300):
                     continue                   # on the surface, and halving the gap did not turn it: at a mitre's
                 new = id(known[key][1])        # edge, where the ball's path all but stands still, nothing does
