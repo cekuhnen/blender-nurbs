@@ -676,6 +676,161 @@ def free_form():
     rep = s.solve()
     check("... 4: past half a turn (a sweep of 4 radians), not flipped", rep["ok"] and abs(s.sweep(arc) - 4.0) < 1e-9, s.sweep(arc))
 
+
+def on_free_form():
+    """A point on a free-form curve, a curve's length and its radius at a point."""
+    # the basis: partition of unity, derivatives against differences, a rational arc stays a circle
+    worst = 0.0
+    for n, order, cyc, endp, bez, w in ((6, 4, False, True, False, None), (7, 4, False, True, True, None),
+                                        (5, 3, True, False, False, None), (8, 4, True, False, False, None),
+                                        (6, 4, False, False, False, None), (5, 3, False, True, True, [1, .7, 1, .7, 1]),
+                                        (4, 6, False, True, False, None)):
+        b = ss.Basis(n, order, cyc, endp, bez, w)
+        for t in np.linspace(b.t0 + 1e-3, b.t1 - 1e-3, 23):
+            if float(np.abs(b.U - t).min()) < 1e-3:
+                continue                                # (not across a knot: derivatives may jump there)
+            R0, R1, R2 = b.rows(t, 2)
+            h = 1e-5
+            Rp, Rm = b.rows(t + h, 1), b.rows(t - h, 1)
+            worst = max(worst, abs(R0.sum() - 1.0), float(np.abs((Rp[0] - Rm[0]) / (2 * h) - R1).max()) / (1 + abs(R1).max()),
+                        float(np.abs((Rp[1] - Rm[1]) / (2 * h) - R2).max()) / (1 + abs(R2).max()))
+    check("the curve basis: sums to 1, derivatives match differences (open, Bezier, closed, rational, degree 5)", worst < 1e-6, worst)
+    w45 = math.sqrt(0.5)
+    b = ss.Basis(3, 3, False, True, True, [1, w45, 1])
+    A = np.array([(1, 0), (1, 1), (0, 1)], float)
+    rad = [float(np.linalg.norm(b.rows(t)[0] @ A)) for t in np.linspace(0, 1, 9)]
+    g, D = b.gauss()
+    k = [abs(float(np.cross(*[r @ A for r in b.rows(t, 2)[1:]])) / np.linalg.norm(b.rows(t, 2)[1] @ A) ** 3) for t in (0.0, 0.3, 1.0)]
+    check("a rational quarter arc through the basis: on the unit circle, length pi/2, curvature 1",
+          close(rad, 1.0, 1e-12) and abs(float(g @ np.linalg.norm(D @ A, axis=1)) - PI / 2) < 1e-9 and close(k, 1.0, 1e-9),
+          (max(abs(np.array(rad) - 1)), float(g @ np.linalg.norm(D @ A, axis=1)) - PI / 2, k))
+
+    # the rows against differences
+    worst = {}
+    for trial in range(12):
+        for d in (2, 3):
+            if d == 2:
+                pl, P = Plane(), np.array([(0, 0), (1, 1.5), (2.5, -0.5), (4, 1), (5, 0.2)], float) + 0.2 * rng.normal(size=(5, 2))
+                q = np.array([2.2, 1.4]) + 0.3 * rng.normal(size=2)
+            else:
+                fr, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+                pl = Plane(fr[:, 0], fr[:, 1])
+                uv = np.array([(0, 0), (1, 1.5), (2.5, -0.5), (4, 1), (5, 0.2)], float) + 0.2 * rng.normal(size=(5, 2))
+                P = np.outer(uv[:, 0], fr[:, 0]) + np.outer(uv[:, 1], fr[:, 1])
+                q = 2.2 * fr[:, 0] + 1.4 * fr[:, 1]
+            z = np.concatenate([P.ravel(), q])
+            cv = np.arange(5 * d).reshape(5, d)
+            ip = np.arange(5 * d, 6 * d)
+            b = ss.Basis(5, 4)
+            g, D = b.gauss()
+            _, r1, r2 = b.rows(1.3, 2)
+            rows = {"on curve": ss.row_on_spline(pl, ip, cv, b), "length": ss.row_spline_len(cv, g, D, 5.0),
+                    "radius": ss.row_spline_radius(pl, cv, r1, r2, 1.0, 0.8)}
+            for name, row in rows.items():
+                scale = max(1.0, float(np.abs(row[1](z)[1]).max()))
+                key = ("3D " if d == 3 else "") + name
+                worst[key] = max(worst.get(key, 0.0), fd_error(row, z) / scale)
+    bad = {k_: v for k_, v in worst.items() if v > 1e-6}
+    check("on a curve, a curve's length, its radius at a point: gradients match differences (2D and 3D)", not bad,
+          f"worst {max(worst.values()):.1e} {bad}")
+
+    def curve():
+        s = Sketch()
+        c = s.spline([(0, 0), (1, 2), (3, 2.5), (5, 1), (6, -1)], order=4)
+        return s, c
+    s, c = curve()
+    p = s.point(2.0, 0.5)
+    r_on = s.add("on", p, c)
+    rep = s.solve()
+    u = s.nearest_u(c, s.pos(p))
+    check("a point put on a free-form curve: it lands on it, 11 freedoms (10 CV coordinates + 1 along the curve)",
+          rep["ok"] and float(np.linalg.norm(s.curve_at(c, u) - s.pos(p))) < 1e-10 and rep["dof"] == 11, (rep["dof"], s.pos(p)))
+    for q_ in s.curves[c]["p"]:
+        s.add("fix", q_)
+    Q0 = pos(s, *s.curves[c]["p"])
+    rep = s.drag({p: (4.5, 3.0)})
+    u = s.nearest_u(c, s.pos(p))
+    check("... the curve fixed and the point dragged: it slides along the curve (1 freedom)",
+          rep["dof"] == 1 and float(np.linalg.norm(s.curve_at(c, u) - s.pos(p))) < 1e-10 and s.pos(p)[0] > 3.5
+          and close(pos(s, *s.curves[c]["p"]), Q0), (rep["dof"], s.pos(p)))
+    rep = s.drag({p: (9.0, -6.0)})
+    e_, t_ = s.curve_at(c, s.basis(c).t1, 1)
+    w_ = s.pos(p) - e_
+    check("... dragged past the end: it stays on the curve's straight run-on",
+          abs(float(t_[0] * w_[1] - t_[1] * w_[0])) / np.linalg.norm(t_) < 1e-9 and float(w_ @ t_) > 0.0, s.pos(p))
+    try:
+        s.add("on", s.curves[c]["p"][2], c)
+        own = ""
+    except ss.SketchError as exc:
+        own = str(exc)
+    check("a curve's own CV can't be put on it", "own" in own, own)
+    s2 = Sketch.from_dict(json.loads(json.dumps(s.to_dict())))
+    check("the record round-trips with the point on the curve", s2.check()["dof"] == 1 and s2.relation(r_on)["on"] == [p, c])
+
+    # its length drives
+    s, c = curve()
+    L0 = s.spline_length(c)
+    num = float(np.linalg.norm(np.diff(np.array([s.curve_at(c, t) for t in np.linspace(0, 2, 4001)]), axis=0), axis=1).sum())
+    d = s.add("length", c, value=L0)
+    check("a free-form curve's length: the quadrature matches a fine polyline, and holds as a dimension (9 freedoms)",
+          abs(L0 - num) < 1e-6 * L0 and s.solve()["dof"] == 9 and abs(s.measure(d) - L0) < 1e-12, (L0, num))
+    s.set_value(d, 1.25 * L0)
+    rep = s.solve()
+    check("... driven to 1.25 times: the curve is that long", rep["ok"] and abs(s.spline_length(c) - 1.25 * L0) < 1e-9, s.spline_length(c))
+    s, c = curve()
+    s.set_mode(c, "scalable")
+    s.add("fix", s.curves[c]["p"][0])
+    d = s.add("length", c, value=2.0 * L0)
+    rep = s.solve()
+    Q = pos(s, *s.curves[c]["p"])
+    ang = math.atan2(*(Q[-1] - Q[0])[::-1]) - math.atan2(-1, 6)
+    check("a Scalable curve with its start fixed and its length doubled: the same shape twice the size (1 freedom: the turn)",
+          rep["ok"] and rep["dof"] == 1 and abs(np.linalg.norm(Q[-1] - Q[0]) - 2 * math.hypot(6, 1)) < 1e-8, (rep["dof"], Q))
+    s, c = curve()
+    s.set_mode(c, "rigid")
+    d = s.add("length", c, value=L0)
+    rep = s.solve()
+    check("a Rigid curve's length is its own: the dimension is redundant, and another value conflicts",
+          d in rep["redundant"] and rep["ok"], rep["problems"])
+    s.set_value(d, 1.3 * L0)
+    rep = s.solve()
+    check("...", not rep["ok"] and (d in rep["conflicting"] or d in rep["unsolved"]), rep["problems"])
+
+    # its radius at a point drives
+    s, c = curve()
+    u = 0.8
+    k0 = s.curvature(c, u)
+    C_, D1, D2 = s.curve_at(c, u, 2)
+    h = 1e-4
+    a_, b_, c_ = s.curve_at(c, u - h), s.curve_at(c, u), s.curve_at(c, u + h)
+    tri = 2.0 * float(np.cross(b_ - a_, c_ - b_)) / (np.linalg.norm(b_ - a_) * np.linalg.norm(c_ - b_) * np.linalg.norm(c_ - a_))
+    d = s.add("radius", c, value=1.0 / abs(k0), u=u)
+    check("a free-form curve's radius at a parameter: matches the circle through three near points, and holds as a dimension",
+          abs(tri - k0) < 1e-5 * abs(k0) and s.solve()["dof"] == 9 and abs(s.measure(d) - 1.0 / abs(k0)) < 1e-9, (k0, tri))
+    s.set_value(d, 5.0)
+    rep = s.solve()
+    check("... driven to 5: the curve bends with radius 5 there, the same way",
+          rep["ok"] and abs(abs(s.curvature(c, u)) - 0.2) < 1e-9 and s.curvature(c, u) * k0 > 0, s.curvature(c, u))
+    ln = Sketch()
+    c2 = ln.spline([(0, 0), (1, 0), (2, 0), (3, 0)], order=4)
+    try:
+        ln.add("radius", c2, value=2.0, u=0.5)
+        flat = ""
+    except ss.SketchError as exc:
+        flat = str(exc)
+    check("a straight stretch has no radius to hold", "straight" in flat, flat)
+    cy = Sketch()
+    c3 = cy.spline([(2, 0), (2, 2), (0, 2), (-2, 2), (-2, 0), (-2, -2), (0, -2), (2, -2)], order=4, cyclic=True, endpoint=False)
+    p3 = cy.point(3.0, 0.5)
+    cy.add("on", p3, c3)
+    rep = cy.solve()
+    u3 = cy.nearest_u(c3, cy.pos(p3))
+    check("a point on a closed curve, and the closed curve's length",
+          rep["ok"] and float(np.linalg.norm(cy.curve_at(c3, u3) - cy.pos(p3))) < 1e-10 and 11.0 < cy.spline_length(c3) < 16.0,
+          (cy.pos(p3), cy.spline_length(c3)))
+
+
+on_free_form()
 free_form()
 
 # --- the core on 3D points: the same rectangle on a tilted plane ------------------------------------

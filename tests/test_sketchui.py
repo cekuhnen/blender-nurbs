@@ -730,6 +730,234 @@ check("the Ellipse tool with a sketch current: the ellipse is drawn into it (a c
       r == {'FINISHED'} and len(bpy.data.objects) == 1 and len(sk.curves) == n_cv + 1 and len(new) == 1
       and su.reading(K)["rep"]["ok"], (r, len(bpy.data.objects), [c["t"] for c in sk.curves.values()]))
 
+# --- on a free-form curve: a point on it, its length and its radius at a point drive ---------------------------------------
+worst = 0.0
+for n, order, cyc, endp, bz, wts in ((6, 4, False, True, False, None), (7, 4, False, True, True, None), (5, 3, True, False, False, None),
+                                     (8, 4, True, False, False, None), (6, 4, False, False, False, None), (9, 6, False, True, False, None),
+                                     (5, 3, False, True, True, [1, 0.7, 1, 0.7, 1]), (7, 4, True, False, False, [1, 2, 1, 0.5, 1, 1, 3])):
+    P = np.cumsum(rngf.uniform(0.3, 1.5, size=(n, 2)) * rngf.choice([1.0, -0.6], size=(n, 2)), axis=0)
+    deg, Q, W, U = geom.blender_nurbs_to_clamped([(q[0], q[1], 0.0) for q in P], wts or [1.0] * n, order, cyc, endp, bz)
+    b = ssm.Basis(n, order, cyc, endp, bz, wts)
+    for f in np.linspace(0.0, 1.0, 17):
+        mine = b.rows(b.t0 + f * (b.t1 - b.t0))[0] @ P
+        worst = max(worst, float(np.abs(mine - geom.eval_bspline(Q, W, U, deg, float(f))[:2]).max()))
+check("the solver's curve basis draws the curve Blender draws (open, Bezier, closed, without Endpoint, weights, degree 5)",
+      worst < 1e-9, f"worst {worst:.1e}")
+
+wipe()
+FC = curve_obj([spec([(0, 0, 0), (1, 2, 0), (3, 2.5, 0), (5, 1, 0), (6, -1, 0)], order=4, endpoint=True)], "fc", loc=(1, 2, 3), rot=(0.4, 0.2, 0.9))
+skp = Sketch()
+cp = skp.spline([(0, 0), (1, 2), (3, 2.5), (5, 1), (6, -1)], order=4)
+mid_uv = skp.curve_at(cp, 0.9)
+LNf = curve_obj([spec([(*mid_uv, 0.0), (mid_uv[0] + 1.0, mid_uv[1] + 3.0, 0.0)], order=2, endpoint=True)], "lnf", loc=(1, 2, 3), rot=(0.4, 0.2, 0.9))
+select(FC, LNf)
+bpy.ops.nproto.sketch_constrain()
+F = ctx.view_layer.objects.active
+sk = sko.load(F)
+fcv = next(cid for cid, c in sk.curves.items() if c["t"] == "spline")
+fln = next(cid for cid, c in sk.curves.items() if c["t"] == "line")
+on_rel = [r for r in sk.relations if r["t"] == "on"]
+foot = next(p_ for p_ in sk.curves[fln]["p"] if close(sk.pos(p_), mid_uv, 1e-6))
+check("a line starting on a free-form curve: read as its end On the curve", len(on_rel) == 1 and on_rel[0]["on"] == [foot, fcv],
+      (kinds(F), on_rel))
+for q in sk.curves[fcv]["p"]:
+    su.relate(F, "fix", [("point", q)])
+rep = sko.drag(F, {foot: sko.to_world(F, (4.6, 2.4))})
+sk = sko.load(F)
+u_f = sk.nearest_u(fcv, sk.pos(foot))
+check("... dragged: the end slides along the curve", rep["ok"] and float(np.linalg.norm(sk.curve_at(fcv, u_f) - sk.pos(foot))) < 1e-9
+      and sk.pos(foot)[0] > 3.5, sk.pos(foot))
+su.remove_relation(F, on_rel[0]["id"])
+sko.drag(F, {foot: sko.to_world(F, (3.0, 4.0))})
+check("Coincident picked on a point and a free-form curve means On Curve; not for the curve's own CV",
+      su.relations_for(sko.load(F), "coincident", [("point", foot), ("curve", fcv)]) == [("on", [foot, fcv])]
+      and "coincident" in su.applicable(sko.load(F), [("curve", fcv), ("point", foot)])
+      and su.relations_for(sko.load(F), "coincident", [("point", sko.load(F).curves[fcv]["p"][2]), ("curve", fcv)]) == [])
+rep, made = su.relate(F, "coincident", [("point", foot), ("curve", fcv)])
+sk = sko.load(F)
+u_f = sk.nearest_u(fcv, sk.pos(foot))
+check("... applied: the point drops onto the curve", rep["ok"] and float(np.linalg.norm(sk.curve_at(fcv, u_f) - sk.pos(foot))) < 1e-9, sk.pos(foot))
+
+wipe()
+FC = curve_obj([spec([(0, 0, 0), (1, 2, 0), (3, 2.5, 0), (5, 1, 0), (6, -1, 0)], order=4, endpoint=True)], "fc", loc=(1, 2, 3), rot=(0.4, 0.2, 0.9))
+select(FC)
+bpy.ops.nproto.sketch_constrain()
+sk = sko.load(FC)
+fcv = next(iter(sk.curves))
+L0 = sk.spline_length(fcv)
+at_uv = sk.curve_at(fcv, 0.9)
+DLf = an.add(ctx.scene, {"kind": "length", "a": pn.element_ref(("S", FC.name, "S0"), at=sko.to_world(FC, at_uv)), "lead": [0.5, 0.5, 0.0]})
+howLf = su.adopt(ctx, DLf)
+check("a Length dimension on a free-form curve drives; it reads the curve's length",
+      howLf == "driving" and abs(an.evaluate_pin(DLf)["value"] - L0) < 1e-5 * L0, (howLf, an.evaluate_pin(DLf)["value"], L0))
+su.relate(FC, "fix", [("point", sk.curves[fcv]["p"][0])])
+rep = su.set_dim(ctx, DLf, "10")
+sk = sko.load(FC)
+check("typed 10: the curve is 10 long (the dimension and the curve object agree), its start where it was fixed",
+      rep["ok"] and abs(sk.spline_length(fcv) - 10.0) < 1e-8 and abs(an.evaluate_pin(DLf)["value"] - 10.0) < 1e-4
+      and close(sk.pos(sk.curves[fcv]["p"][0]), (0, 0)), (sk.spline_length(fcv), an.evaluate_pin(DLf)["value"]))
+u_r = 1.1
+k_r = sk.curvature(fcv, u_r)
+DRf = an.add(ctx.scene, {"kind": "radius", "a": pn.element_ref(("S", FC.name, "S0"), at=sko.to_world(FC, sk.curve_at(fcv, u_r))),
+                         "lead": [0.6, 0.6, 0.0]})
+DLf = pin(DLf.label) if DLf.label else DLf
+DLf = next(p_ for p_ in ctx.scene.nproto_pins if pn._data(p_).get("kind") == "length")
+howRf = su.adopt(ctx, DRf)
+dr = pn._data(DRf)
+rel_r = sko.load(FC).relation(su.drive_of(dr)[1]["id"]) if howRf == "driving" else {}
+check("a Radius dimension on a free-form curve drives the radius of curvature at the point it was put on",
+      howRf == "driving" and abs(rel_r.get("u", 9) - u_r) < 1e-6 and abs(dr["a"].get("u", 9) - u_r) < 1e-6
+      and abs(an.evaluate_pin(DRf)["value"] - 1.0 / abs(k_r)) < 1e-4 / abs(k_r), (howRf, rel_r, an.evaluate_pin(DRf)["value"], 1.0 / abs(k_r)))
+rep = su.set_dim(ctx, DRf, "3")
+sk = sko.load(FC)
+check("typed 3: the curve bends with radius 3 there (the same way), still 10 long, and the dimension reads 3 at that point",
+      rep["ok"] and abs(1.0 / abs(sk.curvature(fcv, u_r)) - 3.0) < 1e-8 and sk.curvature(fcv, u_r) * k_r > 0
+      and abs(sk.spline_length(fcv) - 10.0) < 1e-8 and abs(an.evaluate_pin(DRf)["value"] - 3.0) < 1e-3
+      and close(an.anchor(pn._data(DRf)["a"])[0], sko.to_world(FC, sk.curve_at(fcv, u_r)), 1e-7),
+      (1.0 / abs(sk.curvature(fcv, u_r)), sk.spline_length(fcv), an.evaluate_pin(DRf)["value"]))
+check("... 8 freedoms left of 10: both dimensions take one", su.status(FC)[0] == "6 DOF", su.status(FC))
+STf = curve_obj([spec([(0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0)], order=4, endpoint=True)], "straight", loc=(0, 9, 0))
+select(STf)
+bpy.ops.nproto.sketch_constrain()
+DRs = an.add(ctx.scene, {"kind": "length", "a": pn.element_ref(("S", STf.name, "S0"), at=sko.to_world(STf, (1.5, 0.0))), "lead": [0.5, 0.5, 0.0]})
+check("a Length on a straight free-form curve drives too", su.adopt(ctx, DRs) == "driving")
+
+# --- one segment of a polyline or chain: Angle between two, Length of one --------------------------------------------------
+from blender_nurbs import measure as ms, measurepair as mpair
+
+
+class Tool(ms.TargetMixin):
+    """The Annotate tool's picking, without its modal loop."""
+    _take, _obj_of = an.NPROTO_OT_annotate._take, an.NPROTO_OT_annotate._obj_of
+
+    def __init__(self, kind, seg=None):
+        self.kind, self._picks, self._els, self._curves, self._datum, self._seg, self.said = kind, [], {}, {}, None, seg, []
+
+    def report(self, how, text):
+        self.said.append(text)
+
+    def fix_plane(self, context, P):
+        pass
+
+    def click(self, obj, uv, ref="S0"):
+        return self._take(ctx, ("L", ("L", obj.name, ref), np.asarray(sko.to_world(obj, uv), float)))
+
+
+wipe()
+Z = curve_obj([spec([(0, 0, 0), (4, 0, 0), (4, 3, 0)], order=2, endpoint=True)], "zed", loc=(2, 1, 0.5), rot=(0.3, 0.1, 0.7))
+kz = features.input_curve(Z, "S0")
+pe1, pe2 = mpair.piece_el(Z, "S0", sko.to_world(Z, (1.0, 0.0))), mpair.piece_el(Z, "S0", sko.to_world(Z, (4.0, 2.0)))
+smooth = curve_obj([spec([(0, 0, 0), (1, 2, 0), (3, 2, 0), (4, 0, 0), (6, 1, 0)], order=4, endpoint=True)], "smooth", loc=(0, 20, 0))
+check("a polyline is read in pieces (its segments: 4 and 3 long); a smooth curve is one piece",
+      len(mpair.piece_ranges(kz)) == 2 and pe1["type"] == pe2["type"] == "line" and abs(pe1["length"] - 4.0) < 1e-6
+      and abs(pe2["length"] - 3.0) < 1e-6 and (pe1["piece"], pe2["piece"]) == (0, 1)
+      and mpair.piece_el(smooth, "S0", sko.to_world(smooth, (2, 2))) is None, (pe1["length"], pe2["length"]))
+t = Tool("ANGLE")
+first, again = t.click(Z, (1.0, 0.0)), t.click(Z, (3.0, 0.0))
+done = t.click(Z, (4.0, 2.0))
+check("Angle: a click on a segment of a polyline takes that segment; the same one twice is refused; a second one completes it",
+      first is False and again is False and done is True and len(t._picks) == 2 and all(r.get("seg") for r, _, _ in t._picks)
+      and any("different" in x for x in t.said), (first, again, done, t.said))
+DZ = an.add(ctx.scene, {"kind": "angle", "a": t._picks[0][0], "b": t._picks[1][0], "sides": [-1.0, 1.0], "off": 1.0})
+ev = an.evaluate_pin(DZ)
+check("... the Angle between the two segments of one polyline reads 90 degrees", ev is not None and abs(ev["value"] - 90.0) < 1e-4,
+      ev and ev["value"])
+Z.data.splines[0].points[2].co = (4.0 + 3.0 * math.sin(math.radians(30)), 3.0 * math.cos(math.radians(30)), 0.0, 1.0)
+Z.data.update_tag()
+ctx.view_layer.update()
+ev = an.evaluate_pin(DZ)
+check("... the polyline's end moved: it reads 120", ev is not None and abs(ev["value"] - 120.0) < 1e-4, ev and ev["value"])
+t = Tool("ANGLE")
+t.click(smooth, (2.0, 1.5))
+check("Angle on a curved curve is still refused", not t._picks and any("straight" in x for x in t.said), t.said)
+ref, why = an.anchor_ref(pn._data(DZ), "a", ("L", ("L", Z.name, "S0"), np.asarray(sko.to_world(Z, (4.5, 1.0)), float)),
+                         mpair.spline_el(Z, "S0"), None)
+check("an Angle's anchor dragged onto another segment takes it", ref is not None and ref.get("seg") and why is None, (ref, why))
+t = Tool("LENGTH")
+t.click(Z, (1.0, 0.0))
+DW = an.add(ctx.scene, {"kind": "length", "a": t._picks[0][0], "lead": [0.3, -0.5, 0.0]})
+t = Tool("LENGTH", seg=True)
+t.click(Z, (1.0, 0.0))
+DS = an.add(ctx.scene, {"kind": "length", "a": t._picks[0][0], "lead": [0.3, -0.5, 0.0]})
+DW = next(p_ for p_ in ctx.scene.nproto_pins if pn._data(p_).get("kind") == "length" and not pn._data(p_)["a"].get("seg"))
+check("Length on a plain polyline: the whole curve (7); with S, the segment under the mouse (4)",
+      abs(an.evaluate_pin(DW)["value"] - 7.0) < 1e-5 and abs(an.evaluate_pin(DS)["value"] - 4.0) < 1e-5
+      and an.one_piece(("L", ("L", Z.name, "S0"), None)) is False, (an.evaluate_pin(DW)["value"], an.evaluate_pin(DS)["value"]))
+t = Tool("LINEAR")
+done = t.click(Z, (1.0, 0.0))
+check("Linear: a click on a segment of a polyline takes its two ends",
+      done is True and close([P for _, P, _ in t._picks], [sko.to_world(Z, (0, 0)), sko.to_world(Z, (4, 0))], 1e-5),
+      [P for _, P, _ in t._picks])
+
+# ... in a sketch: they drive
+wipe()
+V = curve_obj([spec([(0, 0, 0), (3, 0, 0), (5, 2, 0), (5, 5, 0)], order=2, endpoint=True)], "vee", loc=(1, 0, 2), rot=(0.2, 0.5, 0.3))
+select(V)
+bpy.ops.nproto.sketch_constrain()
+sk = sko.load(V)
+check("a polyline of three segments constrained: one spline, three lines", len(V.data.splines) == 1
+      and sorted(c["t"] for c in sk.curves.values()) == ["line"] * 3, (len(V.data.splines), kinds(V)))
+line_at = lambda uv: next(cid for cid, c in sko.load(V).curves.items()
+                          if float(np.linalg.norm(su._nearest_on(sko.load(V), cid, np.asarray(uv, float)) - uv)) < 1e-6)
+t = Tool("ANGLE")
+t.click(V, (1.5, 0.0))
+t.click(V, (4.0, 1.0))
+DV = an.add(ctx.scene, {"kind": "angle", "a": t._picks[0][0], "b": t._picks[1][0], "sides": [-1.0, 1.0], "off": 0.8})
+howV = su.adopt(ctx, DV)
+dv = pn._data(DV)
+rel_v = sko.load(V).relation(su.drive_of(dv)[1]["id"]) if howV == "driving" else {}
+check("an Angle picked on two segments of one polyline of a sketch drives (135 degrees between them)",
+      howV == "driving" and rel_v.get("t") == "angle" and sorted(rel_v["on"]) == sorted([line_at((1.5, 0.0)), line_at((4.0, 1.0))])
+      and abs(an.evaluate_pin(DV)["value"] - 135.0) < 1e-6, (howV, rel_v, an.evaluate_pin(DV)["value"]))
+rep = su.set_dim(ctx, DV, "120")
+sk = sko.load(V)
+la, lb = (sk.curves[c]["p"] for c in rel_v["on"])
+da, db = sk.pos(la[0]) - sk.pos(la[1]), sk.pos(lb[1]) - sk.pos(lb[0])
+got = math.degrees(math.acos(float(da @ db) / float(np.linalg.norm(da) * np.linalg.norm(db))))
+check("typed 120: the two segments stand 120 degrees apart, and the dimension reads it",
+      rep["ok"] and abs(got - 120.0) < 1e-8 and abs(an.evaluate_pin(DV)["value"] - 120.0) < 1e-6, (got, an.evaluate_pin(DV)["value"]))
+sk = sko.load(V)
+end_c = max(sk.curves, key=lambda cid: sk.pos(sk.curves[cid]["p"][1])[1] + sk.pos(sk.curves[cid]["p"][0])[1])
+seg_len = lambda cid: float(np.linalg.norm(sko.load(V).pos(sko.load(V).curves[cid]["p"][1]) - sko.load(V).pos(sko.load(V).curves[cid]["p"][0])))
+L_end = seg_len(end_c)
+t = Tool("LENGTH")
+t.click(V, 0.5 * (sk.pos(sk.curves[end_c]["p"][0]) + sk.pos(sk.curves[end_c]["p"][1])))
+seg_ref = t._picks[0][0]
+DLs = an.add(ctx.scene, {"kind": "length", "a": seg_ref, "lead": [0.5, 0.0, 0.0]})
+howS = su.adopt(ctx, DLs)
+check("Length clicked on a sketch's chain takes the one segment under the mouse, and drives it",
+      seg_ref.get("seg") and howS == "driving" and abs(an.evaluate_pin(DLs)["value"] - L_end) < 1e-6
+      and sko.load(V).relation(su.drive_of(pn._data(DLs))[1]["id"])["on"] == [end_c], (howS, an.evaluate_pin(DLs)["value"]))
+rid_s = su.drive_of(pn._data(DLs))[1]["id"]
+seg_c = sko.load(V).relation(rid_s)["on"][0]
+rep = su.set_dim(ctx, DLs, "4.5")
+sk = sko.load(V)
+check("typed 4.5: that segment is 4.5 long, the dimension reads it, the angle between the other two still 120",
+      rep["ok"] and abs(seg_len(seg_c) - 4.5) < 1e-9 and abs(an.evaluate_pin(DLs)["value"] - 4.5) < 1e-6
+      and abs(an.evaluate_pin(next(p_ for p_ in ctx.scene.nproto_pins if pn._data(p_).get("kind") == "angle"))["value"] - 120.0) < 1e-5,
+      (seg_len(seg_c), an.evaluate_pin(DLs)["value"]))
+t = Tool("LENGTH", seg=False)
+t.click(V, 0.5 * (sk.pos(sk.curves[end_c]["p"][0]) + sk.pos(sk.curves[end_c]["p"][1])))
+DLw = an.add(ctx.scene, {"kind": "length", "a": t._picks[0][0], "lead": [0.5, -0.5, 0.0]})
+howW = su.adopt(ctx, DLw)
+check("Length of the whole chain (S off) stays a reference, and says how to get one segment",
+      howW.startswith("a reference") and "segment" in howW, howW)
+SLo = curve_obj([slot_spec()], "slot2", loc=(0, 30, 0))
+select(SLo)
+bpy.ops.nproto.sketch_constrain()
+sk = sko.load(SLo)
+arc_c = next(cid for cid, c in sk.curves.items() if c["t"] == "arc" and sk.pos(c["c"])[0] > 2.0)
+t = Tool("LENGTH")
+t.click(SLo, (5.0, 1.0))
+DLa = an.add(ctx.scene, {"kind": "length", "a": t._picks[0][0], "lead": [0.5, 0.0, 0.0]})
+howA2 = su.adopt(ctx, DLa)
+check("Length on an arc of a chain (a slot's end) drives that arc's length (pi)",
+      howA2 == "driving" and sko.load(SLo).relation(su.drive_of(pn._data(DLa))[1]["id"])["on"] == [arc_c]
+      and abs(an.evaluate_pin(DLa)["value"] - math.pi) < 1e-9, (howA2, an.evaluate_pin(DLa)["value"]))
+rep = su.set_dim(ctx, DLa, "1.5*pi")
+sk = sko.load(SLo)
+check("typed 1.5 pi: the slot's end has radius 1.5", rep["ok"] and abs(sk.curves[arc_c]["r"] - 1.5) < 1e-7, sk.curves[arc_c]["r"])
+
 # --- variables, and dimensions that follow an expression ---------------------------------------------------------------
 from blender_nurbs import variables as va
 wipe()
@@ -959,7 +1187,11 @@ for ref, kind in ((pn.element_ref(("S", T_.name, "S0")), "circle"), (pn.element_
         errs.append("")
     except SketchError as exc:
         errs.append(str(exc))
-check("a tilted circle, a line seen end on, and the sketch's own line are refused, with the reason", all(errs), errs)
+e_up = next((e for e in sko.load(L1).refs if e["ref"].get("obj") == U_.name), None)
+check("a tilted circle as a circle and the sketch's own line are refused, with the reason; a line seen end on becomes its pierce point",
+      errs[0] and errs[2] and not errs[1] and e_up is not None and e_up["t"] == "pierce"
+      and close(sko.load(L1).pos(e_up["p"][0]), (3, 9)), (errs, e_up))
+sko.remove_reference(L1, e_up["id"])
 r_back = sko.add_reference(R, pn.element_ref(("S", L1.name, "S0")), "line")      # plate refers to bar: fine
 try:
     sko.add_reference(L1, pn.point_ref((0.0, 0.0, 0.0), R), "point")
@@ -1015,8 +1247,282 @@ check("the reference removed: its circle, its point and the relation on it go",
       len(gone) == 1 and len(sk.relations) == n_rel - 1 and e_ci["c"] not in sk.curves and e_ci["p"][0] not in sk.points
       and su.status(L1)[0] == "3 DOF", (gone, su.status(L1)))
 got, why = su.reference_of(("L", ("L", P_.name, "S0"), np.zeros(3)), {"type": "line"}, None)
-check("the Reference tool reads a straight line as a line, a free curve not at all",
-      got is not None and got[1] == "line" and su.reference_of(("L", ("L", P_.name, "S0"), np.zeros(3)), {"type": "curve"}, None)[0] is None)
+check("the Reference tool reads a straight line as a line, a free curve as a curve",
+      got is not None and got[1] == "line"
+      and su.reference_of(("L", ("L", P_.name, "S0"), np.zeros(3)), {"type": "curve"}, None)[0][1] == "curve")
+
+# --- free curves and faces as references ---------------------------------------------------------------------------------
+wipe()
+S1 = curve_obj([spec([(0, -2, 0), (2, -1, 0)], order=2, endpoint=True)], "s1", loc=(0.5, 0.2, -1.0), rot=(0, 0, 0.3))
+select(S1)
+bpy.ops.nproto.sketch_constrain()
+Fr = curve_obj([spec([(0, 0, 0), (1, 2, 0.5), (3, 2.5, 1.0), (5, 1, 0.2), (6, -1, 0)], order=4, endpoint=True)], "free",
+               loc=(0.3, 1.0, 2.0), rot=(0.2, -0.1, 0.5))
+ctx.view_layer.update()
+
+
+def off_curve(host, cid, other, ref="S0", n=25):
+    """How far the sketch curve cid lies from the curve of another object dropped onto the sketch's plane."""
+    from blender_nurbs import linesolve, store
+    c = linesolve.kernel_curve(features.input_curve(other, ref), store._k()[0])
+    Mi = np.linalg.inv(sko.matrix(host))
+    skh = sko.load(host)
+    worst = 0.0
+    for t in np.linspace(c.t0, c.t1, n):
+        q = (Mi[:3, :3] @ c.at(t)[1] + Mi[:3, 3])[:2]
+        worst = max(worst, float(np.linalg.norm(skh.curve_at(cid, skh.nearest_u(cid, q)) - q)))
+    return worst
+
+
+r_fc = sko.add_reference(S1, pn.element_ref(("S", Fr.name, "S0")), "curve")
+sk = sko.load(S1)
+e_fc = next(e for e in sk.refs if e["id"] == r_fc)
+cfc = sk.curves[e_fc["c"]]
+check("a free curve of another object (tilted, off the plane) as a reference: its drop onto the sketch, exactly (its Bezier CVs, held)",
+      e_fc["t"] == "curve" and cfc.get("cons") and cfc["order"] == 4 and cfc["bezier"] and len(cfc["p"]) == 7
+      and all(p in sk.held for p in cfc["p"]) and off_curve(S1, e_fc["c"], Fr) < 1e-9
+      and su.status(S1)[0] == "4 DOF" and len(S1.data.splines) == 1, (cfc, off_curve(S1, e_fc["c"], Fr), su.status(S1)))
+bar1 = next(c for c in sk.curves if not sk.curves[c].get("cons"))
+tip = sk.curves[bar1]["p"][1]
+rep, made = su.relate(S1, "coincident", [("point", tip), ("curve", e_fc["c"])])
+sk = sko.load(S1)
+sko.drag(S1, {tip: sko.to_world(S1, sk.curve_at(e_fc["c"], 0.8) + np.array([0.05, 0.1]))})      # (past its ends a curve runs on straight)
+sk = sko.load(S1)
+on_it = lambda: float(np.linalg.norm(sko.load(S1).curve_at(e_fc["c"], sko.load(S1).nearest_u(e_fc["c"], sko.load(S1).pos(tip)))
+                                     - sko.load(S1).pos(tip)))
+check("the line's end put On the reference curve: it lands on it (3 freedoms left)",
+      rep["ok"] and sk.relation(made[0])["t"] == "on" and on_it() < 1e-9 and su.status(S1)[0] == "3 DOF", (on_it(), su.status(S1)))
+before = sko.load(S1).pos(tip).copy()
+Fr.location.y += 0.7
+Fr.rotation_euler.z += 0.2
+ctx.view_layer.update()
+check("the curve's object moved and turned: the reference is its drop again, and the line's end is still on it",
+      off_curve(S1, e_fc["c"], Fr) < 1e-9 and on_it() < 1e-9 and float(np.linalg.norm(sko.load(S1).pos(tip) - before)) > 0.05,
+      (off_curve(S1, e_fc["c"], Fr), on_it()))
+Fr.data.splines[0].points[2].co = (3.0, 3.5, 1.0, 1.0)
+Fr.data.update_tag()
+ctx.view_layer.update()
+check("a CV of the curve moved: the reference follows the new shape", off_curve(S1, e_fc["c"], Fr) < 1e-9 and on_it() < 1e-9,
+      (off_curve(S1, e_fc["c"], Fr), on_it()))
+ends0 = [sko.load(S1).curves[e_fc["c"]]["p"][0], sko.load(S1).curves[e_fc["c"]]["p"][-1]]
+Fr.data.splines[0].points.add(1)
+Fr.data.splines[0].points[5].co = (7.0, -2.0, 0.0, 1.0)
+Fr.data.update_tag()
+ctx.view_layer.update()
+sk = sko.load(S1)
+cfc = sk.curves[e_fc["c"]]
+check("a point added to the curve (3 spans now): the reference has 10 CVs, its end points keep their ids, the line's end still on it",
+      len(cfc["p"]) == 10 and [cfc["p"][0], cfc["p"][-1]] == ends0 and all(p in sk.held for p in cfc["p"])
+      and off_curve(S1, e_fc["c"], Fr) < 1e-9 and on_it() < 1e-9 and su.reading(S1)["rep"]["ok"], (len(cfc["p"]), on_it()))
+# a sketch curve leaves the reference curve's end with G2
+G2c = curve_obj([spec([(0, 0, 0), (1, 0.5, 0), (2, 0.2, 0), (3, 1, 0)], order=4, endpoint=True)], "g2c", loc=(0.5, 0.2, -1.0), rot=(0, 0, 0.3))
+select(S1, G2c)
+ctx.view_layer.objects.active = S1
+bpy.ops.nproto.sketch_constrain()
+sk = sko.load(S1)
+mine = next(c for c, v in sk.curves.items() if v["t"] == "spline" and not v.get("cons"))
+su.relate(S1, "coincident", [("point", sk.curves[mine]["p"][0]), ("point", sk.curves[e_fc["c"]]["p"][-1])])
+rep, made = su.relate(S1, "curvature", [("curve", mine), ("curve", e_fc["c"])])
+sk = sko.load(S1)
+tm, km = sk.end_bend(mine, 0)
+tr_, kr = sk.end_bend(e_fc["c"], 1)
+check("a sketch curve joined to the reference curve's end with Curvature: it leaves along it with the same bend (G2 with the drop)",
+      rep["ok"] and abs(float(tm[0] * tr_[1] - tm[1] * tr_[0])) < 1e-9 and abs(abs(km) - abs(kr)) < 1e-8
+      and abs(kr) > 1e-3, (tm, tr_, km, kr))
+check("... the reference curve's inner CVs are no points to pick or show; its ends are",
+      set(su._curve_colours(su.reading(S1))[1]) & set(sk.curves[e_fc["c"]]["p"]) == set(ends0))
+# a tilted circle: an ellipse here
+Tc = curve_obj([exact_circle_spec(1.0)], "tilted", loc=(8, 0, 0), rot=(math.radians(60), 0, 0))
+ctx.view_layer.update()
+got, why = su.reference_of(("L", ("L", Tc.name, "S0"), np.zeros(3)), mpair.spline_el(Tc, "S0"), None, None, S1)
+r_el = su.add_reference(ctx, S1, *got)
+sk = sko.load(S1)
+e_el = next(e for e in sk.refs if e["id"] == r_el)
+check("a circle tilted against the sketch is a curve here (the ellipse it drops to), a parallel one a circle",
+      got[1] == "curve" and e_el["t"] == "curve" and off_curve(S1, e_el["c"], Tc) < 1e-9
+      and su.reference_of(("L", ("L", Tc.name, "S0"), np.zeros(3)), {"type": "circle", "n": sko.matrix(S1)[:3, 2]}, None, None, S1)[0][1]
+      == "circle", (got, off_curve(S1, e_el["c"], Tc)))
+gone = sko.remove_reference(S1, r_fc)
+sk = sko.load(S1)
+check("the curve reference removed: its curve, its CVs and the relations on it go (On, Coincident, Curvature)",
+      len(gone) == 3 and e_fc["c"] not in sk.curves and not (set(cfc["p"]) & set(sk.points)), (gone, len(sk.points)))
+
+# a face: its outline
+wipe()
+Bs = curve_obj([rect_spec(4, 2)], "base")
+bpy.ops.nproto.extrude(inputs=json.dumps([[Bs.name, "S0"]]), distance=1.0, direction="Z", body="NEW")
+Box = ctx.active_object
+ctx.view_layer.update()
+from blender_nurbs import store as st
+faces = st.get_brep(Box).faces()
+Mb = sko.matrix(Box)
+fmid = lambda f: Mb[:3, :3] @ np.asarray(f.centroid(), float) + Mb[:3, 3]
+f_front = next(i for i, f in enumerate(faces) if abs(fmid(f)[1]) < 1e-6)             # the y = 0 wall
+f_back = next(i for i, f in enumerate(faces) if abs(fmid(f)[1] - 2.0) < 1e-6)        # the y = 2 wall
+Sx = curve_obj([spec([(0.5, 0.2, 0), (1.5, 0.6, 0)], order=2, endpoint=True)], "sx", loc=(0, -3, 0), rot=(math.radians(90), 0, 0))
+select(Sx)
+bpy.ops.nproto.sketch_constrain()
+ids = su.add_reference(ctx, Sx, pn.element_ref(("F", Box.name, f_front), at=fmid(faces[f_front])), "face")
+sk = sko.load(Sx)
+es = [e for e in sk.refs if e["id"] in ids]
+segs = sorted(tuple(sorted(tuple(np.round(sk.pos(p), 6)) for p in e["p"])) for e in es)
+check("a face as a reference: its outline, a held line for each of its 4 edges (a wall seen face on: a 4 x 1 rectangle), one group",
+      len(ids) == 4 and all(e["t"] == "line" for e in es) and len({e.get("g") for e in es}) == 1 and es[0].get("g")
+      and segs == sorted([((0.0, 0.0), (4.0, 0.0)), ((0.0, 1.0), (4.0, 1.0)), ((0.0, 0.0), (0.0, 1.0)), ((4.0, 0.0), (4.0, 1.0))])
+      and su.status(Sx)[0] == "4 DOF", (segs, su.status(Sx)))
+check("... the same face again adds nothing", su.add_reference(ctx, Sx, pn.element_ref(("F", Box.name, f_front), at=fmid(faces[f_front])), "face") == ids
+      and len(sko.load(Sx).refs) == 4)
+Sz = curve_obj([spec([(0.5, 0.2, 0), (1.5, 0.6, 0)], order=2, endpoint=True)], "sz", loc=(0, 0, -1))
+select(Sz)
+bpy.ops.nproto.sketch_constrain()
+ids_z = su.add_reference(ctx, Sz, pn.element_ref(("F", Box.name, f_back), at=fmid(faces[f_back])), "face")
+sk = sko.load(Sz)
+ez = [e for e in sk.refs if e["id"] in ids_z]
+check("a wall seen edge on: its top and bottom edge fall onto one line (one reference), its upright edges are left out",
+      len(ids_z) == 1 and ez[0]["t"] == "line" and close(sorted(tuple(np.round(sk.pos(p), 6)) for p in ez[0]["p"]), [(0, 2), (4, 2)]),
+      [(e["t"], [tuple(sk.pos(p)) for p in e["p"]]) for e in ez])
+Cy = curve_obj([exact_circle_spec(1.5)], "disc", loc=(10, 0, 0))
+bpy.ops.nproto.extrude(inputs=json.dumps([[Cy.name, "S0"]]), distance=2.0, direction="Z", body="NEW")
+Cyl = ctx.active_object
+ctx.view_layer.update()
+ids_c = su.add_reference(ctx, Sz, pn.element_ref(("F", Cyl.name, 0), at=(11.5, 0.0, 1.0)), "face")
+sk = sko.load(Sz)
+ec = [e for e in sk.refs if e["id"] in ids_c]
+check("a cylinder's wall seen from its end: one held circle (both rims fall onto it; the seam is seen end on)",
+      [e["t"] for e in ec] == ["circle"] and abs(sk.curves[ec[0]["c"]]["r"] - 1.5) < 1e-6 and close(sk.pos(ec[0]["p"][0]), (10, 0), 1e-6),
+      [(e["t"], [tuple(sk.pos(p)) for p in e["p"]]) for e in ec])
+got, why = su.reference_of(("F", ("F", Box.name, f_front), fmid(faces[f_front])), None, None, None, Sx)
+check("the Reference tool reads a face as a face", got is not None and got[1] == "face" and got[0]["t"] == "F", (got, why))
+
+# --- relations in 3D: where other geometry meets the sketch's plane -------------------------------------------------------
+# a pierce point: a profile's end on a rail
+Rail = curve_obj([spec([(1, 1, -3), (1.5, 2, -1), (1.0, 3, 1), (2, 3, 3)], order=4, endpoint=True)], "rail")
+ctx.view_layer.update()
+from blender_nurbs import linesolve
+crail = linesolve.kernel_curve(features.input_curve(Rail, "S0"), st._k()[0])
+r_pc = sko.add_reference(Sz, pn.element_ref(("S", Rail.name, "S0"), at=(1.4, 2.0, -1.0)), "pierce")
+sk = sko.load(Sz)
+e_pc = next(e for e in sk.refs if e["id"] == r_pc)
+Wpc = np.asarray(sko.to_world(Sz, sk.pos(e_pc["p"][0])), float)
+on_rail = lambda W: float(np.linalg.norm(crail.at(linesolve.nearest_t(crail, W))[1] - W))
+check("a pierce point: where a rail curve goes through the sketch's plane (on the plane and on the rail, in 3D)",
+      e_pc["t"] == "pierce" and e_pc["p"][0] in sk.held and abs(Wpc[2] + 1.0) < 1e-9 and on_rail(Wpc) < 1e-7
+      and "Pierce" in [g[1] for g in su.glyph_sites(sk)], (Wpc, on_rail(Wpc)))
+barz = next(c for c in sk.curves if not sk.curves[c].get("cons"))
+su.relate(Sz, "coincident", [("point", sk.curves[barz]["p"][0]), ("point", e_pc["p"][0])])
+Sz.location.z = 0.5
+ctx.view_layer.update()
+sko.solve(Sz)
+sk = sko.load(Sz)
+Wend = np.asarray(sko.to_world(Sz, sk.pos(sk.curves[barz]["p"][0])), float)
+check("the profile's end Coincident with it, and the sketch's plane moved up: the end is where the rail goes through the plane now",
+      abs(Wend[2] - 0.5) < 1e-9 and on_rail(Wend) < 1e-7 and float(np.linalg.norm(Wend - Wpc)) > 0.5, (Wend, on_rail(Wend)))
+Rail.location.x += 2.0
+ctx.view_layer.update()
+crail = linesolve.kernel_curve(features.input_curve(Rail, "S0"), st._k()[0])
+Wend2 = np.asarray(sko.to_world(Sz, sko.load(Sz).pos(sko.load(Sz).curves[barz]["p"][0])), float)
+check("the rail moved: the profile's end follows it", on_rail(Wend2) < 1e-7 and abs(Wend2[0] - Wend[0] - 2.0) < 1e-7, (Wend2, on_rail(Wend2)))
+Far = curve_obj([spec([(0, 0, 5), (1, 0, 6), (2, 0, 9)], order=3, endpoint=True)], "far")
+ctx.view_layer.update()
+try:
+    sko.add_reference(Sz, pn.element_ref(("S", Far.name, "S0")), "pierce")
+    miss = ""
+except SketchError as exc:
+    miss = str(exc)
+check("a curve that does not reach the plane has no pierce point", "through" in miss, miss)
+Ring = curve_obj([exact_circle_spec(2.0)], "ring", loc=(20, 0, 0.5), rot=(math.radians(90), 0, 0))       # crosses the plane twice
+ctx.view_layer.update()
+r_a = sko.add_reference(Sz, pn.element_ref(("S", Ring.name, "S0"), at=(22.0, 0.0, 0.5)), "pierce")
+r_b = sko.add_reference(Sz, pn.element_ref(("S", Ring.name, "S0"), at=(18.0, 0.0, 0.5)), "pierce")
+sk = sko.load(Sz)
+xa, xb = (float(sk.pos(next(e for e in sk.refs if e["id"] == r)["p"][0])[0]) for r in (r_a, r_b))
+check("a curve that goes through twice: the place nearest the click (both can be references)",
+      r_a != r_b and abs(xa - 22.0) < 1e-6 and abs(xb - 18.0) < 1e-6, (xa, xb))
+
+# a plane's trace
+r_tr = sko.add_reference(Sz, pn.element_ref(("F", Box.name, f_back), at=fmid(faces[f_back])), "trace")
+sk = sko.load(Sz)
+e_tr = next(e for e in sk.refs if e["id"] == r_tr)
+check("a flat face's trace: the line its plane cuts the sketch in, as long as the face is wide (y = 2, x 0 to 4)",
+      e_tr["t"] == "trace" and close(sorted(tuple(np.round(sk.pos(p), 6)) for p in e_tr["p"]), [(0, 2), (4, 2)], 1e-6)
+      and sk.curves[e_tr["c"]].get("cons"), [tuple(sk.pos(p)) for p in e_tr["p"]])
+try:
+    sko.add_reference(Sx, pn.element_ref(("F", Box.name, f_front), at=fmid(faces[f_front])), "trace")
+    par = ""
+except SketchError as exc:
+    par = str(exc)
+check("a plane parallel to the sketch has no trace", "parallel" in par, par)
+
+# two sketches on two planes: G1 and G2 between their curves, in 3D
+wipe()
+A = curve_obj([spec([(-3, 2, 0), (-2, 1.5, 0), (-1, 1.2, 0), (0, 0.4, 0)], order=4, endpoint=True)], "skA")
+select(A)
+bpy.ops.nproto.sketch_constrain()
+B = curve_obj([spec([(0.3, 0.5, 0), (1, 1.0, 0), (2, 0.8, 0), (3, 2, 0)], order=4, endpoint=True)], "skB", rot=(math.radians(60), 0, 0))
+select(B)
+bpy.ops.nproto.sketch_constrain()
+ctx.view_layer.update()
+gotA, _ = su.reference_of(("L", ("L", B.name, "S0"), np.zeros(3)), None, None, "trace", A)
+rA = su.add_reference(ctx, A, *gotA)
+ska = sko.load(A)
+eA = next(e for e in ska.refs if e["id"] == rA)
+ca = next(c for c in ska.curves if not ska.curves[c].get("cons"))
+check("the trace of another sketch's plane (60 degrees about X): the X axis, held; it follows that sketch's transform only",
+      gotA == ({"t": "obj", "obj": B.name}, "trace") and all(abs(ska.pos(p)[1]) < 1e-9 for p in eA["p"]) and eA.get("span")
+      and sko.ref_objects(A) == set() and su.referenced(A) == {B.name}, ([tuple(ska.pos(p)) for p in eA["p"]], eA))
+su.relate(A, "coincident", [("point", ska.curves[ca]["p"][-1]), ("curve", eA["c"])])
+repA, _ = su.relate(A, "tangent", [("curve", ca), ("curve", eA["c"])])
+# B: the end of A's curve where it meets B's plane, B's curve from there, tangent to the trace of A's plane
+rP = su.add_reference(ctx, B, pn.element_ref(("S", A.name, "S0"), at=sko.to_world(A, sko.load(A).pos(sko.load(A).curves[ca]["p"][-1]))), "pierce")
+gotB, _ = su.reference_of(("L", ("L", A.name, "S0"), np.zeros(3)), None, None, "trace", B)
+rB = su.add_reference(ctx, B, *gotB)
+skb = sko.load(B)
+eP, eB = (next(e for e in skb.refs if e["id"] == r) for r in (rP, rB))
+cb = next(c for c in skb.curves if not skb.curves[c].get("cons"))
+su.relate(B, "coincident", [("point", skb.curves[cb]["p"][0]), ("point", eP["p"][0])])
+repB, _ = su.relate(B, "tangent", [("curve", cb), ("curve", eB["c"])])
+
+
+def joint3d():
+    """(gap, sine of the angle between the two tangents, the two end curvatures) of A's end and B's start, in the world."""
+    sa, sb = sko.load(A), sko.load(B)
+    Ma, Mb_ = sko.matrix(A), sko.matrix(B)
+    ua, ub = sa.basis(ca).t1, sb.basis(cb).t0
+    Pa, Ta = sa.curve_at(ca, ua, 1)
+    Pb, Tb = sb.curve_at(cb, ub, 1)
+    Wa, Wb = Ma[:3, :2] @ Pa + Ma[:3, 3], Mb_[:3, :2] @ Pb + Mb_[:3, 3]
+    Da, Db = Ma[:3, :2] @ Ta, Mb_[:3, :2] @ Tb
+    Da, Db = Da / np.linalg.norm(Da), Db / np.linalg.norm(Db)
+    return float(np.linalg.norm(Wa - Wb)), float(np.linalg.norm(np.cross(Da, Db))), float(Da @ Db), sa.curvature(ca, ua), sb.curvature(cb, ub)
+
+
+gap, sine, cosine, ka, kb = joint3d()
+check("two curves on two planes, each Tangent to the other plane's trace where they meet: joined and G1 in 3D",
+      repA["ok"] and repB["ok"] and gap < 1e-6 and sine < 1e-9 and cosine > 0.0, (gap, sine, cosine))
+check("... each sketch may refer to the other this way (a trace follows a transform, a pierce point a curve): no circle",
+      len(sko.load(A).refs) == 1 and len(sko.load(B).refs) == 2)
+endA = sko.load(A).curves[ca]["p"][-1]
+sko.drag(A, {endA: sko.to_world(A, (1.2, 0.0))})
+ctx.view_layer.update()
+gap, sine, cosine, ka, kb = joint3d()
+check("A's end dragged along the trace: B's curve follows it, still joined and G1 in 3D",
+      abs(sko.load(A).pos(endA)[0] - 1.2) < 1e-9 and gap < 1e-6 and sine < 1e-9, (sko.load(A).pos(endA), gap, sine))
+su.relate(A, "curvature", [("curve", ca), ("curve", eA["c"])])
+ctx.view_layer.update()
+su.relate(B, "curvature", [("curve", cb), ("curve", eB["c"])])
+gap, sine, cosine, ka, kb = joint3d()
+check("Curvature with the trace in both: no bend at the joint on either side (G2 in 3D)",
+      gap < 1e-6 and sine < 1e-9 and abs(ka) < 1e-9 and abs(kb) < 1e-9, (gap, sine, ka, kb))
+B.rotation_euler.x = math.radians(35)
+ctx.view_layer.update()
+gap, sine, cosine, ka, kb = joint3d()
+check("B's plane turned to 35 degrees: both sketches follow, still joined, G1 and G2", gap < 1e-6 and sine < 1e-9 and abs(ka) < 1e-9
+      and abs(kb) < 1e-9, (gap, sine, ka, kb))
+B.rotation_euler.x = 0.0
+ctx.view_layer.update()
+sko.solve(A)
+check("B's plane turned into A's: the trace is gone (marked stale), the sketch stays as it was",
+      next(e for e in sko.load(A).refs if e["id"] == rA).get("stale") and "Trace ?" in [g[1] for g in su.glyph_sites(sko.load(A))])
 
 # --- history: a body built from the sketch follows a dimension ------------------------------------------------
 wipe()

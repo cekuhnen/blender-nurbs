@@ -597,24 +597,134 @@ thing is gone.
   (transform or geometry).
 - **Moving the sketch itself solves nothing** (decision 1). Its references
   are dropped anew at the next solve.
-- A circle must be parallel to the plane and a line not seen end on; a
-  reference on the sketch itself, or on an object that depends on the sketch
-  (its history, or another sketch's references), is refused: the handler
-  would chase its own tail.
+- A reference on the sketch itself, or on an object that depends on the
+  sketch (its history, or another sketch's references), is refused: the
+  handler would chase its own tail. (Milestone 4 adds free curves, faces,
+  pierce points and traces; a tilted circle is a curve there, a line seen
+  end on its pierce point.)
 - A Linear dimension from the current sketch to a point of another object
   makes that point a reference (`sketchui.attach`).
 
 A circle's centre comes from the Measure pipeline's fit and is good to about
 1e-9 of its size, not to the last bit.
 
+## Milestone 4: on a free-form curve, segments, curve and face references, 3D
+
+### A free-form curve as a matrix
+
+A spline's weights and knots are constants, so its point at a parameter is
+linear in its CVs: `C(t) = R(t) @ P`, and so is every derivative.
+`sketchsolve.Basis` holds that for any Blender layout (open, closed, with or
+without Endpoint, Bezier knots, weights; `_all_knots` is `geom.blender_knots`
+again, checked against the curve Blender draws). Three rows follow, each
+with an exact gradient:
+
+| Relation | Row |
+|---|---|
+| on: point on a free-form curve | `n . (Q - C(t*)) = 0`, `t*` the nearest parameter, `n` the curve's normal there |
+| length of a free-form curve | `sum g_k |C'(t_k)| - L = 0` (8 Gauss points a span) |
+| radius of curvature at a parameter `u` | `s k(u) R - 1 = 0`, `k = cross(C', C'') / |C'|^3` |
+
+- **On a curve.** `t*` moves with the unknowns, but at the nearest point
+  `(Q - C) . C' = 0`, so the derivative through `t*` drops out and the
+  gradient is just `n` for the point and `-R_i(t*) n` for CV `i`. The
+  nearest parameter is found from 8 samples a span and a Newton step kept in
+  that bracket. Past an open curve's end the curve runs on straight, as a
+  line does past its ends. Coincident (**C**) on a point and a free-form
+  curve means this, and a drawn or constrained end lying on a curve keeps
+  it.
+- **Length.** A Rigid curve's length is its own: the dimension is redundant
+  there. On a Scalable curve it sets the size (one freedom of its four).
+- **Radius.** Held at the parameter the dimension was put on (`"u"` in the
+  relation and in the pin's anchor, so the leader stays at that place on
+  the curve), with the side the curve bends to kept (`"sign"`). The row is
+  `k R = 1`, not `1/k = R`, so a curve passing through straight on its way
+  has no pole to cross. A straight stretch has no radius to hold.
+
+### One segment of a polyline or chain
+
+`measurepair.piece_ranges` cuts a kernel curve where it may kink: at inner
+knots of full multiplicity, which is a polyline's corners and the joints of
+a chain of lines and arcs. A curve reference with `"seg"` means the one
+piece at its point (`measurepin.resolve`), so:
+
+- **Angle** takes a click on a straight segment of a polyline or chain like
+  a straight edge (two segments of one polyline work; the same one twice is
+  refused).
+- **Linear / Aligned** take a segment's two ends from one click.
+- **Length** measures the whole curve as before, or with **S** the segment
+  under the mouse. On a constrained sketch it takes the one line or arc by
+  default: there every curve is its own.
+
+On a sketch such an anchor is tied to the sketch's own curve (`"sk"`), and
+`sketchui.live_el` builds its element from the sketch (an arc of more than
+a quarter turn is several kernel pieces but one sketch curve). The Angle
+then drives the two lines and the Length the one line or arc.
+
+### Free curves and faces as references
+
+- **A free curve** (kind `curve`): the orthogonal drop of a NURBS curve is
+  the NURBS curve of its dropped CVs, with the same weights and knots. The
+  reference is a `spline` of the curve's Bezier pieces (`"cons"`, all CVs
+  held), so it is exact, not a fit. When the curve gets more or fewer
+  spans, its end points keep their ids (relations on the ends survive). A
+  point can be put On it, and a sketch curve joined to its end can be
+  Tangent or have Curvature with it; its inner CVs are not shown or picked.
+  A circle tilted against the sketch is such a curve (an ellipse).
+- **A face**: a reference on each edge of its outline, as the sketch sees
+  it (line, circle, curve), in one group (`"g"`). Edges seen end on are
+  left out, and edges that drop onto one already there are not doubled (a
+  wall seen edge on is one line; a cylinder seen from its end one circle).
+
+### Relations in 3D (2b)
+
+Decision 1 stands: each sketch is solved alone in its own plane, and other
+geometry enters as constants read at solve time. What was missing is other
+geometry that is not *projected* but *met* in space. Two reference kinds do
+that:
+
+- **Pierce** (kind `pierce`, **P** in the Reference tool): the point where
+  another object's curve or edge goes through the sketch's plane (of
+  several, the one nearest the click). A sketch point Coincident with it is
+  on that curve in 3D: a profile's end on a rail, wherever the rail and the
+  profile's plane go. A line seen end on, clicked without P, becomes its
+  pierce point.
+- **Trace** (kind `trace`, **T**): the line in which another plane cuts the
+  sketch's plane: a flat face, another sketch, or a flat curve's plane.
+
+Why the trace is the whole of G1 and G2 across planes: a curve in plane A
+has its tangent in A, one in plane B in B. Where they meet (on the trace,
+the only points the planes share) they are G1 in 3D only if the tangents
+are parallel, so both lie along A ∩ B: each curve is Tangent to the trace.
+For G2 the curvature vectors must agree too; each lies in its own plane
+square to the trace, and two different planes share no such direction, so
+both are zero: each curve has Curvature with the trace (no bend). So the
+existing Tangent / Curvature relations, put on a trace line in each sketch,
+are exact 3D G1 / G2 with no new solver rows. A reference line that a
+reference point lies on (a pierce point on a trace) counts as "the end is
+on it" for those relations.
+
+**Two sketches may refer to each other this way.** A trace of another
+sketch's plane (`{"t": "obj"}`) depends on that object's transform only,
+not on its curves, and keeps the stretch it had when made, so it is left
+out of the circle check: A holds B's trace, B holds A's trace and a pierce
+point on A's curve, and when A's curve moves B follows and nothing comes
+back.
+
+A pierce point on another sketch's curve is good to single precision (about
+1e-7 of the size): it is read from Blender's curve, which holds floats. A
+curve end that stops on the plane counts as going through it to that
+tolerance.
+
 ### Not built
 
-- 3D relations between curves on different planes (2b).
-- Dimensions on free-form curves (a length, a curvature at a point).
-- An Angle between two segments of one polyline through Phase 1's edge
-  picks (three points work); Length on one segment of a chain.
-- Free curves and faces as references (only points, straight lines and
-  circles).
+- A joint solve of several sketches at once (a dimension in one moving the
+  other and back). The order above (traces by transform, pierce points by
+  geometry) covers profiles on rails and continuity across planes; a true
+  two-way hold between two sketches' curves would need one system for both.
+- Tangent to a free-form curve in its middle (only On there; G1 / G2 are at
+  ends).
+- A pierce point of a surface, and a sketch point on a face's silhouette.
 - Expressions do not re-evaluate on every scene change (see above).
 - The fixed colour is near-black as the proposal says; on Blender's dark
   theme it is low in contrast and may want a theme-aware colour.

@@ -415,6 +415,47 @@ def gui():
                 check("a click on the mark removes the reference (the point the dimension referred to stays one)",
                       [e["t"] for e in sk_().refs] in ([], ["point"]) and len(sk_().curves) == 4, sk_().refs)
             key('ESC'); yield 0.3
+        # --- Reference modes: P a pierce point, T a plane's trace ----------------------------------------------------------
+        def poly(name, pts, loc=(0, 0, 0), rot=(0, 0, 0)):
+            cu_ = bpy.data.curves.new(name, 'CURVE')
+            cu_.dimensions = '3D'
+            s_ = cu_.splines.new('POLY')
+            s_.points.add(len(pts) - 1)
+            for q_, P_ in zip(s_.points, pts):
+                q_.co = (*P_, 1.0)
+            o_ = bpy.data.objects.new(name, cu_)
+            ctx.collection.objects.link(o_)
+            o_.location, o_.rotation_euler = loc, rot
+            return o_
+        rail = poly("rail", [(9.0, 1.0, -2.0), (10.0, 3.0, 2.0)])
+        wall = poly("wall", [(0, 0, 0), (3, 0, 0), (3, 2, 0)], loc=(6.0, 5.5, 0.0), rot=(1.5707963267948966, 0, 0))
+        yield 0.4
+        n0 = len(sk_().refs)
+        with over():
+            bpy.ops.nproto.sketch_reference('INVOKE_DEFAULT')
+        yield 0.3
+        move(wpx((9.25, 1.5, -1.0))); yield 0.3
+        key('P'); yield 0.3
+        shot("5e_reference_pierce")
+        click(); yield 0.4
+        key('P'); yield 0.2
+        key('T'); yield 0.3
+        move(wpx((7.5, 5.5, 0.0))); yield 0.4
+        shot("5f_reference_trace")
+        click(); yield 0.4
+        key('ESC'); yield 0.3
+        new = sk_().refs[n0:]
+        pc = next((e for e in new if e["t"] == "pierce"), None)
+        tr = next((e for e in new if e["t"] == "trace"), None)
+        check("Reference with P: a click on a curve that goes through the sketch's plane gives its pierce point (9.5, 2)",
+              pc is not None and np.allclose(sk_().pos(pc["p"][0]), (9.5, 2.0), atol=1e-6), [(e["t"], e["ref"]) for e in new])
+        check("Reference with T: a click on a curve standing in another plane gives that plane's trace (y = 5.5)",
+              tr is not None and tr["ref"] == {"t": "obj", "obj": "wall"}
+              and all(abs(sk_().pos(q_)[1] - 5.5) < 1e-6 for q_ in tr["p"]), [(e["t"], e["ref"]) for e in new])
+        for e in new:
+            sko.remove_reference(S, e["id"])
+        bpy.data.objects.remove(rail)
+        bpy.data.objects.remove(wall)
         bpy.data.objects.remove(post)
         yield 0.3
 

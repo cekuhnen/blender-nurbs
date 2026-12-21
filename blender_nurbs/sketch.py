@@ -289,19 +289,203 @@ def solve(obj):
 # References: other objects' geometry in the sketch
 # --------------------------------------------------------------------------
 #
-# A reference is a point, a straight edge or line, or a circle of another
-# object, dropped onto the sketch's plane and held there: relations and
-# dimensions can use it like the sketch's own geometry, the solver never
-# moves it, and it is not part of the sketch's curves. Its place is read from
-# the other object whenever the sketch is solved (fresh()), and the sketch is
-# solved again when that object changes (sketchui's handler).
+# A reference is a point, a straight edge or line, a circle or a free curve
+# of another object, dropped onto the sketch's plane and held there:
+# relations and dimensions can use it like the sketch's own geometry, the
+# solver never moves it, and it is not part of the sketch's curves. Its place
+# is read from the other object whenever the sketch is solved (fresh()), and
+# the sketch is solved again when that object changes (sketchui's handler).
+#
+# Two kinds are not projections but where the other geometry meets the
+# sketch's plane in space -- the relations between curves on different
+# planes:
+#   pierce  the point where another object's curve goes through the plane
+#           (a profile's end Coincident with it sits on that rail in 3D)
+#   trace   the line in which another plane (a flat face, another sketch, a
+#           flat curve) cuts this one. Two curves on two planes that meet on
+#           it are G1 in 3D exactly when each is Tangent to it there, and G2
+#           when each has Curvature with it (no bend): the only direction
+#           the two planes share is the trace's.
 
-def _ref_now(obj, ref, kind):
+REF_KINDS = ("point", "line", "circle", "curve", "pierce", "trace")
+
+
+def _own_plane(other):
+    """Is the object's geometry given by its own XY plane alone (another
+    constrained sketch, or a curve drawn flat in its own frame)? Its trace
+    then follows its transform only."""
+    if other is None or other.type != 'CURVE':
+        return False
+    if is_sketch(other):
+        return True
+    z = [abs(p.co[2]) for sp in other.data.splines for p in sp.points] + \
+        [abs(v[2]) for sp in other.data.splines for bp in sp.bezier_points for v in (bp.co, bp.handle_left, bp.handle_right)]
+    size = max([max(abs(c) for c in p.co[:3]) for sp in other.data.splines for p in sp.points] + [1e-300])
+    return bool(z) and max(z) <= 1e-6 * max(size, 1.0)
+
+
+def _curve_now(obj, ref):
+    """A free curve dropped onto the sketch's plane: {"cv", "w", "order"} --
+    its Bezier pieces' CVs (the drop of a NURBS curve is the NURBS curve of
+    its dropped CVs: exact), or None when gone or seen end on."""
+    from . import curvejoin, measurepin
+    kc = measurepin.resolve_curve(ref)
+    if kc is None:
+        return None
+    spans = curvejoin.kernel_curve_spans(kc)
+    if not spans:
+        return None
+    H = np.vstack([spans[0]] + [s[1:] for s in spans[1:]])
+    w = H[:, 3]
+    Mi = np.linalg.inv(matrix(obj))
+    P = (H[:, :3] / w[:, None]) @ Mi[:3, :3].T + Mi[:3, 3]
+    uv = P[:, :2]
+    if float(np.ptp(uv, axis=0).max()) <= 1e-9 * max(1.0, float(np.abs(P).max())):
+        return None
+    return {"cv": [(float(a), float(b)) for a, b in uv], "order": len(spans[0]),
+            "w": None if bool(np.allclose(w, 1.0, rtol=0.0, atol=1e-12)) else [float(x) for x in w]}
+
+
+def _pierce_now(obj, ref):
+    """[(u, v)] where the curve of ref goes through the sketch's plane (of
+    several places: the one nearest the point it was picked at), or None."""
+    from . import linesolve, measurepin, store
+    kc = measurepin.resolve_curve(ref)
+    if kc is None:
+        return None
+    c = linesolve.kernel_curve(kc, store._k()[0])
+    M = matrix(obj)
+    O, N = M[:3, 3], M[:3, 2] / np.linalg.norm(M[:3, 2])
+    h = (c.W - O) @ N
+    tol = 1e-12 * max(1.0, c.size)
+    hits = []
+    for i in range(len(h)):
+        # (an end that stops on the plane -- another sketch's curve ending on this one's trace -- is there
+        # to single precision only: Blender holds curve points as floats)
+        if abs(h[i]) <= (2e-6 * max(1.0, c.size) if i in (0, len(h) - 1) else tol):
+            hits.append(c.W[i] - h[i] * N)
+        elif i + 1 < len(h) and abs(h[i + 1]) > tol and h[i] * h[i + 1] < 0.0:
+            a, b, ha = float(c.ts[i]), float(c.ts[i + 1]), float(h[i])
+            P = c.W[i]
+            for _ in range(80):                         # bisection: the crossing is bracketed
+                m = 0.5 * (a + b)
+                P = c.at(m)[1]
+                hm = float((P - O) @ N)
+                if abs(hm) <= tol or b - a <= 1e-15 * max(1.0, abs(m)):
+                    break
+                if hm * ha < 0.0:
+                    b = m
+                else:
+                    a, ha = m, hm
+            hits.append(P)
+    if not hits:
+        return None
+    other = _bpy_obj(ref)
+    at = measurepin._to_world(other, ref["at"]) if other is not None and ref.get("at") is not None else None
+    P = hits[0] if at is None else min(hits, key=lambda q: float(np.linalg.norm(q - at)))
+    Mi = np.linalg.inv(M)
+    return [tuple(float(x) for x in (Mi[:3, :3] @ P + Mi[:3, 3])[:2])]
+
+
+def _bpy_obj(ref):
+    import bpy
+    return bpy.data.objects.get(ref.get("obj") or "")
+
+
+def _trace_plane(ref):
+    """(point, unit normal, world points it reaches over | None) of the
+    plane a trace reference means: a flat face, an object's own XY plane
+    ({"t": "obj"}), or the plane a flat curve lies in. None when gone or
+    not flat."""
+    from . import linesolve, measurepin, store
+    other = _bpy_obj(ref)
+    if other is None:
+        return None
+    if ref.get("t") == "obj":
+        M = matrix(other)
+        return M[:3, 3], M[:3, 2] / np.linalg.norm(M[:3, 2]), None
+    if ref.get("t") == "F":
+        r = measurepin.resolve(ref)
+        if r is None or r[0].get("type") != "plane":
+            return None
+        el = r[0]
+        S = np.asarray(el["S"], float)
+        try:                                            # as far as its outline reaches (its samples stop short of it)
+            S = np.array([e.point_at(a + (b - a) * t) for e in el["face"].edges()
+                          for a, b in [e.parameter_range()] for t in np.linspace(0.0, 1.0, 9)], float)
+        except Exception:
+            pass
+        return np.asarray(el["O"], float), np.asarray(el["n"], float), S
+    kc = measurepin.resolve_curve(ref)
+    if kc is None:
+        return None
+    c = linesolve.kernel_curve(kc, store._k()[0])
+    if c.normal is None:
+        return None
+    return c.center, c.normal / np.linalg.norm(c.normal), c.W
+
+
+def _trace_now(obj, ref, span=None):
+    """[(u, v), (u, v)] of the line in which the plane of ref cuts the
+    sketch's plane, as far as that plane's thing reaches (span: the stretch
+    along it kept for an object's own plane, which has no outline), or None:
+    gone, not flat, or parallel to the sketch."""
+    pl = _trace_plane(ref)
+    if pl is None:
+        return None
+    Op, Np, S = pl
+    M = matrix(obj)
+    O, N = M[:3, 3], M[:3, 2] / np.linalg.norm(M[:3, 2])
+    D = np.cross(N, Np)
+    n = float(np.linalg.norm(D))
+    if n < 1e-6:                                        # (object matrices are single precision)
+        return None
+    D /= n
+    X0 = np.linalg.solve(np.array([N, Np, D]), np.array([float(N @ O), float(Np @ Op), float(D @ Op)]))
+    if S is not None and len(S):
+        s = (S - X0) @ D
+        a, b = float(s.min()), float(s.max())
+        if b - a <= 1e-9 * max(1.0, float(np.abs(S).max())):
+            a, b = a - 1.0, b + 1.0
+    else:
+        a, b = span if span else (-1.0, 1.0)
+    Mi = np.linalg.inv(M)
+    drop = lambda P: tuple(float(x) for x in (Mi[:3, :3] @ P + Mi[:3, 3])[:2])
+    return [drop(X0 + a * D), drop(X0 + b * D)]
+
+
+def _own_span(obj, other):
+    """The stretch of the trace of `other`'s own plane its curves reach over
+    now (kept with the reference: later only its transform moves the trace)."""
+    M2 = matrix(other)
+    W = [np.array([tuple(p.co)[:3] for p in sp.points], float) @ M2[:3, :3].T + M2[:3, 3]
+         for sp in other.data.splines if len(sp.points)]
+    M = matrix(obj)
+    N, Np = M[:3, 2] / np.linalg.norm(M[:3, 2]), M2[:3, 2] / np.linalg.norm(M2[:3, 2])
+    D = np.cross(N, Np)
+    if not W or float(np.linalg.norm(D)) < 1e-6:
+        return [-1.0, 1.0]
+    D /= np.linalg.norm(D)
+    X0 = np.linalg.solve(np.array([N, Np, D]), np.array([float(N @ M[:3, 3]), float(Np @ M2[:3, 3]), float(D @ M2[:3, 3])]))
+    s = (np.vstack(W) - X0) @ D
+    a, b = float(s.min()), float(s.max())
+    return [a, b] if b - a > 1e-9 * max(1.0, abs(a), abs(b)) else [a - 1.0, b + 1.0]
+
+
+def _ref_now(obj, ref, kind, span=None):
     """Where a reference is now in the sketch's coordinates: [(u, v)] for a
-    point, two for a line, [(u, v), radius] for a circle; None when its
-    thing is gone or can't be shown in this sketch (a line seen end on, a
-    circle tilted against the plane)."""
+    point or a pierce point, two for a line or a trace, [(u, v), radius]
+    for a circle, {"cv", "w", "order"} for a free curve; None when its thing
+    is gone or can't be shown in this sketch (a line seen end on, a curve
+    that does not reach the plane, a plane parallel to it)."""
     from . import measurepin
+    if kind in ("curve", "pierce", "trace"):
+        try:
+            return _curve_now(obj, ref) if kind == "curve" else _pierce_now(obj, ref) if kind == "pierce" \
+                else _trace_now(obj, ref, span)
+        except Exception as exc:
+            print(f"NURBS sketch reference ({kind}): {exc}")
+            return None
     try:
         r = measurepin.resolve(ref)
     except Exception:
@@ -320,11 +504,23 @@ def _ref_now(obj, ref, kind):
         size = max(abs(x) for x in a + b) or 1.0
         return None if math.hypot(a[0] - b[0], a[1] - b[1]) <= 1e-9 * size else [a, b]
     if kind == "circle":
-        N = matrix(obj)[:3, 2]
-        if el.get("type") != "circle" or abs(float(np.asarray(el["n"], float) @ (N / np.linalg.norm(N)))) < 1.0 - 1e-9:
+        if not _flat_circle(obj, el):
             return None
         return [drop(el["C"]), float(el["r"]) / unit(obj)]
     return None
+
+
+def _flat_circle(obj, el):
+    """Is the element a circle parallel to the sketch (it stays a circle when dropped onto it)?"""
+    N = matrix(obj)[:3, 2]
+    return el.get("type") == "circle" and abs(float(np.asarray(el["n"], float) @ (N / np.linalg.norm(N)))) >= 1.0 - 1e-9
+
+
+def curve_kind(obj, el):
+    """What a curve or edge element is as a reference of the sketch obj:
+    "line", "circle" (parallel to the sketch) or "curve" (any other: a
+    tilted circle is an ellipse here)."""
+    return "line" if el.get("type") == "line" else "circle" if _flat_circle(obj, el) else "curve"
 
 
 def _same_ref(a, b):
@@ -339,9 +535,14 @@ def ref_objects(obj):
     if not is_sketch(obj):
         return set()
     try:
-        return {r["ref"].get("obj") for r in load(obj).refs if r["ref"].get("obj")}
+        return {r["ref"].get("obj") for r in load(obj).refs if r["ref"].get("obj") and not _transform_only(r)}
     except Exception:
         return set()
+
+
+def _transform_only(e):
+    """A trace of an object's own plane: where that object is, not what it holds (it closes no circle)."""
+    return e["t"] == "trace" and e["ref"].get("t") == "obj"
 
 
 def _feeds(a, b, seen=None):
@@ -366,32 +567,68 @@ def _feeds(a, b, seen=None):
     return False
 
 
-def add_reference(obj, ref, kind):
+def _now_points(now):
+    return now["cv"] if isinstance(now, dict) else [q for q in now if isinstance(q, tuple)]
+
+
+def _same_place(sk, e, kind, now, tol):
+    """Is the reference e (of this kind) where `now` would put a new one?"""
+    if e["t"] != kind or e.get("stale"):
+        return False
+    A = [sk.points[p] for p in e["p"] if p in sk.points]
+    B = _now_points(now)
+    if len(A) != len(B):
+        return False
+    same = lambda X, Y: all(abs(a[0] - b[0]) <= tol and abs(a[1] - b[1]) <= tol for a, b in zip(X, Y))
+    if not (same(A, B) or (kind in ("line", "trace", "curve") and same(A, B[::-1]))):
+        return False
+    return kind != "circle" or abs(sk.curves[e["c"]]["r"] - now[1]) <= tol
+
+
+def add_reference(obj, ref, kind, group=None, lone=True):
     """A reference in the sketch obj on what the measurepin ref means (kind:
-    "point", "line" or "circle"). Returns the reference's id; raises
-    SketchError when it can't be one."""
+    one of REF_KINDS; a "line" seen end on becomes its "pierce" point when
+    `lone`). Returns the reference's id; raises SketchError when it can't be
+    one. group: an id the references made together share (a face's edges)."""
     import bpy
+    if kind not in REF_KINDS:
+        raise SketchError(f"no reference of kind {kind!r}")
     unit(obj)
     name = ref.get("obj") or ""
     if name == obj.name:
         raise SketchError("it is in this sketch already")
     other = bpy.data.objects.get(name) if name else None
-    if other is not None and _feeds(other, obj):
+    own = kind == "trace" and ref.get("t") == "obj"
+    if other is not None and not own and _feeds(other, obj):
         raise SketchError(f"{name} is built from this sketch: a reference on it would go in a circle")
-    now = _ref_now(obj, ref, kind)
+    span = _own_span(obj, other) if own and other is not None else None
+    now = _ref_now(obj, ref, kind, span)
+    if now is None and kind == "line" and lone and _ref_now(obj, ref, "pierce") is not None:
+        kind, now = "pierce", _ref_now(obj, ref, "pierce")      # seen end on: the point where it goes through
     if now is None:
         raise SketchError({"line": "a straight edge or line that is not seen end on from the sketch",
-                           "circle": "a circle parallel to the sketch (a tilted one: use its centre point)"}
+                           "circle": "a circle parallel to the sketch",
+                           "curve": "a curve that is not seen end on from the sketch",
+                           "pierce": "a curve or edge that goes through the sketch's plane",
+                           "trace": "a flat face, a sketch or a flat curve whose plane is not parallel to the sketch"}
                           .get(kind, "nothing to refer to"))
     sk = fresh(obj)
+    tol = 1e-9 * max(1.0, float(sk.size()))
     for r in sk.refs:                                   # the same thing again: the reference there is
-        if r["t"] == kind and _same_ref(r["ref"], ref):
+        if (r["t"] == kind and _same_ref(r["ref"], ref)) or (group is not None and _same_place(sk, r, kind, now, tol)):
             return r["id"]
     e = {"id": sk._new(), "t": kind, "ref": dict(ref), "p": [], "c": None}
-    if kind == "point":
+    if group is not None:
+        e["g"] = group
+    if span is not None:
+        e["span"] = [float(x) for x in span]
+    if kind in ("point", "pierce"):
         e["p"] = [sk.point(*now[0])]
-    elif kind == "line":
+    elif kind in ("line", "trace"):
         e["c"] = sk.line(now[0], now[1])
+        e["p"] = list(sk.curves[e["c"]]["p"])
+    elif kind == "curve":
+        e["c"] = sk.spline(now["cv"], order=now["order"], bezier=True, weights=now["w"])
         e["p"] = list(sk.curves[e["c"]]["p"])
     else:
         e["c"] = sk.circle(now[0], now[1])
@@ -404,6 +641,42 @@ def add_reference(obj, ref, kind):
     sk.refs.append(e)
     save(obj, sk)
     return e["id"]
+
+
+def face_edges(other, i):
+    """The indices of the edges around face i of the NURBS object."""
+    from . import store
+    b = store.get_brep(other)
+    F = b.faces()[i]
+    return [k for k, e in enumerate(b.edges()) if any(f == F for f in e.faces())]
+
+
+def add_face(obj, other, i):
+    """References on the outline of face i of the NURBS object `other`: one
+    for each of its edges as the sketch sees it (a line, a circle, a free
+    curve); edges seen end on, and edges that fall onto one already there,
+    are left out. Returns the references' ids (one group); raises
+    SketchError when none can be made."""
+    from . import measurepair, measurepin
+    if _feeds(other, obj):
+        raise SketchError(f"{other.name} is built from this sketch: a reference on it would go in a circle")
+    import uuid
+    made, group, why = [], uuid.uuid4().hex[:8], "the face has no edge the sketch can show"
+    for k in face_edges(other, i):
+        try:
+            el = measurepair.edge_el(other, k)
+            rid = add_reference(obj, measurepin.element_ref(("E", other.name, k)), curve_kind(obj, el), group=group, lone=False)
+        except SketchError as exc:
+            why = str(exc)
+            continue
+        except Exception as exc:
+            print(f"NURBS sketch reference (edge {k} of {other.name}): {exc}")
+            continue
+        if rid not in made:
+            made.append(rid)
+    if not made:
+        raise SketchError(why)
+    return made
 
 
 def remove_reference(obj, rid):
@@ -424,7 +697,7 @@ def place_refs(obj, sk):
     when one moved (the sketch needs solving) or went stale / came back."""
     changed = False
     for e in sk.refs:
-        now = _ref_now(obj, e["ref"], e["t"])
+        now = _ref_now(obj, e["ref"], e["t"], e.get("span"))
         if bool(e.get("stale")) != (now is None):
             changed = True
         if now is None:
@@ -432,6 +705,9 @@ def place_refs(obj, sk):
             continue
         e.pop("stale", None)
         size = max(1.0, sk.size())
+        if e["t"] == "curve":
+            changed |= _place_curve(sk, e, now, 1e-10 * size)
+            continue
         pts = now[:len(e["p"])]
         for p, q in zip(e["p"], pts):
             if p in sk.points and max(abs(sk.points[p][0] - q[0]), abs(sk.points[p][1] - q[1])) > 1e-10 * size:
@@ -440,6 +716,45 @@ def place_refs(obj, sk):
         if e["t"] == "circle" and e["c"] in sk.curves and abs(sk.curves[e["c"]]["r"] - now[1]) > 1e-10 * size:
             sk.curves[e["c"]]["r"] = float(now[1])
             changed = True
+    return changed
+
+
+def _place_curve(sk, e, now, tol):
+    """A free-curve reference's CVs where its curve is now (its ends keep
+    their points when it has more or fewer CVs than before)."""
+    c = sk.curves.get(e["c"])
+    if c is None:
+        return False
+    changed = False
+    old, n = list(c["p"]), len(now["cv"])
+    if len(old) != n or c["order"] != now["order"]:
+        inner = old[1:-1]
+        keep, spare = inner[:max(n - 2, 0)], inner[max(n - 2, 0):]
+        if spare:
+            gone = set(spare)
+            sk.relations = [r for r in sk.relations if not sk.uses(r, gone)]
+            for p in spare:
+                sk.points.pop(p, None)
+                sk.held.discard(p)
+        while len(keep) < n - 2:
+            p = sk.point(0.0, 0.0)
+            sk.hold(p)
+            keep.append(p)
+        c["p"] = [old[0]] + keep + [old[-1]]
+        c["order"] = int(now["order"])
+        e["p"] = list(c["p"])
+        changed = True
+    for p, q in zip(c["p"], now["cv"]):
+        if max(abs(sk.points[p][0] - q[0]), abs(sk.points[p][1] - q[1])) > tol:
+            sk.points[p] = [float(q[0]), float(q[1])]
+            changed = True
+    w = now["w"]
+    if (c.get("w") or None) != (w or None):
+        changed = True
+        if w:
+            c["w"] = list(w)
+        else:
+            c.pop("w", None)
     return changed
 
 
@@ -709,6 +1024,31 @@ def _curve_points(sk, cid):
     return list(c["p"]) if c["t"] == "line" else [c["s"], c["e"]] if c["t"] == "arc" else []
 
 
+def _on_spline(sk, cid, p, tol):
+    """Does the point p lie on the free-form curve cid (not one of its CVs,
+    and not past an open curve's ends)?"""
+    c = sk.curves[cid]
+    if p in c["p"] or len(c["p"]) < 2:
+        return False
+    P = sk.pos(p)
+    Q = np.array([sk.points[q] for q in c["p"]], float)
+    if c.get("w") is None or min(c["w"]) > 0.0:         # (the curve lies within its CVs' box)
+        if bool((P < Q.min(axis=0) - tol).any() or (P > Q.max(axis=0) + tol).any()):
+            return False
+    try:
+        b = sk.basis(cid)
+        u = sk.nearest_u(cid, P)
+        C, T = sk.curve_at(cid, u, 1)
+    except SketchError:
+        return False
+    if float(np.linalg.norm(P - C)) > tol:
+        return False
+    if c["cyclic"]:
+        return True
+    A, B = sk.curve_at(cid, b.t0), sk.curve_at(cid, b.t1)
+    return float(np.linalg.norm(P - A)) > tol and float(np.linalg.norm(P - B)) > tol
+
+
 def _end_continuity(sk, sp, k, other, k2, tol):
     """"curvature", "tangent" or None: what the free-form curve sp holds at
     its end k with the curve `other` it sits on there (k2: other's end when
@@ -810,7 +1150,12 @@ def infer(sk, new=None, tol_rel=DRAWN_TOL, frame=False, wide=(), only=None, step
             add("coincident", p, "O")
         for cid in sorted(sk.curves):
             c = sk.curves[cid]
-            if touching(p, cid) or c["t"] == "spline":
+            if touching(p, cid):
+                continue
+            if c["t"] == "spline":
+                if _on_spline(sk, cid, p, tol):
+                    add("on", p, cid)
+                    onto.setdefault(root[p], set()).add(cid)
                 continue
             if c["t"] == "line":
                 A, B = sk.pos(c["p"][0]), sk.pos(c["p"][1])
@@ -829,9 +1174,14 @@ def infer(sk, new=None, tol_rel=DRAWN_TOL, frame=False, wide=(), only=None, step
     # an older curve's end on a new curve
     for cid in new:
         for p in pts:
-            if p in own or touching(p, cid) or cid in onto.get(root[p], ()) or sk.curves[cid]["t"] == "spline":
+            if p in own or touching(p, cid) or cid in onto.get(root[p], ()):
                 continue
             c, P = sk.curves[cid], sk.pos(p)
+            if c["t"] == "spline":
+                if _on_spline(sk, cid, p, tol):
+                    add("on", p, cid)
+                    onto.setdefault(root[p], set()).add(cid)
+                continue
             if c["t"] == "line":
                 A, B = sk.pos(c["p"][0]), sk.pos(c["p"][1])
                 d = B - A
@@ -889,6 +1239,8 @@ def infer(sk, new=None, tol_rel=DRAWN_TOL, frame=False, wide=(), only=None, step
                 # a free-form curve's end on a line, an arc or another curve's end: G1, G2
                 sp, ot = (a, b) if ca["t"] == "spline" else (b, a)
                 for k, k2 in sk._touch(sp, ot):
+                    if k2 is None and sk.curves[ot]["t"] == "spline":
+                        continue                        # its end On another curve's middle: G1 / G2 are at ends only
                     kind = _end_continuity(sk, sp, k, ot, k2, tol)
                     if kind:
                         add(kind, sp, ot, end=[k] + ([k2] if k2 is not None else []))

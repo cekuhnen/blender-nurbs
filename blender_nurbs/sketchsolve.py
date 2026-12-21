@@ -30,7 +30,7 @@ Design: docs/SKETCH_SOLVER.md. Three layers:
 
 Relations (Sketch.add):
   coincident   point, point | point, "O"
-  on           point, line | arc | circle | "X" | "Y"
+  on           point, line | arc | circle | free-form curve | "X" | "Y"
   horizontal   line | point, point            (along the sketch's X)
   vertical     line | point, point
   parallel, perpendicular    line | axis, line | axis
@@ -38,11 +38,12 @@ Relations (Sketch.add):
                free-form curve, line | arc | circle | free-form curve     (G1 at the end that sits on it)
   curvature    free-form curve, line | arc | circle | free-form curve     (G2 there: includes G1)
   distance     point, point [axis="x" | "y"] | point, line | axis    value
-  length       line | arc (along the arc)                            value
+  length       line | arc (along the arc) | free-form curve          value
   angle        line | axis, line | axis      value in degrees, from the first line's direction round
                                              to the second's, the way it is turned now (0 to 180;
                                              rev=(1, 0) takes the first line backwards: the other angle)
   radius       arc | circle                                          value
+               free-form curve [u=parameter]                         value: its radius of curvature there
   midpoint     point, line                   the point halves the line
   equal        line, line (lengths) | arc | circle, arc | circle (radii)
   fix          point                         stays where it is (at=(u, v): there)
@@ -361,6 +362,216 @@ def _knots(n, order, bezier):
             cur += 1.0
             r = rep
     return U + [cur] * order
+
+
+def _all_knots(n, order, cyclic, endpoint, bezier):
+    """Blender's knots of a NURBS spline of n points (as geom.blender_knots)."""
+    rep = order - 1 if bezier else 1
+    head = (order - (1 if cyclic else 0)) if endpoint else (min(2, rep) if bezier else 1)
+    tail = 2 * order - 1 if cyclic else (order if endpoint else 0)
+    count = n + order + (order - 1 if cyclic else 0)
+    U, r, cur = [0.0] * count, head, 0.0
+    off = 1 if (endpoint and cyclic) else 0
+    if off:
+        cur += 1.0
+    for i in range(off, count - tail):
+        U[i] = cur
+        r -= 1
+        if r == 0:
+            cur += 1.0
+            r = rep
+    for i in range(tail):
+        U[count - tail + i] = cur + (U[i] - U[0])
+    return U
+
+
+def _ders(U, p, s, t, nd):
+    """The p + 1 B-spline basis functions of span s at t and their first nd
+    derivatives (The NURBS Book, A2.3)."""
+    ndu = np.zeros((p + 1, p + 1))
+    ndu[0, 0] = 1.0
+    left, right = np.zeros(p + 1), np.zeros(p + 1)
+    for j in range(1, p + 1):
+        left[j], right[j] = t - U[s + 1 - j], U[s + j] - t
+        saved = 0.0
+        for r in range(j):
+            ndu[j, r] = right[r + 1] + left[j - r]
+            temp = ndu[r, j - 1] / ndu[j, r]
+            ndu[r, j] = saved + right[r + 1] * temp
+            saved = left[j - r] * temp
+        ndu[j, j] = saved
+    out = np.zeros((nd + 1, p + 1))
+    out[0] = ndu[:, p]
+    a = np.zeros((2, p + 1))
+    for r in range(p + 1):
+        s1, s2 = 0, 1
+        a[0, 0] = 1.0
+        for k in range(1, min(nd, p) + 1):
+            d, rk, pk = 0.0, r - k, p - k
+            if r >= k:
+                a[s2, 0] = a[s1, 0] / ndu[pk + 1, rk]
+                d = a[s2, 0] * ndu[rk, pk]
+            j1 = 1 if rk >= -1 else -rk
+            j2 = k - 1 if r - 1 <= pk else p - r
+            for j in range(j1, j2 + 1):
+                a[s2, j] = (a[s1, j] - a[s1, j - 1]) / ndu[pk + 1, rk + j]
+                d += a[s2, j] * ndu[rk + j, pk]
+            if r <= pk:
+                a[s2, k] = -a[s1, k - 1] / ndu[pk + 1, r]
+                d += a[s2, k] * ndu[r, pk]
+            out[k, r] = d
+            s1, s2 = s2, s1
+    f = p
+    for k in range(1, min(nd, p) + 1):
+        out[k] *= f
+        f *= p - k
+    return out
+
+
+_GAUSS = np.polynomial.legendre.leggauss(8)
+_BASES = {}             # layout -> Basis (pure numbers: nothing of a scene)
+
+
+class Basis:
+    """A free-form curve as a matrix: its weights and knots are constants,
+    so its point (and each derivative) at t is rows(t) @ CVs."""
+
+    def __init__(self, n, order, cyclic=False, endpoint=True, bezier=False, weights=None):
+        order = max(2, min(int(order), n))
+        self.n, self.p, self.cyclic = n, order - 1, bool(cyclic)
+        self.U = np.array(_all_knots(n, order, cyclic, endpoint, bezier), float)
+        self.m = n + (order - 1 if cyclic else 0)
+        self.idx = np.arange(self.m) % n
+        self.w = np.asarray(weights if weights is not None else np.ones(n), float)[self.idx]
+        self.t0, self.t1 = float(self.U[self.p]), float(self.U[self.m])
+        if not self.t1 > self.t0:
+            raise SketchError("the curve has no span")
+        ks = [k for k in range(self.p, self.m) if self.U[k + 1] > self.U[k]]
+        self.spans = [(float(self.U[k]), float(self.U[k + 1])) for k in ks]
+        self._samples = self._gauss = None
+
+    def rows(self, t, nd=0):
+        """[basis, 1st, .. nd-th derivative] at t, each over the n CVs."""
+        U, p, m = self.U, self.p, self.m
+        t = min(max(float(t), self.t0), self.t1)
+        s = int(np.searchsorted(U, t, side="right")) - 1
+        s = min(max(s, p), m - 1)
+        while s > p and U[s + 1] <= U[s]:
+            s -= 1
+        N = _ders(U, p, s, t, nd)
+        w = self.w[s - p:s + 1]
+        A = N * w
+        W = A.sum(axis=1)
+        R = [A[0] / W[0]]
+        if nd >= 1:
+            R.append((A[1] - R[0] * W[1]) / W[0])
+        if nd >= 2:
+            R.append((A[2] - 2.0 * R[1] * W[1] - R[0] * W[2]) / W[0])
+        out = []
+        for r in R:
+            v = np.zeros(self.n)
+            np.add.at(v, self.idx[s - p:s + 1], r)
+            out.append(v)
+        return out
+
+    def gauss(self):
+        """(weights, the 1st-derivative rows) at 8 Gauss points per span: the
+        curve's length is weights @ |rows @ CVs|."""
+        if self._gauss is None:
+            g, D = [], []
+            for a, b in self.spans:
+                for x, wt in zip(*_GAUSS):
+                    g.append(0.5 * (b - a) * wt)
+                    D.append(self.rows(0.5 * (a + b) + 0.5 * (b - a) * x, 1)[1])
+            self._gauss = (np.array(g), np.array(D))
+        return self._gauss
+
+    def samples(self):
+        if self._samples is None:
+            ts = np.concatenate([np.linspace(a, b, 9)[:-1] for a, b in self.spans] + [[self.t1]])
+            self._samples = (ts, np.array([self.rows(t)[0] for t in ts]))
+        return self._samples
+
+    def nearest(self, P, q):
+        """The parameter whose point is nearest q (P: the CVs, n x 2): the
+        nearest of 8 samples a span, then Newton on (C - q) . C' = 0 kept
+        between that sample's neighbours (bisection where Newton leaves)."""
+        ts, B = self.samples()
+        d = B @ P - q
+        k = int(np.argmin((d * d).sum(axis=1)))
+        span = self.t1 - self.t0
+        last = len(ts) - 1
+        if self.cyclic:
+            k = k % last                                # (the first and last sample are one point)
+            a, b = (ts[k - 1] if k > 0 else ts[last - 1] - span), ts[k + 1]
+            wrap = lambda t: self.t0 + (t - self.t0) % span
+        else:
+            a, b = ts[max(k - 1, 0)], ts[min(k + 1, last)]
+            wrap = lambda t: t
+
+        def f(t):
+            R0, R1, R2 = self.rows(wrap(t), 2)
+            C, T = R0 @ P, R1 @ P
+            return float((C - q) @ T), float(T @ T + (C - q) @ (R2 @ P))
+        t = float(ts[k])
+        fa, fb = f(a)[0], f(b)[0]
+        if fa >= 0.0:                                   # an open curve's start is the nearest
+            return wrap(a)
+        if fb <= 0.0:
+            return wrap(b)
+        for _ in range(60):
+            v, dv = f(t)
+            if v < 0.0:
+                a = t
+            else:
+                b = t
+            t2 = t - v / dv if dv > 0.0 else a - 1.0
+            if not a < t2 < b:
+                t2 = 0.5 * (a + b)
+            if abs(t2 - t) <= 1e-15 * span or b - a <= 1e-15 * span:
+                t = t2
+                break
+            t = t2
+        return wrap(t)
+
+
+def row_on_spline(pl, ip, cv, basis):
+    """P on a free-form curve (cv: its CVs' indices, n x 2): P's distance
+    from the curve, across it, = 0. Past an open curve's end the curve runs
+    on straight."""
+    ix = np.concatenate([ip, cv.ravel()])
+
+    def fn(z):
+        P, q = z[cv], z[ip]
+        R0, R1 = basis.rows(basis.nearest(P, q), 1)
+        C, T = R0 @ P, R1 @ P
+        nT = float(np.linalg.norm(T))
+        if nT < TINY:
+            raise Degenerate()
+        n = pl.perp(T) / nT
+        return float(n @ (q - C)), np.concatenate([n, -np.outer(R0, n).ravel()])
+    return ix, fn
+
+
+def row_spline_len(cv, g, D, value):
+    """A free-form curve's length = value (g, D: Basis.gauss())."""
+    def fn(z):
+        T = D @ z[cv]
+        L = np.linalg.norm(T, axis=1)
+        if float(L.min()) < TINY:
+            raise Degenerate()
+        return float(g @ L) - value, (D.T @ (T * (g / L)[:, None])).ravel()
+    return cv.ravel(), fn
+
+
+def row_spline_radius(pl, cv, r1, r2, sign, value):
+    """A free-form curve's radius of curvature at one parameter = value
+    (r1, r2: its 1st and 2nd derivative rows there; sign: which way it bends)."""
+    def fn(z):
+        P = z[cv]
+        k, ga, gb = _kappa(pl, r1 @ P, r2 @ P)
+        return sign * k * value - 1.0, sign * value * (np.outer(r1, ga) + np.outer(r2, gb)).ravel()
+    return cv.ravel(), fn
 
 
 # --------------------------------------------------------------------------
@@ -813,6 +1024,42 @@ class Sketch:
             return P[0], P[1], P[2], 0.0
         return P[0], P[1], P[2], (p - 1.0) / p * u1 / u2 * W[0] * W[2] / (W[1] * W[1])
 
+    def basis(self, curve):
+        """The Basis of a free-form curve (kept by its layout: point count, order, knot flags, weights)."""
+        c = self.curves[curve]
+        if c["t"] != "spline":
+            raise SketchError("not a free-form curve")
+        key = (len(c["p"]), c["order"], c["cyclic"], c["endpoint"], c["bezier"], tuple(c.get("w") or ()))
+        b = _BASES.get(key)
+        if b is None:
+            if len(_BASES) >= 64:
+                _BASES.clear()
+            b = _BASES[key] = Basis(len(c["p"]), c["order"], c["cyclic"], c["endpoint"], c["bezier"], c.get("w"))
+        return b
+
+    def _cvs(self, curve):
+        return np.array([self.points[p] for p in self.curves[curve]["p"]], float)
+
+    def curve_at(self, curve, u, nd=0):
+        """A free-form curve's point at parameter u (nd > 0: [point, 1st .. nd-th derivative])."""
+        P = self._cvs(curve)
+        R = self.basis(curve).rows(u, nd)
+        return R[0] @ P if nd == 0 else [r @ P for r in R]
+
+    def nearest_u(self, curve, uv):
+        """The parameter of a free-form curve's point nearest (u, v)."""
+        return self.basis(curve).nearest(self._cvs(curve), np.asarray(uv, float))
+
+    def curvature(self, curve, u):
+        """A free-form curve's signed curvature at parameter u."""
+        _, a, b = self.curve_at(curve, u, 2)
+        n2 = float(a @ a)
+        return float(a[0] * b[1] - a[1] * b[0]) / (n2 * math.sqrt(n2)) if n2 > 0.0 else 0.0
+
+    def spline_length(self, curve):
+        g, D = self.basis(curve).gauss()
+        return float(g @ np.linalg.norm(D @ self._cvs(curve), axis=1))
+
     def end_bend(self, curve, k):
         """(unit tangent pointing inwards, signed curvature that way) at a
         free-form curve's end."""
@@ -858,6 +1105,18 @@ class Sketch:
             if other in held.get(r, ()):
                 out.append((k, None))
                 continue
+            if not isinstance(other, list) and other in self.curves and self.curves[other]["t"] == "line" \
+                    and self.curves[other].get("cons"):
+                # a reference line, and the end sits on a reference point that lies on it (a pierce point on a
+                # plane's trace): both are where their objects put them
+                a, b = (self.pos(q) for q in self.curves[other]["p"])
+                d = b - a
+                L = float(np.linalg.norm(d))
+                tol = 1e-9 * max(1.0, float(self.size()))
+                if L > 0.0 and any(root[q] == r and abs(float(d[0] * (self.pos(q) - a)[1] - d[1] * (self.pos(q) - a)[0])) / L <= tol
+                                   for q in self.held if q in self.points):
+                    out.append((k, None))
+                    continue
             if other in ("X", "Y"):
                 continue
             if isinstance(other, list):
@@ -959,7 +1218,8 @@ class Sketch:
                 rel["side"] = int(more.get("side", _sign(a[0] * w[1] - a[1] * w[0])))
             elif what[1] == "spline":
                 if len(ends) != 2:
-                    raise SketchError("which end of the other curve?")
+                    raise SketchError("the curve ends on the other curve's middle: tangent and curvature hold where "
+                                      "two curves' ends meet (or on a line, an arc)")
                 b, _ = self.end_bend(on[1], ends[1])
                 rel["sense"] = int(more.get("sense", 1 if float(a @ b) <= 0.0 else -1))
         elif kind == "curvature":
@@ -970,8 +1230,10 @@ class Sketch:
             if on[0] in self.held and on[1] in self.held:
                 raise SketchError("both points are references: they are where their objects put them")
         elif kind == "on":
-            if not (len(on) == 2 and what[0] == "point" and (line(what[1]) or round_(what[1]))):
+            if not (len(on) == 2 and what[0] == "point" and (line(what[1]) or round_(what[1]) or what[1] == "spline")):
                 raise bad
+            if what[1] == "spline" and on[0] in self.curves[on[1]]["p"]:
+                raise SketchError("the point is one of the curve's own CVs")
         elif kind in ("horizontal", "vertical"):
             if not (what in (["line"], ["pair"]) or (len(on) == 2 and what[0] == "point" and point(what[1]))):
                 raise bad
@@ -1029,7 +1291,7 @@ class Sketch:
             else:
                 raise bad
         elif kind == "length":
-            if what not in (["line"], ["pair"], ["arc"]):
+            if what not in (["line"], ["pair"], ["arc"], ["spline"]):
                 raise bad
         elif kind == "angle":
             if not (len(on) == 2 and line(what[0]) and line(what[1]) and what != ["axis", "axis"]):
@@ -1037,6 +1299,14 @@ class Sketch:
             rel["rev"] = [int(bool(x)) for x in more.get("rev", (0, 0))]
             a, b = self._dir(on[0], rel["rev"][0]), self._dir(on[1], rel["rev"][1])
             rel["sign"] = int(more.get("sign", _sign(a[0] * b[1] - a[1] * b[0])))
+        elif kind == "radius" and what == ["spline"]:
+            # a free-form curve's radius of curvature at one parameter (u; default: the middle)
+            b = self.basis(on[0])
+            rel["u"] = float(min(max(more.get("u", 0.5 * (b.t0 + b.t1)), b.t0), b.t1))
+            k = self.curvature(on[0], rel["u"])
+            if abs(k) * self.size() < 1e-9:
+                raise SketchError("the curve is straight there: no radius to hold")
+            rel["sign"] = int(more.get("sign", _sign(k)))
         elif kind == "radius":
             if not (len(on) == 1 and round_(what[0])):
                 raise bad
@@ -1097,9 +1367,14 @@ class Sketch:
         """What a dimension measures now (its value once solved)."""
         rel = self.relation(rid)
         t, on = rel["t"], rel["on"]
+        if t == "radius" and "u" in rel:
+            k = self.curvature(on[0], rel["u"]) * rel["sign"]
+            return 1.0 / k if k > 0.0 else math.inf
         if t == "radius":
             return self.radius(on[0])
         if t == "length":
+            if self._what(on[0]) == "spline":
+                return self.spline_length(on[0])
             if self._what(on[0]) == "arc":
                 return self.radius(on[0]) * self.sweep(on[0])
             a, b = self._seg(on[0])
@@ -1242,6 +1517,7 @@ class Sketch:
             return pix(a), pix(b)
 
         okey = lambda ref: tuple(ref) if isinstance(ref, list) else ref
+        cvix = lambda cid: np.array([pix(p) for p in self.curves[cid]["p"]])
 
         # the points known to lie on each curve, by logical class: class -> a point of it
         onset = {"X": {}, "Y": {}}
@@ -1370,6 +1646,8 @@ class Sketch:
             elif t == "fix":
                 S.row(key(0), rid, row_coord(pix(on[0]), pl.ex, rel["at"][0] / scale))
                 S.row(key(1), rid, row_coord(pix(on[0]), pl.ey, rel["at"][1] / scale))
+            elif t == "on" and self._what(on[1]) == "spline":
+                S.row(key(), rid, row_on_spline(pl, pix(on[0]), cvix(on[1]), self.basis(on[1])))
             elif t == "on":
                 if self._what(on[1]) in ("line", "axis", "pair"):
                     S.row(key(), rid, row_ptline(pl, pix(on[0]), *lix(on[1])))
@@ -1464,6 +1742,12 @@ class Sketch:
                                                rel["sign"] * v))
                 else:
                     S.row(key(), rid, row_dist(pix(on[0]), pix(on[1]), v, pl.ex))
+            elif t == "length" and self._what(on[0]) == "spline":
+                g, D = self.basis(on[0]).gauss()
+                S.row(key(), rid, row_spline_len(cvix(on[0]), g, D, rel["value"] / scale))
+            elif t == "radius" and "u" in rel:
+                _, r1, r2 = self.basis(on[0]).rows(rel["u"], 2)
+                S.row(key(), rid, row_spline_radius(pl, cvix(on[0]), r1, r2, rel["sign"], rel["value"] / scale))
             elif t == "length" and self._what(on[0]) == "arc":
                 c = self.curves[on[0]]
                 S.row(key(), rid, row_arclen(pl, pix(c["c"]), pix(c["s"]), pix(c["e"]), rcol[on[0]], rel["value"] / scale))

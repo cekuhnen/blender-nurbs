@@ -333,13 +333,15 @@ def relations_for(sk, kind, picks):
     """[(kind, on)] the relation `kind` means on the picked things ([("point",
     id | "O") | ("curve", id | "X" | "Y")]); empty when it does not apply."""
     pts, lines, rounds, free = _split(sk, picks)
+    real = [p for p in pts if p != "O"]
     if free:
-        # a free-form curve: G1 / G2 at the end it shares with the other pick
+        # a free-form curve: G1 / G2 at the end it shares with the other pick, or a point on it
         if kind in ("tangent", "curvature") and not pts and len(free) + len(lines) + len(rounds) == 2:
             return [(kind, [free[0], (free[1:] + lines + rounds)[0]])]
+        if kind == "coincident" and len(real) == 1 and len(picks) == 2 and real[0] not in sk.curves[free[0]]["p"]:
+            return [("on", [real[0], free[0]])]
         return []
     own = [c for c in lines if c not in ("X", "Y")]
-    real = [p for p in pts if p != "O"]
     n = (len(pts), len(lines), len(rounds))
     if kind in ("horizontal", "vertical"):
         if own and not pts and not rounds and len(own) == len(lines):
@@ -447,6 +449,13 @@ def _find_curve(sk, uv, tol, kinds):
             L2 = float(d @ d)
             t = min(1.0, max(0.0, float((uv - A) @ d) / L2)) if L2 > 0 else 0.0
             dist = float(np.linalg.norm(uv - (A + t * d)))
+        elif c["t"] == "spline":
+            if c.get("cons") or len(c["p"]) < 2:
+                continue
+            try:
+                dist = float(np.linalg.norm(uv - sk.curve_at(cid, sk.nearest_u(cid, uv))))
+            except SketchError:
+                continue
         else:
             C = sk.pos(c["c"])
             dist = abs(float(np.linalg.norm(uv - C)) - c["r"])
@@ -488,6 +497,8 @@ def _nearest_on(sk, cid, q):
         d = B - A
         L2 = float(d @ d)
         return A + (min(1.0, max(0.0, float((q - A) @ d) / L2)) if L2 > 0 else 0.0) * d
+    if c["t"] == "spline":
+        return sk.curve_at(cid, sk.nearest_u(cid, q))
     C = sk.pos(c["c"])
     w = q - C
     n = float(np.linalg.norm(w))
@@ -519,8 +530,44 @@ def live_ref(ref):
         return dict(ref, co=[float(q[0]), float(q[1]), 0.0])
     if i not in sk.curves or ref.get("at") is None:
         return ref
-    q = _nearest_on(sk, i, ref["at"][:2])
+    try:
+        # (a free-form curve's radius is held at one parameter: the anchor stays there)
+        q = sk.curve_at(i, ref["u"]) if "u" in ref and sk.curves[i]["t"] == "spline" else _nearest_on(sk, i, ref["at"][:2])
+    except SketchError:
+        return ref
     return dict(ref, at=[float(q[0]), float(q[1]), 0.0])
+
+
+def live_el(ref):
+    """(world point, measurepair element) of an anchor tied to one line or
+    arc of a sketch ("sk": its id; a chain's curves are measured one by
+    one), or None: not on a line / arc, or the sketch is gone."""
+    from . import measurepair
+    obj = bpy.data.objects.get(ref.get("obj") or "")
+    if obj is None or not sko.is_sketch(obj) or ref.get("t") != "L":
+        return None
+    sk = reading(obj)["sk"]
+    c = sk.curves.get(ref.get("sk")) if sk is not None else None
+    if c is None or c["t"] not in ("line", "arc", "circle"):
+        return None
+    M = sko.matrix(obj)
+    W = _world(M, sko.polyline(sk, ref["sk"]))
+    s = float(np.linalg.norm(M[:3, 0]))
+    el = {"what": "curve", "key": ("S", obj.name, ref.get("ref")), "W": W, "size": float(np.ptp(W, axis=0).max()),
+          "P": W[len(W) // 2], "samples": measurepair._thin(W), "piece": ref["sk"]}
+    if c["t"] == "line":
+        A, B = W[0].copy(), W[-1].copy()
+        el.update(type="line", A=A, B=B, d=measurepair._unit(B - A), closest=measurepair._seg_closest(A, B),
+                  length=float(np.linalg.norm(B - A)))
+    else:
+        sw = 2.0 * math.pi if c["t"] == "circle" else sk.sweep(ref["sk"])
+        r = c["r"] * s
+        el.update(type="circle", C=_world(M, [sk.pos(c["c"])])[0], n=measurepair._unit(np.cross(M[:3, 0], M[:3, 1])), r=r,
+                  arc=(r, math.degrees(sw), c["t"] == "circle", 0.0), length=r * sw,
+                  closest=lambda Q: W[int(np.argmin(np.linalg.norm(W - np.asarray(Q, float), axis=1)))])
+    at = ref.get("at")
+    P = _world(M, [at[:2]])[0] if at is not None else el["P"]
+    return P, el
 
 
 def attach(scene, p, prefer=None):
@@ -560,7 +607,7 @@ def attach(scene, p, prefer=None):
             if abs(q[2]) > tol or ref.get("t") not in ("point", "L"):
                 continue
             i = ref.get("sk") if ref.get("sk") is not None else \
-                _find_point(sk, q[:2], tol) if ref["t"] == "point" else _find_curve(sk, q[:2], tol, ("line", "arc", "circle"))
+                _find_point(sk, q[:2], tol) if ref["t"] == "point" else _find_curve(sk, q[:2], tol, ("line", "arc", "circle", "spline"))
             if i is not None:
                 found[slot] = (i, q)
         if not named and len(found) < len(refs):
@@ -690,15 +737,21 @@ def _candidate(obj, sk, d):
         return None, "it is not measured along the sketch's X or Y"
     if kind == "radius":
         cid = sid("a", "L")
+        if ctype(cid) == "spline":
+            at = (d.get("a") or {}).get("at")
+            if at is None:
+                return None, "it is not on a curve of the sketch"
+            return ("radius", [cid], {"u": float(sk.nearest_u(cid, np.asarray(at[:2], float)))}), ""
         if ctype(cid) not in ("arc", "circle"):
-            return None, "it is not on an arc or circle of the sketch"
+            return None, "it is not on an arc, circle or curve of the sketch"
         return ("radius", [cid], {}), ""
     if kind == "length":
         cid = sid("a", "L")
-        if ctype(cid) not in ("line", "arc"):
-            return None, "only a line's or an arc's length can drive"
-        if any(len(sp["curves"]) > 1 for sp in (sk.splines or []) if any(c == cid for c, _ in sp["curves"])):
-            return None, "it measures the whole chain, not one line"
+        if ctype(cid) not in ("line", "arc", "spline"):
+            return None, "it is not on a line, arc or curve of the sketch"
+        if not (d.get("a") or {}).get("seg") and \
+                any(len(sp["curves"]) > 1 for sp in (sk.splines or []) if any(c == cid for c, _ in sp["curves"])):
+            return None, "it measures the whole chain, not one line (Length with S: one segment)"
         return ("length", [cid], {}), ""
     if kind == "angle":
         if d.get("c") is not None:
@@ -748,6 +801,8 @@ def bind(scene, p):
         return None, "it would over-define the sketch"
     sk.relation(rid)["pin"] = d.get("id")
     sko.save(obj, sk)
+    if "u" in more:
+        d["a"] = dict(d["a"], u=more["u"])              # the anchor stays at the parameter the radius is held at
     d["drive"] = {"obj": obj.name, "rid": rid}
     annotate.set_data(p, d)
     return rid, ""
@@ -1020,30 +1075,77 @@ class NPROTO_OT_sketch_remove_relation(bpy.types.Operator):
         return {'FINISHED'}
 
 
-def reference_of(tg, el, snap_obj):
-    """(measurepin ref, kind) of a Measure target for a sketch reference, or
-    (None, why not)."""
+REF_MODES = (None, "pierce", "trace")
+REF_MODE_NAMES = {None: "drop onto the sketch", "pierce": "pierce point", "trace": "plane's trace"}
+REF_NAMES = {"point": "a point", "line": "a line", "circle": "a circle", "curve": "a curve", "pierce": "a pierce point",
+             "trace": "a plane's trace", "face": "a face's outline"}
+
+
+def reference_of(tg, el, snap_obj, mode=None, sketch=None):
+    """(measurepin ref, kind) of a Measure target for a reference of the
+    sketch object `sketch`, or (None, why not). mode: None (the thing
+    dropped onto the sketch's plane: a point, a line, a circle, a free
+    curve, or "face": a face's outline), "pierce" (the point where a curve
+    goes through the plane) or "trace" (the line in which a flat face's, a
+    sketch's or a flat curve's plane cuts it)."""
     from . import measurepin
     if tg is None:
         return None, "nothing there"
+    if mode == "pierce":
+        if tg[0] != "L":
+            return None, "Pierce: a curve or an edge that goes through the sketch's plane"
+        return (measurepin.element_ref(tg[1], at=tg[2]), "pierce"), ""
+    if mode == "trace":
+        if tg[0] == "F":
+            return (measurepin.element_ref(tg[1], at=tg[2]), "trace"), ""
+        if tg[0] == "L":
+            other = bpy.data.objects.get(tg[1][1])
+            if sko._own_plane(other):
+                return ({"t": "obj", "obj": other.name}, "trace"), ""
+            return (measurepin.element_ref(tg[1]), "trace"), ""
+        return None, "Trace: a flat face, a sketch or a flat curve"
     if tg[0] == "point":
         return (measurepin.point_ref(tg[1], snap_obj), "point"), ""
     if tg[0] == "L":
         if el is None:
             return None, "it can't be read"
-        if el["type"] == "line":
-            return (measurepin.element_ref(tg[1]), "line"), ""
-        if el["type"] == "circle":
-            return (measurepin.element_ref(tg[1]), "circle"), ""
-        return None, "a free curve can't be a reference: Alt-click a point on it"
-    return None, "a point, a straight edge or line, or a circle"
+        kind = sko.curve_kind(sketch, el) if sketch is not None else \
+            el["type"] if el["type"] in ("line", "circle") else "curve"
+        return (measurepin.element_ref(tg[1]), kind), ""
+    if tg[0] == "F":
+        return (measurepin.element_ref(tg[1], at=tg[2]), "face"), ""
+    return None, "a point, a curve, an edge or a face"
 
 
 def add_reference(context, obj, ref, kind):
-    """A reference in the sketch obj; returns its id. Raises SketchError."""
-    rid = sko.add_reference(obj, ref, kind)
+    """A reference in the sketch obj (kind "face": one on each edge of the
+    face's outline); returns its id, or the ids for a face. Raises
+    SketchError."""
+    if kind == "face":
+        from . import subsel
+        other = bpy.data.objects.get(ref.get("obj") or "")
+        i = subsel._locate(other, "FACE", int(ref["i"]), ref.get("anchor"), subsel._size(other)) if other is not None else None
+        if i is None:
+            raise SketchError("the face is gone")
+        rid = sko.add_face(obj, other, i)
+    else:
+        rid = sko.add_reference(obj, ref, kind)
     _redraw()
     return rid
+
+
+def _face_outline(name, i):
+    """World polylines of the edges around face i of the NURBS object (the Reference tool's hover)."""
+    from . import store
+    other = bpy.data.objects.get(name)
+    if other is None:
+        return []
+    try:
+        M = sko.matrix(other)
+        edges = store.display(other)["edges"]
+        return [np.asarray(edges[k], float) @ M[:3, :3].T + M[:3, 3] for k in sko.face_edges(other, i) if k < len(edges)]
+    except Exception:
+        return []
 
 
 from .drawtools import REFRESH_KEYS, SketchMixin  # noqa: E402
@@ -1051,7 +1153,7 @@ from .measure import TargetMixin  # noqa: E402
 
 
 class NPROTO_OT_sketch_reference(SketchMixin, TargetMixin, bpy.types.Operator):
-    """Reference: click a point, a straight edge or line, or a circle of another object. It is dropped onto the sketch's plane and held there, so relations and dimensions can use it, and the sketch follows it when that object changes. Alt: a point on what is under the mouse"""
+    """Reference: click a point, a curve, an edge or a face of another object. It is dropped onto the sketch's plane and held there, so relations and dimensions can use it, and the sketch follows it when that object changes. P: the point where a curve goes through the sketch's plane. T: the line in which another plane cuts it (Tangent to it is G1 in 3D with a curve on that plane). Alt: a point on what is under the mouse"""
     bl_idname = "nproto.sketch_reference"
     bl_label = "Sketch Reference"
     bl_options = {'REGISTER'}
@@ -1068,7 +1170,7 @@ class NPROTO_OT_sketch_reference(SketchMixin, TargetMixin, bpy.types.Operator):
         self.sketch_start(context)
         self._A = None
         self._curves, self._els = {}, {}
-        self._tg, self._made = None, 0
+        self._tg, self._made, self._mode = None, 0, None
         context.window_manager.modal_handler_add(self)
         self._update(context, event)
         return {'RUNNING_MODAL'}
@@ -1094,12 +1196,19 @@ class NPROTO_OT_sketch_reference(SketchMixin, TargetMixin, bpy.types.Operator):
             el = self._el(tg[1])
             if el is not None:
                 refs.append(([Vector(p) for p in el["W"]], COL_REF, 3.5))
+        elif tg is not None and tg[0] == "F":
+            for W in _face_outline(tg[1][1], tg[1][2]):
+                refs.append(([Vector(p) for p in W], COL_REF, 3.5))
         draw.sketch_overlay["snap"] = snap
         draw.sketch_overlay["refs"] = refs
+        ask = {None: "click a point, a curve, an edge or a face of another object",
+               "pierce": "click a curve or an edge that goes through the sketch's plane",
+               "trace": "click a flat face, a sketch or a flat curve: the line its plane cuts the sketch in"}[self._mode]
         hints.show(context, f"Reference · {self._name}",
-                   [status(obj)[0] if obj is not None else "", f"{self._made} added" if self._made else
-                    "click a point, a straight edge or line, or a circle of another object"],
-                   [("Pick", [hints.key("Alt", "a point on what is under the mouse"),
+                   [status(obj)[0] if obj is not None else "", (f"{self._made} added · " if self._made else "") + ask],
+                   [("Pick", [hints.toggle("P", "pierce point", self._mode == "pierce"),
+                              hints.toggle("T", "plane's trace", self._mode == "trace"),
+                              hints.key("Alt", "a point on what is under the mouse"),
                               hints.key("Esc", "done")])],
                    [("MOUSE_LMB", "Add reference"), ("MOUSE_RMB", "Done"), ("EVENT_ESC", "Done")])
         context.area.tag_redraw()
@@ -1113,18 +1222,21 @@ class NPROTO_OT_sketch_reference(SketchMixin, TargetMixin, bpy.types.Operator):
         src = getattr(self, "_snap_obj", None)
         if tg[0] == "point" and src is None:
             src = owner_of(context.scene, tg[1], obj)   # a curve's end or CV: the curve it is on
-        got, why = reference_of(tg, el, src)
+        got, why = reference_of(tg, el, src, self._mode, obj)
         if got is None:
             self.report({'WARNING'}, f"Reference: {why}")
             return
         try:
-            add_reference(context, obj, *got)
+            rid = add_reference(context, obj, *got)
         except SketchError as exc:
             self.report({'WARNING'}, f"Reference: {exc}")
             return
         self._made += 1
         bpy.ops.ed.undo_push(message="Sketch Reference")
-        self.report({'INFO'}, f"{obj.name}: reference on a {got[1]}"
+        sk = sko.load(obj)
+        kind = got[1] if got[1] == "face" else next((e["t"] for e in sk.refs if e["id"] == rid), got[1])
+        self.report({'INFO'}, f"{obj.name}: reference on {REF_NAMES.get(kind, kind)}"
+                    + (f" ({len(rid)} edges)" if kind == "face" else "")
                     + (f" of {got[0].get('obj')}" if got[0].get("obj") else ""))
 
     def modal(self, context, event):
@@ -1140,6 +1252,10 @@ class NPROTO_OT_sketch_reference(SketchMixin, TargetMixin, bpy.types.Operator):
         elif event.type == 'LEFTMOUSE' and event.value == 'PRESS':
             self._update(context, event)
             self._take(context)
+            self._update(context, event)
+        elif event.value == 'PRESS' and event.type in {'P', 'T'} and not (event.ctrl or event.alt or event.oskey):
+            want = "pierce" if event.type == 'P' else "trace"
+            self._mode = None if self._mode == want else want
             self._update(context, event)
         elif event.value == 'PRESS' and event.type in {'ESC', 'RIGHTMOUSE', 'RET', 'NUMPAD_ENTER'}:
             self.sketch_end(context)
@@ -1267,13 +1383,19 @@ def _curve_colours(e):
     for cid, c in sk.curves.items():
         cc[cid] = COL_BAD if cid in red_c else COL_REF if c.get("cons") else \
             COL_FREE if rep["state"].get(cid) == "free" else COL_FIXED
-        for p in (c["p"] if c["t"] == "spline" else ([c["c"]] if c["t"] in ROUND else []) + sko._curve_points(sk, cid)):
+        for p in (_shown_cvs(c) if c["t"] == "spline" else ([c["c"]] if c["t"] in ROUND else []) + sko._curve_points(sk, cid)):
             free = any(rep["free"].get(p, (True, True)))
             pc[p] = COL_BAD if p in red_p else COL_FREE if free else COL_FIXED
+    inner = {p for c in sk.curves.values() if c["t"] == "spline" and c.get("cons") for p in c["p"][1:-1]}
     for p in sk.held:
-        if p in sk.points:
+        if p in sk.points and p not in inner:
             pc[p] = COL_BAD if p in red_p else COL_REF
     return cc, pc
+
+
+def _shown_cvs(c):
+    """The CVs of a free-form curve shown and picked as points (a reference curve: its two ends only)."""
+    return [c["p"][0], c["p"][-1]] if c.get("cons") else c["p"]
 
 
 def draw_view(ctx):
@@ -1409,7 +1531,8 @@ def glyph_sites(sk, unit=1.0):
     for e in sk.refs:                                   # a reference says so (a click removes it)
         at = mid(e["c"]) if e.get("c") in sk.curves else sk.pos(e["p"][0]) if e["p"] and e["p"][0] in sk.points else None
         if at is not None:
-            out.append((("ref", e["id"]), "Ref ?" if e.get("stale") else "Ref", at))
+            lab = {"pierce": "Pierce", "trace": "Trace"}.get(e["t"], "Ref")
+            out.append((("ref", e["id"]), lab + " ?" if e.get("stale") else lab, at))
     return out
 
 
@@ -1565,9 +1688,10 @@ value (Ctrl-click: driving / reference)"""
         if sk is None:
             return None
         M = sko.matrix(obj)
-        ids = sorted({p for cid in sk.curves for p in sko._curve_points(sk, cid)} | {p for p in sk.held if p in sk.points}
-                     | {c["c"] for c in sk.curves.values() if c["t"] in ROUND}
-                     | {p for c in sk.curves.values() if c["t"] == "spline" for p in c["p"]}) + ["O"]
+        inner = {p for c in sk.curves.values() if c["t"] == "spline" and c.get("cons") for p in c["p"][1:-1]}
+        ids = sorted(({p for cid in sk.curves for p in sko._curve_points(sk, cid)} | {p for p in sk.held if p in sk.points}
+                      | {c["c"] for c in sk.curves.values() if c["t"] in ROUND}
+                      | {p for c in sk.curves.values() if c["t"] == "spline" for p in c["p"]}) - inner) + ["O"]
         if ids:
             px = self._px(context, _world(M, [sk.pos(p) for p in ids]))
             d = np.linalg.norm(px - m, axis=1)
