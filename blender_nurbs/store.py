@@ -579,6 +579,9 @@ def _mesh_topology(T, n):
     return boundary, start, pair % n
 
 
+NEAREST_CELLS = 8_000_000     # numbers in one batch's distance table of nearest_rows (64 MB)
+
+
 def nearest_rows(flat, Q, batch=4096):
     """Index of the row of flat nearest to each point of Q: |q|^2 - 2 q.f + |f|^2
     as one matrix product per batch (an (m, k, 3) difference array per batch
@@ -587,6 +590,9 @@ def nearest_rows(flat, Q, batch=4096):
     Q = np.asarray(Q, float).reshape(-1, 3)
     f2 = np.einsum("ij,ij->i", flat, flat)
     out = np.empty(len(Q), np.int64)
+    # a batch times len(flat) table of at most NEAREST_CELLS numbers: 4096 rows against the 385 000 edge
+    # samples of a dense mesh's B-rep were 12 GB a batch
+    batch = max(16, min(batch, NEAREST_CELLS // max(len(flat), 1)))
     for s0 in range(0, len(Q), batch):
         q = Q[s0:s0 + batch]
         out[s0:s0 + batch] = np.argmin(f2[None, :] - 2.0 * (q @ flat.T), axis=1)
@@ -737,7 +743,7 @@ def _fill_small_loops(P, Nn, B, outb, edge_pts, tol, share=0.1):
         if E is None:
             E = edge_pts()
         if len(E):
-            d = np.min(np.linalg.norm(P[loop][:, None, :] - E[None, :, :], axis=2), axis=1)
+            d = np.linalg.norm(P[loop] - E[nearest_rows(E, P[loop])], axis=1)      # (never one loop x samples table)
             if np.mean(d < max(tol, 1e-3 * pr)) > 0.5:     # on the B-rep's edges: a real hole
                 continue
         poly = loop[::-1]                         # the fill runs against the open edges
