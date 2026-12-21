@@ -142,6 +142,7 @@ GROUPS = (
         ), {NURBS}),
         ("Join", (
             (_t("nproto.join", icon='AUTOMERGE_ON'), _t("nproto.unjoin", icon='AUTOMERGE_OFF')),
+            (_t("nproto.duplicate_faces", icon='DUPLICATE'),),
             (_t("nproto.remove_edges", icon='EDGESEL'),
              ("nproto.remove_edges", "Remove Redundant Edges", 'X', {"all_edges": True})),
         ), {NURBS}),
