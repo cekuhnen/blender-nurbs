@@ -30,7 +30,7 @@ import bpy
 import numpy as np
 
 from . import sketch as sko
-from .sketchsolve import DIMENSIONS, SketchError
+from .sketchsolve import DIMENSIONS, MODES, ROUND, SketchError
 
 COL_FREE = (0.30, 0.62, 1.0, 1.0)
 COL_FIXED = (0.03, 0.03, 0.03, 1.0)
@@ -47,14 +47,16 @@ POINT_PX, CURVE_PX = 10.0, 7.0
 FIND_TOL = 1e-4             # of the sketch's size: a dimension's anchor on a sketch point / curve
 
 LABELS = {"coincident": "\u25cf", "on": "on", "horizontal": "H", "vertical": "V", "parallel": "//",
-          "perpendicular": "\u22a5", "tangent": "T", "midpoint": "M", "equal": "=", "fix": "Fix",
+          "perpendicular": "\u22a5", "tangent": "T", "curvature": "G2", "midpoint": "M", "equal": "=", "fix": "Fix",
           "symmetric": "Sym"}
 NAMES = {"coincident": "Coincident", "on": "On Curve", "horizontal": "Horizontal", "vertical": "Vertical",
-         "parallel": "Parallel", "perpendicular": "Perpendicular", "tangent": "Tangent", "midpoint": "Midpoint",
+         "parallel": "Parallel", "perpendicular": "Perpendicular", "tangent": "Tangent", "curvature": "Curvature (G2)",
+         "midpoint": "Midpoint",
          "equal": "Equal", "fix": "Fix", "symmetric": "Symmetric", "distance": "Distance", "length": "Length",
          "angle": "Angle", "radius": "Radius"}
 KEYS = {"H": "horizontal", "V": "vertical", "C": "coincident", "P": "parallel", "N": "perpendicular",
-        "T": "tangent", "E": "equal", "M": "midpoint", "F": "fix", "S": "symmetric"}
+        "T": "tangent", "K": "curvature", "E": "equal", "M": "midpoint", "F": "fix", "S": "symmetric"}
+MODE_NAMES = {"free": "Free", "rigid": "Rigid", "scalable": "Scalable"}
 
 _state = {}                 # object name -> {"raw", "sk", "rep", "lines"}: the overlay's reading of a sketch
 GLYPHS = {}                 # region pointer -> [(relation id, x0, y0, x1, y1)]
@@ -267,14 +269,20 @@ def _split(sk, picks):
     pts = [i for t, i in picks if t == "point"]
     cvs = [i for t, i in picks if t == "curve"]
     lines = [c for c in cvs if c in ("X", "Y") or sk.curves[c]["t"] == "line"]
-    rounds = [c for c in cvs if c not in lines]
-    return pts, lines, rounds
+    free = [c for c in cvs if c not in lines and sk.curves[c]["t"] == "spline"]
+    rounds = [c for c in cvs if c not in lines and c not in free]
+    return pts, lines, rounds, free
 
 
 def relations_for(sk, kind, picks):
     """[(kind, on)] the relation `kind` means on the picked things ([("point",
     id | "O") | ("curve", id | "X" | "Y")]); empty when it does not apply."""
-    pts, lines, rounds = _split(sk, picks)
+    pts, lines, rounds, free = _split(sk, picks)
+    if free:
+        # a free-form curve: G1 / G2 at the end it shares with the other pick
+        if kind in ("tangent", "curvature") and not pts and len(free) + len(lines) + len(rounds) == 2:
+            return [(kind, [free[0], (free[1:] + lines + rounds)[0]])]
+        return []
     own = [c for c in lines if c not in ("X", "Y")]
     real = [p for p in pts if p != "O"]
     n = (len(pts), len(lines), len(rounds))
@@ -327,8 +335,19 @@ def relate(obj, kind, picks):
     todo = relations_for(sk, kind, picks)
     if not todo:
         raise SketchError(f"{NAMES.get(kind, kind)} does not apply to what is picked")
+    for k, on in todo:
+        if k == "curvature":                            # G2 holds G1: a Tangent between the two would only repeat it
+            for r in [r for r in sk.relations if r["t"] == "tangent" and "end" in r and set(map(str, r["on"])) == set(map(str, on))]:
+                sk.remove(r["id"])
     made = [sk.add(k, *on) for k, on in todo]
     return sko._finish(obj, sk, sk.solve()), made
+
+
+def set_mode(obj, cid, mode):
+    """A free-form curve of the sketch free, rigid or scalable; solves. Returns the report."""
+    sk = sko.load(obj)
+    sk.set_mode(cid, mode)
+    return sko._finish(obj, sk, sk.solve())
 
 
 def remove_relation(obj, rid):
@@ -849,13 +868,16 @@ def take_object(context, op, obj):
     """A curve object a shape tool (Circle, Arc, Rectangle, Slot, Polygon)
     just made goes into the current sketch when it lies on its plane and is
     made of lines and arcs. Returns True when it did (obj is gone then)."""
+    from . import features
     host = current(context)
     if host is None or obj is None or obj is host or obj.type != 'CURVE':
         return False
+    if features.history_inputs(obj):
+        return False                                    # a curve that follows other objects stays its own
     try:
         if sko.sync(host) == "edited":
             return False
-        rep, new, kept = sko.absorb(host, [obj])
+        rep, new, kept = sko.absorb(host, [obj], auto=bool(getattr(host.data, "nproto_sketch_auto", True)))
     except SketchError as exc:
         op.report({'INFO'}, f"{host.name}: {exc}. Drawn as a free curve")
         return False
@@ -880,7 +902,7 @@ def _world(M, uv):
 def _axis_len(e):
     sk = e["sk"]
     pts = [np.abs(np.asarray(p, float)).max() for p in sk.points.values()] if sk and sk.points else []
-    r = [np.abs(sk.pos(c["c"])).max() + c["r"] for c in sk.curves.values() if c["t"] != "line"] if sk else []
+    r = [np.abs(sk.pos(c["c"])).max() + c["r"] for c in sk.curves.values() if c["t"] in ROUND] if sk else []
     return 1.15 * max(pts + r + [0.0]) or 1.0
 
 
@@ -900,7 +922,7 @@ def _curve_colours(e):
     red_c |= {c for c in bad if c in sk.curves}                     # an arc that can't close
     for cid, c in sk.curves.items():
         cc[cid] = COL_BAD if cid in red_c else COL_FREE if rep["state"].get(cid) == "free" else COL_FIXED
-        for p in ([c["c"]] if c["t"] != "line" else []) + sko._curve_points(sk, cid):
+        for p in (c["p"] if c["t"] == "spline" else ([c["c"]] if c["t"] in ROUND else []) + sko._curve_points(sk, cid)):
             free = any(rep["free"].get(p, (True, True)))
             pc[p] = COL_BAD if p in red_p else COL_FREE if free else COL_FIXED
     return cc, pc
@@ -941,6 +963,10 @@ def draw_view(ctx):
                 by.setdefault(cc.get(cid, COL_FREE), []).append(np.stack([W[:-1], W[1:]], axis=1).reshape(-1, 3))
             for col, segs in by.items():
                 draw._draw_lines(np.vstack(segs), col, 2.5)
+            for c in e["sk"].curves.values():           # a free-form curve's hull
+                if c["t"] == "spline":
+                    H = _world(M, [e["sk"].points[p] for p in c["p"]] + ([e["sk"].points[c["p"][0]]] if c["cyclic"] else []))
+                    draw._draw_lines(np.stack([H[:-1], H[1:]], axis=1).reshape(-1, 3), (0.62, 0.62, 0.62, 0.55), 1.0)
             pts = {}
             for p, col in pc.items():
                 pts.setdefault(col, []).append(e["sk"].points[p])
@@ -981,6 +1007,7 @@ def glyph_sites(sk, unit=1.0):
     mid = lambda ref: None if ref in ("X", "Y") else \
         0.5 * (sk.pos(ref[0]) + sk.pos(ref[1])) if isinstance(ref, list) else \
         0.5 * (sk.pos(sk.curves[ref]["p"][0]) + sk.pos(sk.curves[ref]["p"][1])) if sk.curves[ref]["t"] == "line" else \
+        sk.pos(sk.curves[ref]["p"][len(sk.curves[ref]["p"]) // 2]) if sk.curves[ref]["t"] == "spline" else \
         sk.pos(sk.curves[ref]["c"]) + sk.curves[ref]["r"] * np.array([math.sqrt(0.5), math.sqrt(0.5)])
     site = lambda ref: mid(ref) if (isinstance(ref, list) or ref in sk.curves or ref in ("X", "Y")) else sk.pos(ref)
     for r in sk.relations:
@@ -1000,6 +1027,8 @@ def glyph_sites(sk, unit=1.0):
             out += [(rid, lab, sk.pos(on[0])), (rid, lab, sk.pos(on[1]))]
         elif t in ("horizontal", "vertical") and len(on) == 2:
             out.append((rid, lab, 0.5 * (sk.pos(on[0]) + sk.pos(on[1]))))
+        elif "end" in r:                                # a free-form curve's end: at the joint
+            out.append((rid, "G1" if t == "tangent" else lab, sk.pos(sk.end(on[0], r["end"][0]))))
         elif t == "tangent":
             a, b = on
             if isinstance(a, list) or a in ("X", "Y") or sk.curves[a]["t"] == "line":
@@ -1018,6 +1047,9 @@ def glyph_sites(sk, unit=1.0):
                 m = mid(o)
                 if m is not None:
                     out.append((rid, lab, m))
+    for cid, c in sk.curves.items():                    # a rigid / scalable curve says so (a click frees it)
+        if c["t"] == "spline" and c.get("mode") in ("rigid", "scalable"):
+            out.append((("mode", cid), MODE_NAMES[c["mode"]], mid(cid)))
     return out
 
 
@@ -1168,7 +1200,8 @@ value (Ctrl-click: driving / reference)"""
             return None
         M = sko.matrix(obj)
         ids = sorted({p for cid in sk.curves for p in sko._curve_points(sk, cid)}
-                     | {c["c"] for c in sk.curves.values() if c["t"] != "line"}) + ["O"]
+                     | {c["c"] for c in sk.curves.values() if c["t"] in ROUND}
+                     | {p for c in sk.curves.values() if c["t"] == "spline" for p in c["p"]}) + ["O"]
         if ids:
             px = self._px(context, _world(M, [sk.pos(p) for p in ids]))
             d = np.linalg.norm(px - m, axis=1)
@@ -1217,6 +1250,7 @@ value (Ctrl-click: driving / reference)"""
                           hints.key("click", "a driving dimension: type its value"),
                           hints.key("Ctrl click", "dimension: driving / reference"),
                           hints.key("X", "remove the relation under the mouse"),
+                          hints.key("R", "a free-form curve: free / rigid / scalable"),
                           hints.toggle("A", "relations from snaps", bool(getattr(obj.data, "nproto_sketch_auto", True))),
                           hints.key("Esc", "drop the picks / done")])]
         hints.show(context, f"Sketch · {obj.name}", state, rows,
@@ -1283,13 +1317,38 @@ value (Ctrl-click: driving / reference)"""
         obj = self._obj()
         sk = reading(obj)["sk"]
         try:
-            name = NAMES[sk.relation(rid)["t"]]
-            remove_relation(obj, rid)
-        except SketchError as exc:
+            if isinstance(rid, tuple):                  # a curve's Rigid / Scalable mark
+                name = MODE_NAMES[sk.curves[rid[1]].get("mode", "free")]
+                set_mode(obj, rid[1], "free")
+            else:
+                name = NAMES[sk.relation(rid)["t"]]
+                remove_relation(obj, rid)
+        except (SketchError, KeyError) as exc:
             self.report({'WARNING'}, str(exc))
             return
         bpy.ops.ed.undo_push(message="Remove Sketch Relation")
         self.report({'INFO'}, f"Removed {name} · {self._say(obj)}")
+
+    def _cycle_mode(self, context, event):
+        """R: the picked (else hovered) free-form curve free -> rigid -> scalable."""
+        obj = self._obj()
+        sk = reading(obj)["sk"]
+        h = _tool["hover"]
+        cands = [i for t, i in _tool["picks"] if t == "curve"] or ([h[1]] if h and h[0] == "curve" else [])
+        cands = [i for i in cands if i in sk.curves and sk.curves[i]["t"] == "spline"]
+        if not cands:
+            self.report({'INFO'}, "R: pick (or point at) a free-form curve to make it rigid or scalable")
+            return
+        try:
+            for cid in cands:
+                mode = MODES[(MODES.index(sk.curves[cid].get("mode", "free")) + 1) % len(MODES)]
+                set_mode(obj, cid, mode)
+        except SketchError as exc:
+            self.report({'WARNING'}, str(exc))
+            return
+        _tool["picks"] = []
+        bpy.ops.ed.undo_push(message="Sketch Curve Mode")
+        self.report({'INFO'}, f"{MODE_NAMES[mode]} · {self._say(obj)}")
 
     def _press(self, context, event):
         from . import annotate
@@ -1324,7 +1383,7 @@ value (Ctrl-click: driving / reference)"""
         sk = reading(obj)["sk"]
         P = self._on_plane(context, self._mouse(context, event))
         d = {"what": h, "mouse": self._mouse(context, event), "moved": False, "P0": P}
-        if h[0] == "curve" and h[1] in sk.curves and sk.curves[h[1]]["t"] == "line":
+        if h[0] == "curve" and h[1] in sk.curves and sk.curves[h[1]]["t"] in ("line", "spline"):
             M = sko.matrix(obj)
             d["ends"] = {p: _world(M, [sk.pos(p)])[0] for p in sk.curves[h[1]]["p"]}
         self._drag = d
@@ -1348,7 +1407,7 @@ value (Ctrl-click: driving / reference)"""
                 sko.drag_quiet(obj, {i: P})
             elif "ends" in d and d["P0"] is not None:
                 sko.drag_quiet(obj, {p: W + (P - d["P0"]) for p, W in d["ends"].items()})
-            else:
+            elif reading(obj)["sk"].curves[i]["t"] in ROUND:
                 sk = reading(obj)["sk"]
                 C = _world(sko.matrix(obj), [sk.pos(sk.curves[i]["c"])])[0]
                 r = float(np.linalg.norm(P - C))
@@ -1439,6 +1498,9 @@ value (Ctrl-click: driving / reference)"""
             self._update(context, event)
         elif event.value == 'PRESS' and event.type == 'A' and not _tool["picks"] and not event.ctrl:
             obj.data.nproto_sketch_auto = not obj.data.nproto_sketch_auto
+            self._update(context, event)
+        elif event.value == 'PRESS' and event.type == 'R' and not (event.ctrl or event.alt or event.oskey):
+            self._cycle_mode(context, event)
             self._update(context, event)
         elif event.value == 'PRESS' and event.type in KEYS and not (event.ctrl or event.alt or event.oskey):
             if _tool["picks"]:

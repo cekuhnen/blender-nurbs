@@ -507,6 +507,177 @@ def more_relations():
 
 more_relations()
 
+# --- free-form curves: G1 / G2 ends, rigid and scalable, an arc's length --------------------------------
+def free_form():
+    # the new rows against finite differences
+    def rows6(pl, d, z):
+        P = [np.arange(d * k, d * k + d) for k in range(6)]
+        s = len(z) - 2
+        out = {"curv line": ss.row_curv(pl, P[0], P[1], P[2], 0.6), "curv arc": ss.row_curv(pl, P[0], P[1], P[2], 0.6, ir=s, side=-1.0),
+               "curv curve": ss.row_curv(pl, P[0], P[1], P[2], 0.6, other=(P[3], P[4], P[5], -0.4)),
+               "curv joined": ss.row_curv(pl, P[0], P[1], P[2], 0.6, other=(P[0], P[4], P[5], 0.7)),
+               "arc length": ss.row_arclen(pl, P[0], P[1], P[2], s, 0.9)}
+        if d == 2:
+            M = np.array([[0.4, -1.3], [1.3, 0.4]])
+            out["similar x"] = ss.row_similar(P[0], P[1], P[2], M, pl.ex)
+            out["similar y"] = ss.row_similar(P[0], P[1], P[2], M, pl.ey)
+        return out
+    worst = {}
+    for trial in range(20):
+        z2 = np.concatenate([rng.normal(size=12), rng.uniform(0.5, 2.0, size=2)])
+        for name, row in rows6(Plane(), 2, z2).items():
+            scale = max(1.0, float(np.abs(row[1](z2)[1]).max()))
+            worst[name] = max(worst.get(name, 0.0), fd_error(row, z2) / scale)
+        q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        pl3 = Plane(q[:, 0], q[:, 1])
+        uv = rng.normal(size=(6, 2))
+        z3 = np.concatenate([(np.outer(uv[:, 0], q[:, 0]) + np.outer(uv[:, 1], q[:, 1])).ravel(), rng.uniform(0.5, 2.0, size=2)])
+        for name, row in rows6(pl3, 3, z3).items():
+            scale = max(1.0, float(np.abs(row[1](z3)[1]).max()))
+            worst["3D " + name] = max(worst.get("3D " + name, 0.0), fd_error(row, z3) / scale)
+    bad = {k: v for k, v in worst.items() if v > 1e-6}
+    check("free-form rows: gradients match finite differences (curvature, similar, arc length; 2D and 3D)", not bad,
+          f"worst {max(worst.values()):.1e} {bad}")
+    check("knots of an open Endpoint spline: uniform and Bezier",
+          ss._knots(6, 4, False) == [0, 0, 0, 0, 1, 2, 3, 3, 3, 3] and ss._knots(4, 4, False) == [0, 0, 0, 0, 1, 1, 1, 1]
+          and ss._knots(7, 4, True) == [0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2] and ss._knots(5, 3, True) == [0, 0, 0, 1, 1, 2, 2, 2])
+
+    # a line, then a free-form curve from its end
+    s = Sketch()
+    A, B = s.point(0, 0), s.point(2, 0)
+    ln = s.line(A, B)
+    cv = s.spline([(2, 0), (3, 0.5), (4, 1.0), (5, 0.0)], order=4)
+    c = s.curves[cv]
+    check("a free-form curve: its CVs are points of the sketch, 8 freedoms + the line's 4", s.solve()["dof"] == 12
+          and len(c["p"]) == 4 and s.end(cv, 0) == c["p"][0] and s.end(cv, 1) == c["p"][3])
+    try:
+        s.add("tangent", cv, ln)
+        msg = ""
+    except ss.SketchError as exc:
+        msg = str(exc)
+    check("tangent before the curve ends on the line is refused", "join" in msg, msg)
+    s.add("coincident", c["p"][0], B)
+    g1 = s.add("tangent", cv, ln)
+    rep = s.solve()
+    cr = lambda u, v: float(u[0] * v[1] - u[1] * v[0])
+    a = pos(s, c["p"][1])[0] - pos(s, c["p"][0])[0]
+    u = pos(s, B)[0] - pos(s, A)[0]
+    check("G1 with the line: the curve leaves along it, the same way on (one freedom less)",
+          rep["ok"] and rep["dof"] == 9 and abs(cr(a, u)) < 1e-10 and float(a @ u) > 0.5 and s.relation(g1)["end"] == [0], (rep["dof"], a, u))
+    s.remove(g1)
+    g2 = s.add("curvature", ln, cv)                 # (either order)
+    rep = s.solve()
+    P = pos(s, *c["p"])
+    u = pos(s, B)[0] - pos(s, A)[0]
+    check("G2 with the line: the first three CVs in line with it (two freedoms less), no curvature at the end",
+          rep["ok"] and rep["dof"] == 8 and abs(cr(P[1] - P[0], u)) < 1e-10 and abs(cr(P[2] - P[0], u)) < 1e-9
+          and float(np.abs(P - [(2, 0), (3, 0.5), (4, 1.0), (5, 0.0)]).max()) < 0.75
+          and abs(s.end_bend(cv, 0)[1]) < 1e-9 and s.relation(g2)["on"] == [cv, ln], (rep["dof"], P))
+    s.add("fix", A)
+    s.add("fix", B)
+    s.solve()
+    rep = s.drag({c["p"][2]: (4.0, 2.0)})
+    P = pos(s, *c["p"])
+    check("... the line fixed, CV 3 dragged off it: it can only slide along the line, the curve stays G2",
+          abs(cr(P[2] - P[0], u)) < 1e-9 and abs(cr(P[1] - P[0], u)) < 1e-9 and close(pos(s, A, B), [pos(s, A)[0], P[0]])
+          and abs(s.end_bend(cv, 0)[1]) < 1e-9 and float(np.linalg.norm(P[2] - (4.0, 2.0))) > 0.5, (P, rep["reached"]))
+    d2 = Sketch.from_dict(json.loads(json.dumps(s.to_dict())))
+    check("the record round-trips with a free-form curve and its end relation", d2.to_dict() == s.to_dict()
+          and d2.solve()["dof"] == 4)
+
+    # an arc, then a curve from its end: tangent, then the arc's curvature
+    s = Sketch()
+    O, S_, E = s.point(0, 0), s.point(1, 0), s.point(0, 1)
+    arc = s.arc(O, S_, E)
+    for q in (O, S_, E):
+        s.add("fix", q)
+    cv = s.spline([(0, 1), (-0.5, 1.3), (-1.2, 0.9), (-1.5, 0.0)], order=4)
+    c = s.curves[cv]
+    s.add("coincident", c["p"][0], E)
+    g1 = s.add("tangent", cv, arc)
+    rep = s.solve()
+    P = pos(s, *c["p"])
+    check("G1 with an arc: the curve leaves square to the radius, away from the arc",
+          rep["ok"] and abs(P[1, 1] - 1.0) < 1e-10 and P[1, 0] < -0.1 and s.relation(g1)["side"] == 1, P)
+    s.remove(g1)
+    g2 = s.add("curvature", cv, arc)
+    rep = s.solve()
+    t, k = s.end_bend(cv, 0)
+    check("G2 with an arc: the curve starts with the arc's curvature (1 / r), bending the arc's way",
+          rep["ok"] and close(t, (-1, 0)) and abs(k - 1.0) < 1e-9 and rep["dof"] == 4, (t, k, rep["dof"]))
+    s.add("radius", arc, value=1.0)
+    rep = s.solve()
+    check("... a radius on the fixed arc repeats what is held (redundant)", rep["redundant"] != [] and rep["ok"], rep["problems"])
+
+    # two free-form curves meeting end to start
+    s = Sketch()
+    a_ = s.spline([(-3, 1), (-2, 2), (-1, 1.5), (0, 0)], order=4)
+    b_ = s.spline([(0, 0), (1, 0.3), (2, 1), (3, 0), (4, 1)], order=4)
+    ca, cb = s.curves[a_], s.curves[b_]
+    s.add("coincident", cb["p"][0], ca["p"][-1])
+    g1 = s.add("tangent", a_, b_)
+    rep = s.solve()
+    (ta, ka), (tb, kb) = s.end_bend(a_, 1), s.end_bend(b_, 0)
+    check("G1 between two curves: their end tangents in line, opposite ways in (a smooth joint)",
+          rep["ok"] and abs(ta[0] * tb[1] - ta[1] * tb[0]) < 1e-10 and float(ta @ tb) < -0.99
+          and s.relation(g1)["end"] == [1, 0] and s.relation(g1)["sense"] == 1 and rep["dof"] == 15, (ta, tb, rep["dof"]))
+    s.remove(g1)
+    s.add("curvature", a_, b_)
+    rep = s.solve()
+    (ta, ka), (tb, kb) = s.end_bend(a_, 1), s.end_bend(b_, 0)
+    check("G2 between two curves: the same curvature through the joint (their inward bends cancel)",
+          rep["ok"] and abs(ka + kb) < 1e-9 and abs(ka) > 1e-3 and float(ta @ tb) < -0.99 and rep["dof"] == 14, (ka, kb, rep["dof"]))
+    rep = s.drag({cb["p"][2]: (2.0, 2.5)})
+    (ta, ka), (tb, kb) = s.end_bend(a_, 1), s.end_bend(b_, 0)
+    check("... still G2 after dragging a CV next to the joint", rep["ok"] and abs(ka + kb) < 1e-9
+          and abs(ta[0] * tb[1] - ta[1] * tb[0]) < 1e-10, (ka, kb))
+
+    # rigid and scalable
+    s = Sketch()
+    cv = s.spline([(0, 0), (1, 2), (3, 2.5), (4, 0.5), (6, 1)], order=4)
+    c = s.curves[cv]
+    P0 = pos(s, *c["p"])
+    shape = lambda P: np.linalg.norm(P[:, None] - P[None], axis=2)
+    s.set_mode(cv, "rigid")
+    rep = s.solve()
+    check("a rigid curve: 3 freedoms, not 10", rep["dof"] == 3 and rep["ok"], rep["dof"])
+    rep = s.drag({c["p"][4]: (5.0, 4.0)})
+    P1 = pos(s, *c["p"])
+    check("... dragged by its last CV: it moves and turns as one piece", close(shape(P1), shape(P0), 1e-9)
+          and float(np.abs(P1 - P0).max()) > 0.5, float(np.abs(shape(P1) - shape(P0)).max()))
+    s.set_mode(cv, "scalable")
+    rep = s.solve()
+    check("a scalable curve: 4 freedoms", rep["dof"] == 4, rep["dof"])
+    f0 = s.add("fix", c["p"][0])
+    rep = s.drag({c["p"][4]: tuple(2.0 * (P1[4] - P1[0]) + P1[0])})
+    P2 = pos(s, *c["p"])
+    check("... its first CV fixed, the last dragged twice as far out: every distance doubles",
+          close(shape(P2), 2.0 * shape(P1), 1e-8) and close(P2[0], P1[0]), float(np.abs(shape(P2) - 2 * shape(P1)).max()))
+    s.set_mode(cv, "free")
+    check("free again: 10 freedoms less the fixed CV's 2", s.solve()["dof"] == 8 and "ref" not in s.curves[cv])
+    s.set_mode(cv, "rigid")
+    s.add("distance", c["p"][0], c["p"][4], value=1.0)
+    rep = s.solve()
+    check("a dimension across a rigid curve that asks for another size: a conflict, the dimension named",
+          not rep["ok"] and rep["suggest"] == s.relations[-1]["id"], rep["problems"])
+
+    # an arc's length drives
+    s = Sketch()
+    O, S_, E = s.point(0, 0), s.point(1, 0), s.point(0, 1)
+    arc = s.arc(O, S_, E)
+    s.add("fix", O)
+    s.add("fix", S_)
+    s.add("radius", arc, value=1.0)
+    ln = s.add("length", arc, value=2.0)
+    rep = s.solve()
+    check("an arc's length as a dimension: radius 1, length 2 -> a sweep of 2 radians", rep["ok"] and rep["dof"] == 0
+          and abs(s.sweep(arc) - 2.0) < 1e-10 and abs(s.measure(ln) - 2.0) < 1e-10, (s.sweep(arc), rep["dof"]))
+    s.set_value(ln, 4.0)
+    rep = s.solve()
+    check("... 4: past half a turn (a sweep of 4 radians), not flipped", rep["ok"] and abs(s.sweep(arc) - 4.0) < 1e-9, s.sweep(arc))
+
+free_form()
+
 # --- the core on 3D points: the same rectangle on a tilted plane ------------------------------------
 q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
 pl3, nrm, org = Plane(q[:, 0], q[:, 1]), q[:, 2], np.array([0.3, -0.2, 0.5])

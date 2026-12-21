@@ -2253,6 +2253,13 @@ class NPROTO_OT_draw_curve(SketchMixin, bpy.types.Operator):
         obj = add_curve(context, "NURBS Curve", [sp], edit)
         if edit is None:
             mark_sketch_normal(obj, d.get("normal"))
+            from . import sketchui
+            host = sketchui.current(context)
+            srcs_ = [d.get(k) for k, e in (("start", "0"), ("end", "1")) if e in specs]
+            if host is not None and all(s_ and s_[0] == host.name for s_ in srcs_) \
+                    and sketchui.take_object(context, self, obj):
+                # into the constrained sketch being worked on: its G1 / G2 ends are kept as relations there
+                return {'FINISHED'}
             _select_new(context, [obj])
         info = f"Curve: degree {sp['order'] - 1}, {len(sp['points'])} CVs" + (", closed" if sp["cyclic"] else "")
         lines = [info]

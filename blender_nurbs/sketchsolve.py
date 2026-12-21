@@ -286,6 +286,79 @@ def row_cc(ic1, ir1, ic2, ir2, s1, s2, fallback):
     return ix, fn
 
 
+def _kappa(pl, a, b):
+    """cross(a, b) / |a|^3 -- the bend a curve leaves a point with, a its
+    first leg and b its second -- and its gradients by a and b."""
+    n2 = float(a @ a)
+    if n2 < TINY * TINY:
+        raise Degenerate()
+    n3 = n2 * math.sqrt(n2)
+    cr = pl.cross(a, b)
+    return cr / n3, -pl.perp(b) / n3 - 3.0 * cr * a / (n3 * n2), pl.perp(a) / n3
+
+
+def row_curv(pl, i0, i1, i2, fac, ir=None, side=0.0, other=None):
+    """The curvature a free-form curve leaves its end with (CVs P0, P1, P2
+    inwards; fac: its degree, knot and weight factor) = 0 (a line), =
+    side / z[ir] (an arc; side: its centre left (1) or right (-1) of the way
+    in), or + the same of another curve's end (other = (j0, j1, j2, fac2),
+    both ways in from the joint: a smooth joint has them cancel)."""
+    ix = [i0, i1, i2] + ([[ir]] if ir is not None else []) + (list(other[:3]) if other is not None else [])
+    ix = np.concatenate(ix)
+
+    def fn(z):
+        k, ga, gb = _kappa(pl, z[i1] - z[i0], z[i2] - z[i1])
+        v, g = fac * k, [-fac * ga, fac * (ga - gb), fac * gb]
+        if ir is not None:
+            v -= side / z[ir]
+            g.append([side / (z[ir] * z[ir])])
+        if other is not None:
+            j0, j1, j2, f2 = other
+            k2, ha, hb = _kappa(pl, z[j1] - z[j0], z[j2] - z[j1])
+            v += f2 * k2
+            g += [-f2 * ha, f2 * (ha - hb), f2 * hb]
+        return v, np.concatenate(g)
+    return ix, fn
+
+
+def row_similar(ip, ia, ib, M, e):
+    """(P - A - M (B - A)) . e = 0: P keeps its place in the shape A, B span
+    (M: the turn and stretch that takes B - A to P - A in the kept shape)."""
+    e = np.asarray(e, float)
+    Me = M.T @ e
+    g = np.concatenate([e, -e + Me, -Me])
+    return np.concatenate([ip, ia, ib]), lambda z: (float((z[ip] - z[ia] - M @ (z[ib] - z[ia])) @ e), g)
+
+
+def row_arclen(pl, ic, is_, ie, ir, value):
+    """r * sweep = value: an arc's length (counter-clockwise from S to E)."""
+    ix = np.concatenate([ic, is_, ie, [ir]])
+
+    def fn(z):
+        a, b = z[is_] - z[ic], z[ie] - z[ic]
+        na, nb = float(a @ a), float(b @ b)
+        if na < TINY * TINY or nb < TINY * TINY:
+            raise Degenerate()
+        th = math.atan2(pl.cross(a, b), float(a @ b)) % (2.0 * math.pi)
+        ga, gb = -pl.perp(a) / na, pl.perp(b) / nb
+        r = z[ir]
+        return r * th - value, np.concatenate([-r * (ga + gb), r * ga, r * gb, [th]])
+    return ix, fn
+
+
+def _knots(n, order, bezier):
+    """Blender's knots of an open spline with Endpoint on (n points)."""
+    rep = max(1, order - 1) if bezier else 1
+    U, cur, r = [], 0.0, order
+    for _ in range(n):
+        U.append(cur)
+        r -= 1
+        if r == 0:
+            cur += 1.0
+            r = rep
+    return U + [cur] * order
+
+
 # --------------------------------------------------------------------------
 # The core
 # --------------------------------------------------------------------------
@@ -616,8 +689,10 @@ class System:
 
 FRAME = ("O", "X", "Y")
 DIMENSIONS = ("distance", "length", "angle", "radius")
-KINDS = ("coincident", "on", "horizontal", "vertical", "parallel", "perpendicular", "tangent", "midpoint", "equal",
-         "fix", "symmetric") + DIMENSIONS
+KINDS = ("coincident", "on", "horizontal", "vertical", "parallel", "perpendicular", "tangent", "curvature", "midpoint",
+         "equal", "fix", "symmetric") + DIMENSIONS
+ROUND = ("arc", "circle")
+MODES = ("free", "rigid", "scalable")
 
 
 def _sign(v):
@@ -625,13 +700,15 @@ def _sign(v):
 
 
 class Sketch:
-    """Points, lines, arcs (counter-clockwise from start to end) and circles
-    in the sketch plane's coordinates, and the relations between them. Points,
-    curves and relations share one id counter; a relation's id is its age."""
+    """Points, lines, arcs (counter-clockwise from start to end), circles and
+    free-form curves (splines: their CVs are points) in the sketch plane's
+    coordinates, and the relations between them. Points, curves and relations
+    share one id counter; a relation's id is its age."""
 
     def __init__(self):
         self.points = {}        # id -> [u, v]
         self.curves = {}        # id -> {"t": "line", "p": [a, b]} | {"t": "arc", "c", "s", "e", "r"} | {"t": "circle", "c", "r"}
+        #                               | {"t": "spline", "p": [CVs], "order", "cyclic", "endpoint", "bezier", "w"?, "mode"?, "ref"?}
         self.relations = []     # {"id", "t", "on": [...], "value", signs}
         self.splines = None     # how the curves are shown as splines (sketch.py)
         self.next = 1
@@ -675,16 +752,120 @@ class Sketch:
         self.curves[i] = {"t": "circle", "c": c, "r": float(r)}
         return i
 
+    def spline(self, pts, order=4, cyclic=False, endpoint=True, bezier=False, weights=None):
+        """A free-form (NURBS) curve as Blender holds one: its CVs, order and
+        knot flags. The CVs are points of the sketch; the weights are kept."""
+        ids = [self._pt(p) for p in pts]
+        if len(ids) < 2:
+            raise SketchError("a curve needs two points")
+        i = self._new()
+        c = {"t": "spline", "p": ids, "order": int(order), "cyclic": bool(cyclic), "endpoint": bool(endpoint),
+             "bezier": bool(bezier)}
+        if weights is not None and any(abs(float(w) - 1.0) > 1e-12 for w in weights):
+            c["w"] = [float(w) for w in weights]
+        self.curves[i] = c
+        return i
+
     def pos(self, p):
         return np.zeros(2) if p == "O" else np.array(self.points[p], float)
 
     def end(self, curve, k):
-        """A curve's k-th point: a line's 0 / 1, an arc's start / end (0 / 1)
-        or centre (2), a circle's centre (any k)."""
+        """A curve's k-th point: a line's or a free-form curve's 0 / 1 (first
+        / last), an arc's start / end (0 / 1) or centre (2), a circle's centre
+        (any k)."""
         c = self.curves[curve]
         if c["t"] == "line":
             return c["p"][k]
+        if c["t"] == "spline":
+            return c["p"][-1 if k else 0]
         return c["c"] if c["t"] == "circle" or k == 2 else c["se"[k]]
+
+    def has_ends(self, curve):
+        """Does a free-form curve start and stop on its first and last CV?"""
+        c = self.curves[curve]
+        return c["t"] == "spline" and not c["cyclic"] and c["endpoint"] and len(c["p"]) >= 2
+
+    def spline_end(self, curve, k):
+        """(P0, P1, P2 | None, factor) of a free-form curve's end k (0: its
+        start, 1: its end): the CV ids inwards from the end, and the factor f
+        of its end curvature f * cross(P1 - P0, P2 - P1) / |P1 - P0|^3 (0:
+        none -- a polyline, or two points only)."""
+        if not self.has_ends(curve):
+            raise SketchError("a closed curve, or one without Endpoint, has no ends to hold")
+        c = self.curves[curve]
+        P = c["p"] if k == 0 else c["p"][::-1]
+        n = len(P)
+        W = c.get("w") or [1.0] * n
+        W = W if k == 0 else W[::-1]
+        order = max(2, min(c["order"], n))
+        p = order - 1
+        if n < 3 or p < 2:
+            return P[0], P[1], (P[2] if n >= 3 else None), 0.0
+        U = _knots(n, order, c["bezier"])
+        u1, u2 = (U[p + 1] - U[0], U[p + 2] - U[0]) if k == 0 else (U[-1] - U[-(p + 2)], U[-1] - U[-(p + 3)])
+        if u1 <= 0.0 or u2 <= 0.0:
+            return P[0], P[1], P[2], 0.0
+        return P[0], P[1], P[2], (p - 1.0) / p * u1 / u2 * W[0] * W[2] / (W[1] * W[1])
+
+    def end_bend(self, curve, k):
+        """(unit tangent pointing inwards, signed curvature that way) at a
+        free-form curve's end."""
+        p0, p1, p2, f = self.spline_end(curve, k)
+        a = self.pos(p1) - self.pos(p0)
+        n = float(np.linalg.norm(a))
+        if n <= 0.0:
+            raise SketchError(f"curve {curve}: its first two points are in one place")
+        if p2 is None or f == 0.0:
+            return a / n, 0.0
+        b = self.pos(p2) - self.pos(p1)
+        return a / n, f * float(a[0] * b[1] - a[1] * b[0]) / n ** 3
+
+    def set_mode(self, curve, mode):
+        """A free-form curve's freedom: "free" (every CV on its own), "rigid"
+        (it moves and turns as one piece) or "scalable" (and may grow and
+        shrink); the shape kept is the one it has now."""
+        c = self.curves[curve]
+        if c["t"] != "spline" or mode not in MODES:
+            raise SketchError("only a free-form curve can be rigid or scalable")
+        c = dict(c)
+        c.pop("mode", None)
+        c.pop("ref", None)
+        if mode != "free":
+            c["mode"] = mode
+            c["ref"] = [[float(x) for x in self.points[p]] for p in c["p"]]
+        self.curves[curve] = c
+
+    def _touch(self, sp, other):
+        """The ends of the free-form curve sp that sit on `other` -- joined to
+        one of its ends, or held on it by a relation --: [(end of sp, end of
+        other | None)]."""
+        root = self.joints()
+        held = {}                                   # class -> the things a relation holds it on
+        for rel in self.relations:
+            if rel["t"] in ("on", "midpoint") and not isinstance(rel["on"][1], list):
+                held.setdefault(root[rel["on"][0]], set()).add(rel["on"][1])
+            elif rel["t"] == "coincident" and rel["on"][1] == "O":
+                held.setdefault(root[rel["on"][0]], set()).update(("X", "Y"))
+        out = []
+        for k in (0, 1):
+            r = root[self.end(sp, k)]
+            if other in held.get(r, ()):
+                out.append((k, None))
+                continue
+            if other in ("X", "Y"):
+                continue
+            if isinstance(other, list):
+                if any(root[q] == r for q in other):
+                    out.append((k, None))
+                continue
+            c = self.curves[other]
+            if c["t"] == "spline":
+                if self.has_ends(other):
+                    out += [(k, k2) for k2 in (0, 1) if root[self.end(other, k2)] == r
+                            and not (other == sp and k2 == k)]
+            elif c["t"] != "circle" and any(root[self.end(other, k2)] == r for k2 in (0, 1)):
+                out.append((k, None))
+        return out
 
     def radius(self, curve):
         return self.curves[curve]["r"]
@@ -747,7 +928,37 @@ class Sketch:
             if value is None:
                 raise SketchError(f"{kind} needs a value")
             rel["value"] = float(value)
-        if kind == "coincident":
+        if kind in ("tangent", "curvature") and "spline" in what:
+            # a free-form curve's end, G1 / G2 with what it ends on
+            if len(on) != 2:
+                raise bad
+            if what[0] != "spline":
+                on.reverse()
+                what.reverse()
+            if not (line(what[1]) or round_(what[1]) or what[1] == "spline"):
+                raise bad
+            if "end" in more:
+                ends = [int(e) for e in more["end"]]
+            else:
+                hits = self._touch(on[0], on[1])
+                if not hits:
+                    raise SketchError("the curve does not end on it: join them first")
+                ends = [hits[0][0]] + ([hits[0][1]] if hits[0][1] is not None else [])
+            rel["end"] = ends
+            a, k1 = self.end_bend(on[0], ends[0])
+            if kind == "curvature" and self.spline_end(on[0], ends[0])[3] == 0.0:
+                raise SketchError("curvature needs a curve of degree 2 or more with 3 points")
+            if round_(what[1]):
+                w = self._center(on[1]) - self.pos(self.end(on[0], ends[0]))
+                rel["side"] = int(more.get("side", _sign(a[0] * w[1] - a[1] * w[0])))
+            elif what[1] == "spline":
+                if len(ends) != 2:
+                    raise SketchError("which end of the other curve?")
+                b, _ = self.end_bend(on[1], ends[1])
+                rel["sense"] = int(more.get("sense", 1 if float(a @ b) <= 0.0 else -1))
+        elif kind == "curvature":
+            raise bad
+        elif kind == "coincident":
             if not (len(on) == 2 and what[0] == "point" and point(what[1])):
                 raise bad
         elif kind == "on":
@@ -810,7 +1021,7 @@ class Sketch:
             else:
                 raise bad
         elif kind == "length":
-            if what not in (["line"], ["pair"]):
+            if what not in (["line"], ["pair"], ["arc"]):
                 raise bad
         elif kind == "angle":
             if not (len(on) == 2 and line(what[0]) and line(what[1]) and what != ["axis", "axis"]):
@@ -848,6 +1059,8 @@ class Sketch:
         if t == "radius":
             return self.radius(on[0])
         if t == "length":
+            if self._what(on[0]) == "arc":
+                return self.radius(on[0]) * self.sweep(on[0])
             a, b = self._seg(on[0])
             return float(np.linalg.norm(b - a))
         if t == "angle":
@@ -898,7 +1111,7 @@ class Sketch:
         for p in self.points.values():
             lo, hi = np.minimum(lo, p), np.maximum(hi, p)
         for c in self.curves.values():
-            if c["t"] != "line":
+            if c["t"] in ROUND:
                 o = self.pos(c["c"])
                 lo, hi = np.minimum(lo, o - c["r"]), np.maximum(hi, o + c["r"])
         ext = float((hi - lo).max()) if self.points else 0.0
@@ -954,7 +1167,7 @@ class Sketch:
         rcol = {}
         n = 2 * len(reps)
         for cid in sorted(self.curves):
-            if self.curves[cid]["t"] != "line":
+            if self.curves[cid]["t"] in ROUND:
                 rcol[cid] = n
                 n += 1
         z = np.zeros(n + 6)
@@ -987,7 +1200,8 @@ class Sketch:
         onset = {"X": {}, "Y": {}}
         for cid, c in self.curves.items():
             onset[cid] = {}
-            for p in (c["p"] if c["t"] == "line" else [c["s"], c["e"]] if c["t"] == "arc" else []):
+            for p in (c["p"] if c["t"] == "line" else [c["s"], c["e"]] if c["t"] == "arc" else
+                      [c["p"][0], c["p"][-1]] if self.has_ends(cid) else []):
                 onset[cid].setdefault(lf(p), p)
             if c["t"] == "arc" and pf(c["s"]) == pf(c["e"]):
                 raise SketchError(f"arc {cid}: its ends are joined; use a circle")
@@ -1017,6 +1231,30 @@ class Sketch:
                     l1 = float(np.linalg.norm(z1[ib] - z1[ia]))
                     return l1 > 1e-7 or l1 >= float(np.linalg.norm(z0[ib] - z0[ia]))
                 S.guard(np.concatenate([ia, ib]), keeps)
+        # a rigid / scalable free-form curve: every CV keeps its place in the shape two of them span
+        for cid in sorted(self.curves):
+            c = self.curves[cid]
+            if c["t"] != "spline" or c.get("mode") not in ("rigid", "scalable") or len(c.get("ref") or ()) != len(c["p"]):
+                continue
+            R = np.array(c["ref"], float)
+            a = 0
+            b = int(np.argmax(np.linalg.norm(R - R[a], axis=1)))
+            d = R[b] - R[a]
+            L2 = float(d @ d)
+            if L2 <= 0.0 or pf(c["p"][a]) == pf(c["p"][b]):
+                continue
+            ia, ib, seen = pix(c["p"][a]), pix(c["p"][b]), {pf(c["p"][a]), pf(c["p"][b])}
+            if c["mode"] == "rigid":
+                S.row((0, cid, 0), cid, row_dist(ia, ib, math.sqrt(L2) / scale, pl.ex))
+            for k, p in enumerate(c["p"]):
+                if pf(p) in seen:
+                    continue
+                seen.add(pf(p))
+                w = R[k] - R[a]
+                x, y = float(w @ d) / L2, float(d[0] * w[1] - d[1] * w[0]) / L2
+                M = np.array([[x, -y], [y, x]])
+                S.row((0, cid, 2 * k + 1), cid, row_similar(pix(p), ia, ib, M, pl.ex))
+                S.row((0, cid, 2 * k + 2), cid, row_similar(pix(p), ia, ib, M, pl.ey))
         # built-in rows and guards: an arc's ends on its circle, radii positive, no arc turned over
         for cid in sorted(rcol):
             c, ir = self.curves[cid], rcol[cid]
@@ -1035,6 +1273,19 @@ class Sketch:
                 s0, s1 = sweep(z0), sweep(z1)
                 return 1e-9 < s1 < 2.0 * math.pi - 1e-9 and abs(s1 - s0) < math.pi
             S.guard(np.concatenate([ic, is_, ie]), whole)
+
+        def keep_sense(ix, par):
+            """A relation that already holds keeps its sense through a sub-step."""
+            def sense(z0, z1, ix=ix, par=par):
+                try:
+                    (a0, _), (b0, _) = _dir(z0, ix[0], ix[1]), _dir(z0, ix[2], ix[3])
+                    (a1, _), (b1, _) = _dir(z1, ix[0], ix[1]), _dir(z1, ix[2], ix[3])
+                except Degenerate:
+                    return False
+                f = (lambda a, b: float(a @ b)) if par else pl.cross
+                g = pl.cross if par else (lambda a, b: float(a @ b))
+                return abs(g(a0, b0)) > 1e-6 or f(a0, b0) * f(a1, b1) > 0.0
+            S.guard(np.concatenate(ix), sense)
 
         for rel in sorted(self.relations, key=lambda r: r["id"]):
             rid, t, on = rel["id"], rel["t"], rel["on"]
@@ -1073,17 +1324,51 @@ class Sketch:
             elif t in ("parallel", "perpendicular"):
                 ix = lix(on[0]) + lix(on[1])
                 S.row(key(), rid, row_sin(pl, *ix) if t == "parallel" else row_cos(*ix))
-                # a relation that already holds keeps its sense through a sub-step
-                def sense(z0, z1, ix=ix, par=(t == "parallel")):
-                    try:
-                        (a0, _), (b0, _) = _dir(z0, ix[0], ix[1]), _dir(z0, ix[2], ix[3])
-                        (a1, _), (b1, _) = _dir(z1, ix[0], ix[1]), _dir(z1, ix[2], ix[3])
-                    except Degenerate:
-                        return False
-                    f = (lambda a, b: float(a @ b)) if par else pl.cross
-                    g = pl.cross if par else (lambda a, b: float(a @ b))
-                    return abs(g(a0, b0)) > 1e-6 or f(a0, b0) * f(a1, b1) > 0.0
-                S.guard(np.concatenate(ix), sense)
+                keep_sense(ix, t == "parallel")
+            elif t in ("tangent", "curvature") and "end" in rel:
+                # a free-form curve's end: G1 (and G2) with the line, arc or curve end it sits on
+                e0, e1, e2, fac = self.spline_end(on[0], rel["end"][0])
+                if pf(e0) == pf(e1):
+                    raise SketchError(f"curve {on[0]}: its first two points are joined")
+                i0, i1 = pix(e0), pix(e1)
+                i2 = pix(e2) if e2 is not None else None
+                g2 = t == "curvature" and fac != 0.0 and i2 is not None
+                kind = self._what(on[1])
+                if kind in ("line", "axis", "pair"):
+                    ix = (i0, i1) + lix(on[1])
+                    S.row(key(0), rid, row_sin(pl, *ix))
+                    keep_sense(ix, True)
+                    if g2:
+                        # no curvature: the 3rd CV on the line of the first two (as a distance: it drops
+                        # straight onto it, and stretching the first leg can't serve the row), further on
+                        S.row(key(1), rid, row_ptline(pl, i2, i0, i1))
+                        S.guard(np.concatenate([i0, i1, i2]),
+                                lambda z0, z1, i0=i0, i1=i1, i2=i2:
+                                float((z1[i2] - z1[i1]) @ (z1[i1] - z1[i0])) > 0.0
+                                or float((z0[i2] - z0[i1]) @ (z0[i1] - z0[i0])) <= 0.0)
+                elif kind in ROUND:
+                    ic, ir, side = pix(self.curves[on[1]]["c"]), rcol[on[1]], rel["side"]
+                    S.row(key(0), rid, row_tan_at(i0, ic, i0, i1))
+
+                    def centre_side(z0, z1, i0=i0, i1=i1, ic=ic, side=side):
+                        try:
+                            u, _ = _dir(z1, i0, i1)
+                        except Degenerate:
+                            return False
+                        return side * pl.cross(u, z1[ic] - z1[i0]) > 0.0
+                    S.guard(np.concatenate([i0, i1, ic]), centre_side)
+                    if g2:
+                        S.row(key(1), rid, row_curv(pl, i0, i1, i2, fac, ir=ir, side=float(side)))
+                else:
+                    f0, f1, f2, fac2 = self.spline_end(on[1], rel["end"][1])
+                    if pf(f0) == pf(f1):
+                        raise SketchError(f"curve {on[1]}: its first two points are joined")
+                    j0, j1 = pix(f0), pix(f1)
+                    ix = (i0, i1, j0, j1)
+                    S.row(key(0), rid, row_sin(pl, *ix))
+                    keep_sense(ix, True)
+                    if g2 and f2 is not None and fac2 != 0.0:
+                        S.row(key(1), rid, row_curv(pl, i0, i1, i2, fac, other=(j0, j1, pix(f2), rel["sense"] * fac2)))
             elif t == "tangent" and "side" in rel:
                 ia, ib = lix(on[0])
                 ic, ir, side = pix(self.curves[on[1]]["c"]), rcol[on[1]], rel["side"]
@@ -1122,6 +1407,9 @@ class Sketch:
                                                rel["sign"] * v))
                 else:
                     S.row(key(), rid, row_dist(pix(on[0]), pix(on[1]), v, pl.ex))
+            elif t == "length" and self._what(on[0]) == "arc":
+                c = self.curves[on[0]]
+                S.row(key(), rid, row_arclen(pl, pix(c["c"]), pix(c["s"]), pix(c["e"]), rcol[on[0]], rel["value"] / scale))
             elif t == "length":
                 S.row(key(), rid, row_dist(*lix(on[0]), rel["value"] / scale, pl.ex))
             elif t == "angle":
@@ -1167,7 +1455,7 @@ class Sketch:
             c = m["col"][m["pf"](p)]
             free[p] = [bool(info["free"][c]), bool(info["free"][c + 1])]
         for cid, c in self.curves.items():
-            pts = c["p"] if c["t"] == "line" else [c["c"]] + ([c["s"], c["e"]] if c["t"] == "arc" else [])
+            pts = c["p"] if c["t"] in ("line", "spline") else [c["c"]] + ([c["s"], c["e"]] if c["t"] == "arc" else [])
             loose = any(any(free[p]) for p in pts) or (cid in m["rcol"] and bool(info["free"][m["rcol"][cid]]))
             state[cid] = "free" if loose else "fixed"
         pick = lambda kind: [e["relation"] for e in problems if e["kind"] == kind]

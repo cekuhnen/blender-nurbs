@@ -10,7 +10,8 @@ with the file, copied with the data. The splines are written from it (single
 precision, as all of Blender's curve points are): a chain of lines as one
 degree-1 spline, a chain with arcs as exact rational quadratic pieces, a
 circle as the exact 8-point NURBS circle, which is what the drawing tools
-make and what Extrude, Revolve and the rest read.
+make and what Extrude, Revolve and the rest read; a free-form curve as the
+NURBS spline it is (its CVs are the sketch's points).
 
 Lengths in the record are sketch units. A uniform object scale multiplies
 what a dimension shows (unit()); a non-uniform scale is refused.
@@ -22,7 +23,7 @@ import math
 
 import numpy as np
 
-from .sketchsolve import Sketch, SketchError
+from .sketchsolve import ROUND, Sketch, SketchError
 
 PROP = "nproto_sketch"
 SCALE_TOL = 1e-6
@@ -79,10 +80,13 @@ def layout(sk):
         if sk.curves[cid]["t"] == "circle":
             out.append({"kind": "circle", "curves": [[cid, 0]], "cyclic": True})
             continue
+        if sk.curves[cid]["t"] == "spline":
+            out.append({"kind": "spline", "curves": [[cid, 0]], "cyclic": bool(sk.curves[cid]["cyclic"])})
+            continue
         chain = [[cid, 0]]
         head, tail = ends(cid)
         while tail != head:
-            nxt = next((k for k in todo if k not in used and sk.curves[k]["t"] != "circle" and tail in ends(k)), None)
+            nxt = next((k for k in todo if k not in used and sk.curves[k]["t"] in ("line", "arc") and tail in ends(k)), None)
             if nxt is None:
                 break
             rev = int(ends(nxt)[0] != tail)
@@ -121,6 +125,12 @@ def specs(sk):
                    (x + r, y - r)]
             out.append({"points": pts, "weights": [1, W45] * 4, "order": 3, "cyclic": True, "endpoint": True,
                         "bezier": True, "ids": [None] * 8})
+            continue
+        if sp["kind"] == "spline":
+            c = sk.curves[sp["curves"][0][0]]
+            out.append({"points": [tuple(sk.pos(p)) for p in c["p"]], "weights": list(c.get("w") or [1.0] * len(c["p"])),
+                        "order": int(c["order"]), "cyclic": bool(c["cyclic"]), "endpoint": bool(c["endpoint"]),
+                        "bezier": bool(c["bezier"]), "ids": list(c["p"])})
             continue
         pts, w, ids = [], [], []
         for k, (cid, rev) in enumerate(sp["curves"]):
@@ -297,9 +307,11 @@ DRAWN_TOL = 1e-9        # what a snap of the drawing tools reaches (double preci
 
 def _spline_pieces(sp, name):
     """[(P0, P1 | None, P2, w)] of a spline that is made of straight pieces
-    and conic pieces (local points); raises SketchError for anything else."""
-    if sp.type == 'BEZIER' or (sp.type == 'NURBS' and sp.order_u > 3):
-        raise SketchError(f"{name} has a free-form curve: those join a sketch in a later version")
+    and conic pieces (local points); None for a free-form curve."""
+    if sp.type == 'BEZIER':
+        raise SketchError(f"{name} has a Bezier curve (handles): convert it to NURBS first")
+    if sp.type == 'NURBS' and sp.order_u > 3:
+        return None
     P = np.array([tuple(p.co)[:3] for p in sp.points], float)
     w = np.array([p.co[3] for p in sp.points], float)
     n = len(P)
@@ -308,7 +320,7 @@ def _spline_pieces(sp, name):
         k = n if cyc else n - 1
         return [(P[i], None, P[(i + 1) % n], 1.0) for i in range(k)]
     if not (sp.order_u == 3 and sp.use_bezier_u and (n % 2 == (0 if cyc else 1)) and n >= 3):
-        raise SketchError(f"{name} has a free-form curve: those join a sketch in a later version")
+        return None
     out = []
     for i in range(0, n if cyc else n - 1, 2):
         j, k = (i + 1) % n, (i + 2) % n
@@ -412,7 +424,7 @@ def frame_for(objs, active, work=None, tol_rel=READ_TOL):
 def read_curves(objs, F, tol_rel=READ_TOL):
     """A Sketch from the splines of the curve objects objs, in the frame F
     (frame_for): polylines as lines, exact circles and arcs as circles and
-    arcs. Raises SketchError for free-form curves."""
+    arcs, every other NURBS spline as a free-form curve with its CVs."""
     Fi = np.linalg.inv(F)
     raw = []
     for o in objs:
@@ -424,22 +436,27 @@ def read_curves(objs, F, tol_rel=READ_TOL):
         else:
             at = lambda q, M=M: M[:3, :3] @ q + M[:3, 3]
         for sp in o.data.splines:
-            raw.append((o.name, bool(sp.use_cyclic_u),
-                        [(at(a), None if b is None else at(b), at(c), w) for a, b, c, w in _spline_pieces(sp, o.name)]))
-    allp = np.array([q for _, _, ps in raw for a, b, c, w in ps for q in (a, c)], float).reshape(-1, 3)
+            ps = _spline_pieces(sp, o.name)
+            cvs = {"P": [at(np.array(tuple(p.co)[:3], float)) for p in sp.points],
+                   "w": [float(str(np.float32(p.co[3]))) for p in sp.points], "order": int(sp.order_u),
+                   "endpoint": bool(sp.use_endpoint_u), "bezier": bool(sp.use_bezier_u)}
+            raw.append((o.name, bool(sp.use_cyclic_u), cvs, None if ps is None else
+                        [(at(a), None if b is None else at(b), at(c), w) for a, b, c, w in ps]))
+    allp = np.array([q for _, _, cvs, _ in raw for q in cvs["P"]], float).reshape(-1, 3)
     size = float(np.ptp(allp[:, :2], axis=0).max()) if len(allp) else 1.0
     tol = tol_rel * (size or 1.0)
     if len(allp) and float(np.abs(allp[:, 2]).max()) > tol:
         raise SketchError("The curves do not lie in the sketch's plane")
     sk = Sketch()
-    for name, cyc, ps in raw:
+    for name, cyc, cvs, ps in raw:
         # runs: straight pieces one by one, arc pieces about one centre together
         runs = []
-        for a, b, c, w in ps:
+        for a, b, c, w in (ps or ()):
             try:
                 kind = ("line",) if b is None else _conic(a, b, c, w, tol)
-            except SketchError as exc:
-                raise SketchError(f"{name}: {exc}")
+            except SketchError:
+                ps = None                               # a conic that is no circle arc (an ellipse): free-form
+                break
             if b is None and float(np.linalg.norm(c - a)) <= tol:
                 continue
             if kind[0] == "arc":
@@ -454,6 +471,11 @@ def read_curves(objs, F, tol_rel=READ_TOL):
                 runs.append({"t": "arc", "a": a, "b": c, "C": C, "r": r, "ccw": ccw, "n": 1})
             else:
                 runs.append({"t": "line", "a": a, "b": c})
+        if ps is None:
+            if len(cvs["P"]) >= 2:
+                sk.spline([tuple(q[:2]) for q in cvs["P"]], order=cvs["order"], cyclic=cyc, endpoint=cvs["endpoint"],
+                          bezier=cvs["bezier"], weights=cvs["w"])
+            continue
         if not runs:
             continue
         if len(runs) == 1 and runs[0]["t"] == "arc" and cyc:
@@ -482,8 +504,46 @@ def read_curves(objs, F, tol_rel=READ_TOL):
 # --------------------------------------------------------------------------
 
 def _curve_points(sk, cid):
+    """A curve's end points (a free-form curve's: its first and last CV when it ends on them)."""
     c = sk.curves[cid]
+    if c["t"] == "spline":
+        return [c["p"][0], c["p"][-1]] if sk.has_ends(cid) else []
     return list(c["p"]) if c["t"] == "line" else [c["s"], c["e"]] if c["t"] == "arc" else []
+
+
+def _end_continuity(sk, sp, k, other, k2, tol):
+    """"curvature", "tangent" or None: what the free-form curve sp holds at
+    its end k with the curve `other` it sits on there (k2: other's end when
+    that is a free-form curve too)."""
+    try:
+        t, kap = sk.end_bend(sp, k)
+        p0, p1, p2, fac = sk.spline_end(sp, k)
+        P0 = sk.pos(p0)
+        L = float(np.linalg.norm(sk.pos(p1) - P0))
+        what = sk._what(other)
+        if what in ("line", "axis", "pair"):
+            u, ko = sk._dir(other), 0.0
+        elif what in ROUND:
+            C = sk.pos(sk.curves[other]["c"])
+            w = C - P0
+            r = float(np.linalg.norm(w))
+            if r <= tol:
+                return None
+            u = np.array([-w[1], w[0]]) / r
+            ko = (1.0 if float(t[0] * w[1] - t[1] * w[0]) > 0 else -1.0) / sk.curves[other]["r"]
+        else:
+            u, k_in = sk.end_bend(other, k2)
+            if float(t @ u) > 0.0:
+                ko = None                               # both leave the joint the same way: no smooth joint
+            else:
+                ko = -k_in
+    except SketchError:
+        return None
+    if abs(float(t[0] * u[1] - t[1] * u[0])) * L > tol:
+        return None
+    if fac != 0.0 and ko is not None and abs(kap - ko) * L * L <= 8.0 * tol:
+        return "curvature"
+    return "tangent"
 
 
 def _on_arc(sk, cid, P, tol):
@@ -528,10 +588,10 @@ def infer(sk, new=None, tol_rel=DRAWN_TOL, frame=False, wide=(), only=None):
     root = sk.joints()
     ends = {cid: _curve_points(sk, cid) for cid in sk.curves}
     own = {p for cid in new for p in ends[cid]}
-    centres = {sk.curves[cid]["c"] for cid in new if sk.curves[cid]["t"] != "line"}
+    centres = {sk.curves[cid]["c"] for cid in new if sk.curves[cid]["t"] in ROUND}
     # joined ends, shared centres, a centre on an end
     pts = sorted({p for cid in sk.curves for p in ends[cid]})
-    cts = sorted({c["c"] for c in sk.curves.values() if c["t"] != "line"})
+    cts = sorted({c["c"] for c in sk.curves.values() if c["t"] in ROUND})
     mine = own | centres
     for p in sorted(mine):
         for q in sorted(set(pts) | set(cts)):
@@ -550,7 +610,7 @@ def infer(sk, new=None, tol_rel=DRAWN_TOL, frame=False, wide=(), only=None):
             add("coincident", p, "O")
         for cid in sorted(sk.curves):
             c = sk.curves[cid]
-            if touching(p, cid):
+            if touching(p, cid) or c["t"] == "spline":
                 continue
             if c["t"] == "line":
                 A, B = sk.pos(c["p"][0]), sk.pos(c["p"][1])
@@ -569,7 +629,7 @@ def infer(sk, new=None, tol_rel=DRAWN_TOL, frame=False, wide=(), only=None):
     # an older curve's end on a new curve
     for cid in new:
         for p in pts:
-            if p in own or touching(p, cid) or cid in onto.get(root[p], ()):
+            if p in own or touching(p, cid) or cid in onto.get(root[p], ()) or sk.curves[cid]["t"] == "spline":
                 continue
             c, P = sk.curves[cid], sk.pos(p)
             if c["t"] == "line":
@@ -617,6 +677,14 @@ def infer(sk, new=None, tol_rel=DRAWN_TOL, frame=False, wide=(), only=None):
             if b == a or (b in newset and b > a):
                 continue
             ca, cb = sk.curves[a], sk.curves[b]
+            if "spline" in (ca["t"], cb["t"]):
+                # a free-form curve's end on a line, an arc or another curve's end: G1, G2
+                sp, ot = (a, b) if ca["t"] == "spline" else (b, a)
+                for k, k2 in sk._touch(sp, ot):
+                    kind = _end_continuity(sk, sp, k, ot, k2, tol)
+                    if kind:
+                        add(kind, sp, ot, end=[k] + ([k2] if k2 is not None else []))
+                continue
             if ca["t"] == "line" and cb["t"] == "line":
                 if not (meet(a, b) or a in wide or b in wide):
                     continue
@@ -690,10 +758,11 @@ def constrain(objs, active, work=None):
     return rep, len(kept)
 
 
-def absorb(obj, others):
+def absorb(obj, others, auto=True):
     """Bring the curves of the curve objects `others` into the sketch obj
     (they must lie in its plane); its relations stay, and the relations the
-    new curves hold are kept. Returns (report, new curve ids, kept relation ids)."""
+    new curves hold are kept (auto off: only joined ends). Returns (report,
+    new curve ids, kept relation ids)."""
     unit(obj)
     add = read_curves(others, matrix(obj))
     sk = load(obj)
@@ -705,9 +774,12 @@ def absorb(obj, others):
         elif c["t"] == "arc":
             new.append(sk.arc(ids[c["c"]], ids[c["s"]], ids[c["e"]]))
             sk.curves[new[-1]]["r"] = float(c["r"])
+        elif c["t"] == "spline":
+            new.append(sk.spline([ids[p] for p in c["p"]], order=c["order"], cyclic=c["cyclic"], endpoint=c["endpoint"],
+                                 bezier=c["bezier"], weights=c.get("w")))
         else:
             new.append(sk.circle(ids[c["c"]], c["r"]))
-    kept = infer(sk, new, READ_TOL)
+    kept = infer(sk, new, READ_TOL, only=None if auto else ("coincident",))
     rep = sk.solve()
     sk.splines = layout(sk)
     return _finish(obj, sk, rep), new, kept
@@ -772,6 +844,16 @@ def polyline(sk, cid, n=48):
     c = sk.curves[cid]
     if c["t"] == "line":
         return np.array([sk.pos(c["p"][0]), sk.pos(c["p"][1])])
+    if c["t"] == "spline":
+        from . import geom
+        P = [(float(q[0]), float(q[1]), 0.0) for q in (sk.pos(p) for p in c["p"])]
+        try:
+            deg, Q, W, U = geom.blender_nurbs_to_clamped(P, c.get("w") or [1.0] * len(P), max(2, min(c["order"], len(P))),
+                                                         c["cyclic"], c["endpoint"], c["bezier"])
+        except ValueError:
+            return np.array([q[:2] for q in P])
+        k = int(min(240, max(8, 10 * (len(Q) - deg))))
+        return np.array([geom.eval_bspline(Q, W, U, deg, float(t))[:2] for t in np.linspace(0.0, 1.0, k + 1)])
     C = sk.pos(c["c"])
     if c["t"] == "circle":
         a0, sw = 0.0, 2.0 * math.pi

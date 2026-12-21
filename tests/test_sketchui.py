@@ -16,7 +16,7 @@ blender_nurbs.register()
 from blender_nurbs import (annotate as an, drawtools as dt, features, fileload, history, measurepin as pn,
                            sketch as sko, sketchui as su, workplanes)
 from blender_nurbs.primitives import _add_spline, exact_arc_spec, exact_circle_spec, spec
-from blender_nurbs.sketchsolve import SketchError
+from blender_nurbs.sketchsolve import Sketch, SketchError
 
 ok = True
 def check(name, cond, extra=""):
@@ -132,8 +132,18 @@ check("an exact arc of 200 degrees (3 pieces): one arc, radius 2, sweep 200", ar
 F = curve_obj([spec([(0, 0, 0), (1, 2, 0), (3, 2, 0), (4, 0, 0)], order=4, endpoint=True)], "free")
 select(F)
 r = bpy.ops.nproto.sketch_constrain()
-check("a free-form curve is refused, and left alone", r == {'CANCELLED'} and not sko.is_sketch(F)
-      and len(F.data.splines[0].points) == 4)
+sk = sko.load(F) if sko.is_sketch(F) else None
+check("a free-form curve joins the sketch as it is: its 4 CVs are the sketch's points, 8 freedoms",
+      r == {'FINISHED'} and sk is not None and [c["t"] for c in sk.curves.values()] == ["spline"]
+      and len(next(iter(sk.curves.values()))["p"]) == 4 and su.status(F)[0] == "8 DOF"
+      and len(F.data.splines) == 1 and len(F.data.splines[0].points) == 4 and F.data.splines[0].order_u == 4, su.status(F))
+B = curve_obj([spec([(0, 0, 0), (1, 2, 0), (3, 2, 0)], order=3, endpoint=True)], "bez")
+B.data.splines.clear()
+bz = B.data.splines.new('BEZIER')
+bz.bezier_points.add(1)
+select(B)
+r = bpy.ops.nproto.sketch_constrain()
+check("a Bezier (handle) spline is refused, and left alone", r == {'CANCELLED'} and not sko.is_sketch(B))
 N = curve_obj([spec([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0.5)], order=2, endpoint=True)], "bent")
 select(N)
 r = bpy.ops.nproto.sketch_constrain()
@@ -493,6 +503,175 @@ T = at(0.0, 0.0)
 bpy.ops.nproto.draw_circle(data=json.dumps({"matrix": [list(row) for row in T]}), radius=0.5)
 check("with no sketch current the Circle tool makes its own object as before", len(bpy.data.objects) == 2
       and not sko.is_sketch(ctx.view_layer.objects.active))
+
+# --- free-form curves: G1 / G2 ends kept, rigid and scalable, drawn into a sketch --------------------------------------
+from blender_nurbs import geom
+from blender_nurbs import sketchsolve as ssm
+same = all(ssm._knots(n, k, bz) == [float(u) for u in geom.blender_knots(n, k, False, True, bz)]
+           for bz in (False, True) for k in (2, 3, 4, 5, 6) for n in range(k, 13))
+check("the solver's knots of an open Endpoint spline are Blender's (orders 2-6, 2-12 points, uniform and Bezier)", same)
+
+
+def true_bend(skc, cid, k, h=2e-4):
+    """The curvature at a free-form curve's end from points on the curve itself (signed, the way in)."""
+    c = skc.curves[cid]
+    P = [(float(q[0]), float(q[1]), 0.0) for q in (skc.pos(p) for p in c["p"])]
+    deg, Q, W, U = geom.blender_nurbs_to_clamped(P, c.get("w") or [1.0] * len(P), c["order"], False, True, c["bezier"])
+    def at(h):
+        ts = [0.0, h, 2 * h] if k == 0 else [1.0, 1.0 - h, 1.0 - 2 * h]
+        a, b, d = (geom.eval_bspline(Q, W, U, deg, t)[:2] for t in ts)
+        cr = float((b - a)[0] * (d - b)[1] - (b - a)[1] * (d - b)[0])
+        return 2.0 * cr / float(np.linalg.norm(b - a) * np.linalg.norm(d - b) * np.linalg.norm(d - a))
+    return 2.0 * at(h / 2) - at(h)                      # (the three-point estimate is first order in h)
+
+
+worst = 0.0
+rngf = np.random.default_rng(3)
+for order, n, bz, wts in ((3, 3, False, None), (3, 6, False, None), (4, 4, False, None), (4, 5, False, None), (4, 9, False, None),
+                         (4, 7, True, None), (5, 6, False, None), (6, 6, False, None), (6, 9, False, None),
+                         (4, 6, False, [1, 0.7, 1.4, 1, 2.0, 1]), (3, 5, True, [1, 0.8, 1, 0.6, 1])):
+    t = Sketch()
+    P = np.cumsum(rngf.uniform(0.5, 1.5, size=(n, 2)) * np.array([1.0, 1.0]) * rngf.choice([1.0, -0.6], size=(n, 2)), axis=0)
+    cv = t.spline([tuple(q) for q in P], order=order, bezier=bz, weights=wts)
+    for k in (0, 1):
+        kap, ref = t.end_bend(cv, k)[1], true_bend(t, cv, k)
+        worst = max(worst, abs(kap - ref) / max(abs(ref), 1e-3))
+        if abs(kap - ref) / max(abs(ref), 1e-3) > 1e-4:
+            print("   curvature gap", order, n, bz, wts, k, kap, ref)
+check("a free-form curve's end curvature from its first three CVs is the curve's own (degrees 2-5, Bezier knots, weights)",
+      worst < 1e-4, f"worst relative gap {worst:.1e}")
+
+wipe()
+LN = curve_obj([spec([(0, 0, 0), (2, 0, 0)], order=2, endpoint=True)], "ln")
+G1c = curve_obj([spec([(2, 0, 0), (3, 0, 0), (4, 1, 0), (5, 1, 0)], order=4, endpoint=True)], "g1")
+select(LN, G1c)
+bpy.ops.nproto.sketch_constrain()
+K = ctx.view_layer.objects.active
+sk = sko.load(K)
+tg = [r for r in sk.relations if r["t"] in ("tangent", "curvature")]
+check("a line and a curve leaving its end along it: joined, and G1 kept (the 2nd CV on the line's run)",
+      kinds(K) == ["coincident", "horizontal", "tangent"] and tg[0].get("end") == [0] and len(K.data.splines) == 2
+      and su.status(K)[0] == "8 DOF", (kinds(K), su.status(K)))
+check("... its glyph reads G1 at the joint", [s_[1] for s_ in su.glyph_sites(sk) if s_[0] == tg[0]["id"]] == ["G1"]
+      and close([s_[2] for s_ in su.glyph_sites(sk) if s_[0] == tg[0]["id"]][0], (2, 0)))
+cvid = next(cid for cid, c in sk.curves.items() if c["t"] == "spline")
+lnid = next(cid for cid, c in sk.curves.items() if c["t"] == "line")
+pick = lambda *xs: [("curve" if x in sk.curves or x in ("X", "Y") else "point", x) for x in xs]
+check("what applies to a curve and the line it ends on: Tangent (G1) and Curvature (G2)",
+      su.applicable(sk, pick(cvid, lnid)) == ["tangent", "curvature"], su.applicable(sk, pick(cvid, lnid)))
+for q in sk.curves[lnid]["p"]:
+    su.relate(K, "fix", [("point", q)])
+rep, made = su.relate(K, "curvature", pick(lnid, cvid))
+sk = sko.load(K)
+P = np.array([sk.pos(p) for p in sk.curves[cvid]["p"]])
+check("Curvature (K): G2 replaces the G1 relation; the first three CVs in line, the curve starts straight",
+      rep["ok"] and kinds(K) == ["coincident", "curvature", "fix", "fix", "horizontal"] and abs(P[1, 1]) < 1e-9 and abs(P[2, 1]) < 1e-9
+      and close(P[:3], [(2, 0), (3, 0), (4, 0)], 1e-9)
+      and abs(true_bend(sk, cvid, 0)) < 1e-6 and su.status(K)[0].startswith("4 DOF"), (kinds(K), P, su.status(K)))
+sp_ = K.data.splines[[len(s_.points) for s_ in K.data.splines].index(4)]
+sp_.points[2].co = (4.0, 1.5, 0.0, 1.0)
+how = sko.sync(K)
+sk = sko.load(K)
+P = np.array([sk.pos(p) for p in sk.curves[cvid]["p"]])
+check("the 3rd CV moved by hand off the line: the sketch keeps G2 (it slides along the line only)",
+      how == "moved" and abs(P[2, 1]) < 1e-9 and P[2, 0] > P[1, 0] > 2.0 and abs(true_bend(sk, cvid, 0)) < 1e-6, (how, P))
+
+wipe()
+AR = curve_obj([exact_arc_spec(2.0, 90.0)], "ar")                          # from (2, 0) round to (0, 2)
+kq = 1.0 / 2.0                                                             # the arc's curvature
+a_ = 1.0
+b_y = -kq * a_ * a_ / (2.0 / 3.0)                                          # a cubic Bezier end: k = 2/3 * cross / |a|^3
+CV = curve_obj([spec([(0, 2, 0), (-a_, 2, 0), (-2 * a_, 2 + b_y, 0), (-3.5, 0.5, 0)], order=4, endpoint=True)], "cv")
+select(AR, CV)
+bpy.ops.nproto.sketch_constrain()
+K = ctx.view_layer.objects.active
+sk = sko.load(K)
+cvid = next(cid for cid, c in sk.curves.items() if c["t"] == "spline")
+arid = next(cid for cid, c in sk.curves.items() if c["t"] == "arc")
+check("an arc and a curve that carries its curvature on: G2 kept", kinds(K) == ["coincident", "curvature"]
+      and abs(abs(true_bend(sk, cvid, 0)) - 0.5) < 1e-3, (kinds(K), true_bend(sk, cvid, 0)))
+su.relate(K, "fix", [("point", sk.curves[arid]["c"])])
+D = an.add(ctx.scene, {"kind": "radius", "a": pn.element_ref(("S", K.name, "S0"), at=sko.to_world(K, (math.sqrt(2), math.sqrt(2)))), "lead": [0.6, 0.6, 0.0]})
+howD = su.adopt(ctx, D)
+if howD == "driving":
+    su.set_dim(ctx, D, "3")
+    sk = sko.load(K)
+    check("the arc's radius driven to 3: the curve's end curvature follows (1 / 3), still tangent",
+          abs(sk.curves[arid]["r"] - 3.0) < 1e-9 and abs(abs(true_bend(sk, cvid, 0)) - 1.0 / 3.0) < 1e-3
+          and su.reading(K)["rep"]["ok"], (sk.curves[arid]["r"], true_bend(sk, cvid, 0)))
+else:
+    check("a radius dimension on the arc drives", False, howD)
+
+wipe()
+C1 = curve_obj([spec([(-3, 1, 0), (-2, 2, 0), (-1, 1, 0), (0, 0, 0)], order=4, endpoint=True)], "c1")
+C2 = curve_obj([spec([(0, 0, 0), (1, 0.5, 0), (2, 1.5, 0), (3, 0, 0), (4, 1, 0)], order=4, endpoint=True)], "c2")
+select(C1, C2)
+bpy.ops.nproto.sketch_constrain()
+K = ctx.view_layer.objects.active
+sk = sko.load(K)
+ids = sorted(sk.curves)
+check("two curves end to start, not smooth: only joined", kinds(K) == ["coincident"] and su.status(K)[0] == "16 DOF", (kinds(K), su.status(K)))
+pick = lambda *xs: [("curve", x) for x in xs]
+rep, made = su.relate(K, "curvature", pick(*ids))
+sk = sko.load(K)
+ka, kb = true_bend(sk, ids[0], 1), true_bend(sk, ids[1], 0)
+check("Curvature between them: one smooth curve through the joint (the same curvature from both sides)",
+      rep["ok"] and abs(ka + kb) < 2e-3 * max(1.0, abs(ka)) and abs(ka) > 1e-3 and su.status(K)[0] == "14 DOF", (ka, kb, su.status(K)))
+rep = su.set_mode(K, ids[0], "rigid")
+sites = su.glyph_sites(sko.load(K))
+check("the first curve Rigid: it counts 3 freedoms, not 8, and says so with a mark",
+      rep["ok"] and su.status(K)[0] in ("9 DOF", "10 DOF") and (("mode", ids[0]), "Rigid") in [(s_[0], s_[1]) for s_ in sites], su.status(K))
+P0 = np.array([sko.load(K).pos(p) for p in sko.load(K).curves[ids[0]]["p"]])
+sko.drag(K, {sko.load(K).curves[ids[1]]["p"][1]: sko.to_world(K, (1.0, -1.0))})
+sk = sko.load(K)
+P1 = np.array([sk.pos(p) for p in sk.curves[ids[0]]["p"]])
+dist = lambda P: np.linalg.norm(P[:, None] - P[None], axis=2)
+ka, kb = true_bend(sk, ids[0], 1), true_bend(sk, ids[1], 0)
+check("... the other curve's 2nd CV dragged: the rigid curve turns as one piece, the joint stays G2",
+      close(dist(P1), dist(P0), 1e-8) and abs(ka + kb) < 2e-3 * max(1.0, abs(ka)), (float(np.abs(dist(P1) - dist(P0)).max()), ka, kb))
+su.set_mode(K, ids[0], "free")
+check("free again: the mark is gone", not any(isinstance(s_[0], tuple) for s_ in su.glyph_sites(sko.load(K))))
+
+wipe()
+EL = curve_obj([exact_circle_spec(2.0, 1.0)], "ell")
+select(EL)
+r = bpy.ops.nproto.sketch_constrain()
+sk = sko.load(EL)
+el = next(iter(sk.curves))
+line_ = sko.polyline(sk, el)
+check("an ellipse (the exact rational one) joins as a closed free-form curve: its 8 CVs, drawn as it is",
+      r == {'FINISHED'} and sk.curves[el]["t"] == "spline" and sk.curves[el]["cyclic"] and len(sk.curves[el]["p"]) == 8
+      and abs(float(np.abs(line_[:, 0]).max()) - 2.0) < 5e-3 and abs(float(np.abs(line_[:, 1]).max()) - 1.0) < 5e-3
+      and close(line_[0], line_[-1], 1e-9) and float(np.abs((line_[:, 0] / 2) ** 2 + line_[:, 1] ** 2 - 1.0).max()) < 1e-6
+      and len(EL.data.splines[0].points) == 8 and su.status(EL)[0] == "16 DOF", (su.status(EL), np.abs(line_).max(0)))
+su.set_mode(EL, el, "scalable")
+check("... Scalable: 4 freedoms (place, turn, size)", su.status(EL)[0] == "4 DOF", su.status(EL))
+
+# drawn into a turned sketch: CV Curve's object is taken in
+wipe()
+select()
+bpy.ops.nproto.sketch_constrain()
+K = ctx.view_layer.objects.active
+K.location, K.rotation_euler = (1, 2, 0.5), (0.3, 0.2, 0.1)
+ctx.view_layer.update()
+Wk = lambda u, v: sko.to_world(K, (u, v))
+su.take_lines(ctx, Op(), [(Wk(0, 0), Wk(2, 0), None)])
+Op.said = []
+C = dt.add_curve(ctx, "NURBS Curve", [dict(spec([tuple(Wk(2, 0)), tuple(Wk(3, 0)), tuple(Wk(4, 1)), tuple(Wk(5, 1))],
+                                                order=4, endpoint=True))])
+took = su.take_object(ctx, Op(), C)
+sk = sko.load(K)
+check("a CV curve drawn from the line's end along it: taken into the sketch, joined and G1 kept",
+      took and len(bpy.data.objects) == 1 and sorted(c["t"] for c in sk.curves.values()) == ["line", "spline"]
+      and "tangent" in kinds(K) and kinds(K).count("coincident") == 2 and su.reading(K)["rep"]["ok"], (kinds(K), Op.said))
+K.data.nproto_sketch_auto = False
+C = dt.add_curve(ctx, "NURBS Curve", [dict(spec([tuple(Wk(5, 1)), tuple(Wk(6, 1)), tuple(Wk(7, 0)), tuple(Wk(8, 0))],
+                                                order=4, endpoint=True))])
+n0 = len(sko.load(K).relations)
+su.take_object(ctx, Op(), C)
+check("Relations from Snaps off: the next curve is only joined", [r["t"] for r in sko.load(K).relations[n0:]] == ["coincident"],
+      [r["t"] for r in sko.load(K).relations[n0:]])
+K.data.nproto_sketch_auto = True
 
 # --- history: a body built from the sketch follows a dimension ------------------------------------------------
 wipe()
