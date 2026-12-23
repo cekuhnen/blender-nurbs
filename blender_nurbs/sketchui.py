@@ -1309,6 +1309,40 @@ class NPROTO_OT_sketch_solve(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class NPROTO_OT_sketch_solve_together(bpy.types.Operator):
+    """Solve the selected sketches as one: a relation onto a reference moves the sketch the reference is on as well (otherwise a reference is given, and only the sketch that holds it moves)"""
+    bl_idname = "nproto.sketch_solve_together"
+    bl_label = "Solve Together"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and sum(1 for o in context.selected_objects if sko.is_sketch(o)) >= 2
+
+    def execute(self, context):
+        objs = [o for o in context.selected_objects if sko.is_sketch(o)]
+        try:
+            for o in objs:
+                if sko.sync(o) == "edited":
+                    self.report({'WARNING'}, f"{o.name}: curves were added or removed by hand: Constrain reads them again")
+                    return {'CANCELLED'}
+            prune(context.scene)
+            rep = sko.solve_together(objs)
+            refresh(context)
+        except SketchError as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        names = ", ".join(o.name for o in objs)
+        if rep["ok"]:
+            self.report({'INFO'}, f"Solved together: {names} · {rep['dof']} DOF between them")
+        else:
+            bad = [n for n, r in rep["reports"].items() if not r["ok"]]
+            self.report({'WARNING'}, "Solve Together: " + (f"the relations clash in {', '.join(bad)}" if bad else
+                                                           "the references did not settle (solve again, or free something)"))
+        _redraw()
+        return {'FINISHED'}
+
+
 # --------------------------------------------------------------------------
 # Drawing into the sketch (Draw Line)
 # --------------------------------------------------------------------------
@@ -2089,6 +2123,8 @@ class VIEW3D_PT_nproto_sketch(bpy.types.Panel):
         col.operator("nproto.draw_line", text="Draw Line", icon='IPO_LINEAR')
         col.operator("nproto.sketch_reference", text="Reference", icon='LINKED')
         col.operator("nproto.sketch_solve", icon='FILE_REFRESH')
+        if sum(1 for o in context.selected_objects if sko.is_sketch(o)) >= 2:
+            col.operator("nproto.sketch_solve_together", icon='LINKED')
         row = lay.row(align=True)
         row.operator("nproto.annotate", text="Linear").kind = 'LINEAR'
         row.operator("nproto.annotate", text="Radius").kind = 'RADIUS'
@@ -2124,7 +2160,8 @@ class VIEW3D_PT_nproto_sketch(bpy.types.Panel):
 
 
 classes = (NPROTO_OT_sketch_constrain, NPROTO_OT_sketch_edit, NPROTO_OT_sketch_reference, NPROTO_OT_sketch_dim_value, NPROTO_OT_sketch_dim_drive,
-           NPROTO_OT_sketch_remove_relation, NPROTO_OT_sketch_solve, VIEW3D_PT_nproto_sketch)
+           NPROTO_OT_sketch_remove_relation, NPROTO_OT_sketch_solve, NPROTO_OT_sketch_solve_together,
+           VIEW3D_PT_nproto_sketch)
 
 
 def register():

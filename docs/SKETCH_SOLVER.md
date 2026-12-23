@@ -758,8 +758,9 @@ the sketch is brought into such a state by hand, the relation is reported
 shared point was removed is reported as a conflict (`row_never`).
 
 Refused, with the reason: a tangent with no place where the curve runs
-along the other ("turn or move it roughly tangent first"), and Curvature
-between two curves' middles (it holds at an end of one).
+along the other ("turn or move it roughly tangent first"). (Curvature
+between two curves' middles, and what Constrain reads of the bend there:
+milestone 6.)
 
 Constrain reads a line, an arc or another free-form curve that touches a
 curve's middle as Tangent there, and a click's place on the curve picks
@@ -904,6 +905,138 @@ has the face's bend to 1e-6, also after its end is dragged along; and a
 curve joined to the *end* of an open face's section carries the face on
 past its edge (the two ends' G2, exact for an extruded face).
 
+## Milestone 6: kissing curves, the bend read by Constrain, silhouettes, sketches solved together
+
+### Two free-form curves, Curvature in their middles
+
+With a point on both, K is two rows at that point: the two directions
+parallel (`row_sin_dirs` of two `dir_spline`), the two curvatures equal up
+to the sense the curves run in (`row_kappa` of two `kap_spline`; the sense
+is stored as `"sense"` when the relation is made).
+
+With no point on both (`"slide": 1`) the place can't be found from the
+curves each time as a Tangent's is: where two curves kiss, the places they
+run side by side are no single ones any more (the 2 x 2 system of
+`_touch_pair` is singular exactly at a kiss, its determinant is the
+difference of the curvatures). So the place's two parameters are
+**unknowns of the system themselves** (`_build`'s `ucol`, two columns per
+such relation, written back to `"u"` and `"v"`), and the relation is four
+rows on them and the CVs (`rows_kiss`): the same point (2), the same
+direction, curvature A = sense x curvature B. Two 5-CV curves: 20 + 2
+unknowns, 4 rows, 18 freedoms. A guard keeps the parameters on open curves.
+
+Where it starts (`Sketch._kiss_u`): along A, the sign changes of
+`curvature A - sense x curvature B at B's point nearest A`, each made exact
+by a root find; the one nearest the click, else the one where the curves
+are closest to touching. None (curves that bend against each other all
+along): refused with the reason.
+
+### Constrain reads the bend in a curve's middle
+
+`sketch._mid_touch` and `_mid_touch_curves` look for a kissing place first
+(`_bend_u`, `_kiss_u`: found by the bend, since a kissing place is no
+single place the two run side by side at), check that the two are on each
+other and parallel there, and report it with `"kiss": 1`; `infer` then adds
+Curvature instead of Tangent: a line through a curve's inflection along
+it, a circle that is the curve's circle of curvature, two curves that
+kiss. A touching place with a point on both is compared by its curvatures
+(`_mid_bend`; `|difference| x reach^2 <= tolerance`, a sagitta).
+
+### A curved face's silhouette as a reference
+
+Reference kind `"silhouette"` (the Reference tool's **S**): the outline of
+a curved face as the sketch sees it, dropped onto the sketch's plane. It is
+what an extrusion of a sketch curve along the sketch's normal touches the
+face along; a sketch point On it, or a curve Tangent to it, is on / tangent
+to the face's outline in that view. Like a section it is a held free-form
+curve (`_section_now(obj, ref, outline=True)`, the same cache), follows the
+face, and goes stale when the face shows no outline.
+
+`sketch._outline_face`: the outline is where the face's normal is square
+to the sketch's, `g(u, v) = N . (Su x Sv) = 0`.
+
+- **Points.** `g / |Su x Sv|` on a grid of the surface (`surfeval.Surf`,
+  every knot line a grid line, 48 or more cells each way), its sign changes
+  along the grid's edges each found exactly (a vectorised Illinois root
+  find), walked into chains (marching squares; a saddle cell by its
+  middle's sign). An outline that lies on a knot line or on the seam is
+  found on that line itself (values below 1e-11 count as zero).
+- **Rims, seams, poles.** The grid's open rims sit 1e-7 inside (a pole has
+  no normal); a chain's end there is moved onto the rim by Newton. At a
+  pole the end becomes the pole itself, with the outline's direction and
+  bend carried there by a cubic through two exact points 1e-3 and 2e-3 of
+  the surface before it (nothing is sound at a pole itself: the outline's
+  place along a row is known to 1e-16 / the row's radius). Chains whose
+  ends meet in space (over the seam, through a pole) are joined.
+- **The face's own edges, cusps.** Points off the trimmed face
+  (`F.closest_point`) and points where the outline is seen end on (less
+  than 2 % of its direction left in the plane: a cusp of the outline) end
+  a chain; the last point on the face is found by halving, to the kernel's
+  own sense of the edge (its trim curves are about 1e-5 off a true cut).
+- **Pieces.** At a point of the outline its direction in the surface is
+  `(-g_v, g_u)`; that, the surface's derivatives up to the third (exact,
+  from the control net) and the chain rule give the dropped outline's unit
+  tangent and curvature vector there without differences. Quintic pieces
+  (`_quintic`) between such points, each checked at three places against
+  the true outline (a 2 x 2 Newton: on the outline, and square to the piece
+  from the checked point) and halved until within `SECTION_TOL` (1e-8 of
+  the face's size). Across a knot line a point is evaluated on the piece's
+  own side.
+- **Straight outlines** (a cylinder's, a cone's) are one straight piece of
+  two CVs.
+
+Measured: an extruded cylinder and the cylinder primitive, any view: a
+line, grazing distance to the axis exact to 1e-9 (the sketch's own matrix
+is single precision). A sphere: the whole circle, closed, 3.9e-8 of radius
+2 at worst, 186 CVs, 0.17 s; a view square to its axis runs through both
+poles. A revolved free-form profile at a slant: every checked point's line
+along the sketch's normal grazes the face within 2.6e-8. A ball with a
+slice cut off: the outline stops at the cut.
+
+Refused: a face seen edge on all over (an extruded sheet seen along its
+extrusion), a face that does not turn away from the view anywhere, a flat
+face.
+
+### Sketches solved together
+
+Decision 1 stands: a reference is given, and a sketch is solved on its own.
+`sketch.solve_together(objs)` (the panel's **Solve Together** with two or
+more sketches selected) is the one solve where it is not: a reference of
+one member onto another member's curves follows that sketch for this
+solve, so a relation in the one moves the other.
+
+- `sketchsolve.solve_joint(sketches, links)` builds every member with its
+  own `_build`, gives each row a column map into one `System` (a row's
+  function is called on the member's slice of the joint state; nothing in
+  the rows changes), and turns each *linked* held point from a constant
+  into an unknown with two link rows: `reference = where it is now +
+  slopes x (the other member's unknowns - where they are now)`. Then the
+  ordinary solver, pieces, guards and diagnosis run on the lot, and each
+  member gets its own report back (`_report` on its slice).
+- Where relations of two members clash, the one in the member that refers
+  to the other is named: members that are referred to come first in the
+  row order.
+- `sketch._links` finds the slopes by moving each unknown of the member
+  referred to by 2 % of its size, writing its splines and reading the
+  references again. That is exact for what is dropped onto the plane (a
+  line, a free curve: linear in the points) and the local slope for a
+  pierce point. `solve_together` solves, reads the references, and where
+  one is not where the solve expected it, links again from there (8 rounds
+  at most; a pierce point takes 2).
+- Afterwards each member is solved once on its own. Its relations onto the
+  references now hold only as exactly as they were solved together, and
+  what is read back of the other sketch is single precision (Blender's
+  curve points): `place_refs` therefore leaves a reference that moved less
+  than `REF_TOL` (1e-6 of the sketch's size) where it is, all of it or
+  none. Without that a sketch solved together would find its references a
+  few 1e-7 off at the next solve and report a clash.
+
+Not live: a point reference (it follows its object, not a curve point),
+a trace (a plane), circles' radii (the centre is linked, the radius is read
+again each round). Sketches that refer to each other in a circle are still
+refused; with Solve Together a relation between two sketches' curves can
+live in either one, so the circle is not needed.
+
 ### Held points are constants
 
 A reference's points used to be unknowns with two "stay here" rows each.
@@ -917,14 +1050,14 @@ drag of one is ignored.
 
 ### Not built
 
-- A joint solve of several sketches at once (a dimension in one moving the
-  other and back). The order above (traces by transform, pierce points by
-  geometry) covers profiles on rails and continuity across planes; a true
-  two-way hold between two sketches' curves would need one system for both.
-- Curvature between two free-form curves' middles (it holds at an end of
-  one), and Constrain does not read a line at an inflection or a circle of
-  curvature from geometry (only Tangent is read in a curve's middle).
-- A sketch point on a face's silhouette.
+- Solve Together is one solve, on demand. Dragging in one sketch does not
+  move the other while the mouse moves, and no group of sketches is kept
+  as "always solved together".
+- A silhouette's cusps: the outline stops a little before one (where less
+  than 2 % of its direction is left in the plane), and a face's outline is
+  one face's (a body's outline over several faces is one reference each).
+- A GUI-test step for Solve Together (it is a panel button; tested through
+  the operator).
 - Expressions do not re-evaluate on every scene change (see above).
 - The fixed colour is near-black as the proposal says; on Blender's dark
   theme it is low in contrast and may want a theme-aware colour.

@@ -2149,6 +2149,95 @@ except SketchError as exc:
     miss = str(exc)
 check("a face the plane does not cut has no section", "cuts through" in miss, miss)
 
+# --- several sketches solved together: a reference onto another sketch follows that sketch for the solve ---------------------
+wipe()
+RailS = curve_obj([spec([(1.0, -2.0, 0), (1.5, 2.0, 0)], order=2, endpoint=True)], "rail")              # on the world's XY plane
+ProfS = curve_obj([spec([(3.0, 0.0, 0), (1.5, 1.0, 0)], order=2, endpoint=True)], "profile", rot=(math.pi / 2, 0, 0))   # on XZ
+for o_ in (RailS, ProfS):
+    select(o_)
+    bpy.ops.nproto.sketch_constrain()
+ctx.view_layer.update()
+r_pp = sko.add_reference(ProfS, pn.element_ref(("S", RailS.name, "S0"), at=(1.25, 0.0, 0.0)), "pierce")
+sk = sko.load(ProfS)
+pl_ = next(c for c in sk.curves if sk.curves[c]["t"] == "line" and not sk.curves[c].get("cons"))
+q0_, q1_ = sk.curves[pl_]["p"]
+pp_ = next(e for e in sk.refs if e["id"] == r_pp)["p"][0]
+sk.add("fix", q0_)
+sk.add("coincident", q1_, pp_)
+rep_ = sk.solve()
+sko.save(ProfS, sk)
+sko.write_splines(ProfS, sk)
+check("a profile's end Coincident with the pierce point of a rail in another sketch: on its own the profile comes to the rail",
+      rep_["ok"] and close(sk.pos(q1_), (1.25, 0.0), 1e-6), (rep_["problems"], sk.pos(q1_)))
+k_len = sk.add("distance", q0_, q1_, value=1.0)
+rep_ = sk.solve()
+sko.save(ProfS, sk)
+check("... its length given as well: on its own it can't be (the rail is given, the other end fixed)", not rep_["ok"], rep_["problems"])
+rail_was = [tuple(q) for q in sko.load(RailS).points.values()]
+select(RailS, ProfS)
+check("Solve Together is offered with two sketches selected", bpy.ops.nproto.sketch_solve_together.poll())
+tog = sko.solve_together([RailS, ProfS])
+skp, skr = sko.load(ProfS), sko.load(RailS)
+rl_ = next(c for c in skr.curves if skr.curves[c]["t"] == "line")
+Ra_, Rb_ = (np.asarray(skr.pos(q), float) for q in skr.curves[rl_]["p"])
+x_at = Ra_[0] + (Rb_[0] - Ra_[0]) * (0.0 - Ra_[1]) / (Rb_[1] - Ra_[1])                              # where the rail crosses y = 0
+check("Solve Together: the rail moves until it goes through the place the profile's length asks for (x = 2 on the profile's "
+      "plane), the profile's end is on it, and both sketches hold on their own afterwards",
+      tog["ok"] and tog["settled"] and tog["links"] >= 1 and abs(x_at - 2.0) < 1e-5 and close(skp.pos(q1_), (2.0, 0.0), 1e-5)
+      and abs(float(np.linalg.norm(skp.pos(q1_) - skp.pos(q0_))) - 1.0) < 1e-9 and close(skp.pos(q0_), (3.0, 0.0), 1e-9)
+      and [tuple(q) for q in skr.points.values()] != rail_was and all(r["ok"] for r in tog["reports"].values()),
+      (tog["ok"], tog["settled"], tog["rounds"], tog["links"], x_at, skp.pos(q1_), {n: r["problems"] for n, r in tog["reports"].items()}))
+check("... the rail moved the short way (neither end by more than the pierce point had to go)",
+      float(np.linalg.norm(Ra_ - np.array([1.0, -2.0]))) < 0.76 and float(np.linalg.norm(Rb_ - np.array([1.5, 2.0]))) < 0.76, (Ra_, Rb_))
+rep_ = sko.solve(ProfS)
+check("... afterwards the profile solves on its own again (the reference given, as ever)", rep_["ok"], rep_["problems"])
+# the operator, on a clash: the rail fixed as well
+skr.add("fix", skr.curves[rl_]["p"][0])
+skr.add("fix", skr.curves[rl_]["p"][1])
+sko.save(RailS, skr)
+skp.relation(k_len)["value"] = 1.4
+sko.save(ProfS, skp)
+select(RailS, ProfS)
+res_ = bpy.ops.nproto.sketch_solve_together()
+skr2 = sko.load(RailS)
+check("Solve Together where it can't be (the rail fixed, the length changed): the rail stays, the profile's length is the "
+      "relation named", close([skr2.pos(q) for q in skr2.curves[rl_]["p"]], [Ra_, Rb_], 1e-6) and su.status(ProfS)[0] == "Conflict"
+      and su.status(RailS)[0] != "Conflict", (res_, su.status(ProfS), su.status(RailS)))
+# a reference curve dropped onto a parallel plane: a fixed point On it pulls the other sketch's free CV
+wipe()
+CvS = curve_obj([spec([(0, 0, 0), (1, 2, 0), (3, 2.5, 0), (5, 1, 0)], order=4, endpoint=True)], "shape")
+PtS = curve_obj([spec([(2.6, 3.4, 0), (2.9, 3.6, 0)], order=2, endpoint=True)], "pin", loc=(0, 0, 2))
+for o_ in (CvS, PtS):
+    select(o_)
+    bpy.ops.nproto.sketch_constrain()
+skc = sko.load(CvS)
+cs_ = next(c for c in skc.curves if skc.curves[c]["t"] == "spline")
+for q in (skc.curves[cs_]["p"][0], skc.curves[cs_]["p"][1], skc.curves[cs_]["p"][3]):
+    skc.add("fix", q)
+sko.save(CvS, skc)
+r_cv = sko.add_reference(PtS, pn.element_ref(("S", CvS.name, "S0")), "curve")
+skq = sko.load(PtS)
+ln_ = next(c for c in skq.curves if skq.curves[c]["t"] == "line")
+e0_ = skq.curves[ln_]["p"][0]
+skq.add("fix", e0_)
+skq.add("fix", skq.curves[ln_]["p"][1])
+skq.add("on", e0_, next(e for e in skq.refs if e["id"] == r_cv)["c"])
+sko.save(PtS, skq)
+alone_ = sko.solve(PtS)
+tog = sko.solve_together([PtS, CvS])
+skc, skq = sko.load(CvS), sko.load(PtS)
+gap_ = float(np.linalg.norm(skc.curve_at(cs_, skc.nearest_u(cs_, (2.6, 3.4))) - np.array([2.6, 3.4])))
+check("a fixed point On another sketch's curve (referred to, dropped onto a parallel plane): alone it can't hold; together the "
+      "curve's one free CV moves until the curve runs under the point",
+      not alone_["ok"] and tog["ok"] and tog["rounds"] <= 3 and gap_ < 5e-6 and close(skc.pos(skc.curves[cs_]["p"][1]), (1, 2), 1e-9)
+      and not close(skc.pos(skc.curves[cs_]["p"][2]), (3, 2.5), 1e-2), (alone_["ok"], tog["ok"], tog["rounds"], tog["links"], gap_))
+try:
+    sko.solve_together([PtS])
+    why = ""
+except SketchError as exc:
+    why = str(exc)
+check("Solve Together with one sketch is refused, with the reason", "two or more" in why, why)
+
 # --- history: a body built from the sketch follows a dimension ------------------------------------------------
 wipe()
 R = curve_obj([rect_spec(4, 2)], "base")

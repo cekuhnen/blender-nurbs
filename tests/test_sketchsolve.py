@@ -1409,6 +1409,79 @@ def held_points():
 
 held_points()
 
+def joint():
+    """Several sketches in one system: a reference onto another sketch follows that sketch's unknowns."""
+    dist = lambda p, q: float(np.linalg.norm(np.asarray(p, float) - np.asarray(q, float)))
+    # A: a line whose end is Coincident with a reference onto B's point, its other end fixed, its length given.
+    # B: a free point (with one relation: on its own Y axis). The reference is B's point dropped: u = 0.6 x + 1,
+    # v = 0.8 y - 2 (another plane, turned and moved). Alone A can't hold: the reference is given. Together B moves.
+    A, B = Sketch(), Sketch()
+    b = B.point(0.0, 5.0)
+    kb = B.add("on", b, "Y")
+    drop = lambda q: (0.6 * q[0] + 1.0, 0.8 * q[1] - 2.0)
+    ln = A.line((4.0, 0.0), (1.0, 2.0))
+    a0, a1 = A.curves[ln]["p"]
+    A.add("fix", a0)
+    r_ = A.point(*drop(B.pos(b)))
+    A.hold(r_)
+    A.add("coincident", a1, r_)
+    kd = A.add("distance", a0, a1, value=3.5)
+    alone = A.solve()
+    check("a line's end on a reference, its length another than the reference allows: alone the sketch can't hold it",
+          not alone["ok"], alone["problems"])
+    cb = ss.columns(B)
+    col = cb["points"][cb["of"][b]]
+    link = {"a": 0, "p": r_, "b": 1, "at": drop(B.pos(b)), "d": {col: (0.6, 0.0), col + 1: (0.0, 0.8)}}
+    rep = ss.solve_joint([A, B], [link])
+    check("... solved together with the sketch the reference is on: that sketch's point moves (along its Y axis, its own "
+          "relation) until the length holds, and the reference is where the point is seen",
+          rep["ok"] and rep["dof"] == 0 and abs(dist(A.pos(a0), A.pos(a1)) - 3.5) < 1e-10 and close(A.pos(a1), A.pos(r_), 1e-12)
+          and close(A.pos(r_), drop(B.pos(b)), 1e-10) and abs(B.pos(b)[0]) < 1e-12 and close(A.pos(a0), (4.0, 0.0), 0.0)
+          and all(r["ok"] for r in rep["reports"]), (rep["dof"], A.pos(a1), B.pos(b), rep["broken"],
+                                                   [r["problems"] for r in rep["reports"]]))
+    check("... each sketch's own report: its relations hold, the reference has no freedom of its own",
+          rep["reports"][0]["free"][r_] == [False, False] and rep["reports"][1]["unsolved"] == [], rep["reports"][0]["free"])
+    # what can't be: B's point fixed as well -> the length clashes, named in A (the newer relation), nothing torn
+    B.add("fix", b)
+    A.relation(kd)["value"] = 9.0
+    before = (A.pos(a1), B.pos(b))
+    link["at"] = drop(B.pos(b))
+    rep = ss.solve_joint([A, B], [link])
+    named = [r["conflicting"] + r["unsolved"] for r in rep["reports"]]
+    check("... the other sketch's point fixed too and the length changed: it clashes, the length is named (the relation in "
+          "the sketch that refers to the other), and nothing is torn", not rep["ok"] and named == [[kd], []]
+          and close(B.pos(b), before[1], 1e-9)
+          and close(A.pos(a1), before[0], 1e-9), (before, A.pos(a1), B.pos(b), rep["solved"]) + (rep["reports"][0]["problems"], rep["reports"][1]["problems"], rep["broken"]))
+    # three sketches in a row, a reference with a curve between: C's CV moves B's point through a curve reference
+    A, B = Sketch(), Sketch()
+    sp = B.spline([(0, 0), (1, 2), (3, 2.5), (5, 1)], order=4)
+    P = B.curves[sp]["p"]
+    for q in (P[0], P[1], P[3]):
+        B.add("fix", q)
+    ref = [A.point(*B.pos(q)) for q in P]               # the same plane: the CVs as they are
+    for q in ref:
+        A.hold(q)
+    rs = A.spline(ref, order=4)
+    A.curves[rs]["cons"] = True
+    e = A.point(3.0, 3.2)
+    A.add("fix", e)
+    A.add("on", e, rs)
+    cb = ss.columns(B)
+    links = [{"a": 0, "p": q, "b": 1, "at": B.pos(pb), "d": {cb["points"][cb["of"][pb]]: (1.0, 0.0),
+                                                           cb["points"][cb["of"][pb]] + 1: (0.0, 1.0)}}
+             for q, pb in zip(ref, P) if cb["of"][pb] in cb["points"]]
+    alone = A.solve()
+    rep = ss.solve_joint([A, B], links)
+    on_b = dist(B.curve_at(sp, B.nearest_u(sp, (3.0, 3.2))), (3.0, 3.2))
+    check("a fixed point On a reference curve it is not on: alone it can't hold; together the other sketch's one free CV "
+          "moves until its curve runs through the point (1 freedom left: the CV's two less the one relation)",
+          not alone["ok"] and rep["ok"] and rep["dof"] == 1 and on_b < 1e-9 and close(B.pos(P[0]), (0, 0), 1e-12)
+          and all(close(A.pos(q), B.pos(pb), 1e-12) for q, pb in zip(ref, P)), (rep["dof"], on_b, B.pos(P[2]), alone["ok"], rep["ok"], rep["broken"],
+                                                                         [r["problems"] for r in rep["reports"]]))
+
+
+joint()
+
 # --- the core on 3D points: the same rectangle on a tilted plane ------------------------------------
 q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
 pl3, nrm, org = Plane(q[:, 0], q[:, 1]), q[:, 2], np.array([0.3, -0.2, 0.5])

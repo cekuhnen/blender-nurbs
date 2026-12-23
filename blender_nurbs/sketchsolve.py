@@ -2693,3 +2693,119 @@ class Sketch:
         info = S.solve(targets=targets, diagnose=diagnose)
         self._take(S, m)
         return self._report(S, m, info)
+
+
+# --------------------------------------------------------------------------
+# Several sketches in one system
+# --------------------------------------------------------------------------
+
+class _View:
+    """One member's part of a joint system, as its own system looks."""
+
+    def __init__(self, z, n):
+        self.z, self.n = z, n
+
+
+def columns(sk):
+    """What solve_joint's links are told by: {"scale", "n", "points": {the
+    point every joined point stands for: its first column}, "radii": {curve:
+    column}, "of": point -> the point it stands for}; only unknowns."""
+    S, m = sk._build()
+    reps = {}
+    for q in sk.points:
+        rep = m["pf"](q)
+        if m["col"][rep] < S.n:
+            reps[rep] = int(m["col"][rep])
+    return {"scale": float(m["scale"]), "n": int(S.n), "points": reps, "radii": {c: int(i) for c, i in m["rcol"].items()},
+            "of": {q: m["pf"](q) for q in sk.points}}
+
+
+def solve_joint(sketches, links, diagnose=True):
+    """Solve several sketches as one system: a held point of one (a reference
+    onto another's geometry) is no constant then but follows that other
+    sketch's unknowns, so a relation in the one moves the other.
+    links: [{"a": the member with the held point, "p": that point, "b": the
+    member it follows, "at": (u, v) where the reference is now, "d": {column
+    of b (columns()): (du, dv) per unit of it}}] -- the reference's place as
+    a linear function of b's unknowns about where b is now (exact for a
+    point, a line or a free curve dropped onto a's plane; else the caller
+    links again where the solve ends and repeats).
+    Returns {"ok", "solved", "dof", "reports": [each member's own report, as
+    Sketch.solve gives it; "dof" there is the whole system's], "broken":
+    [(a, p)] links the relations do not let hold}. Where relations of two
+    sketches clash, the one in the sketch that refers to the other is the
+    one named (the sketch referred to is the older ground)."""
+    built = [sk._build() for sk in sketches]
+    live = [dict() for _ in sketches]                   # member -> {its constant column: the link}
+    for ln in links:
+        S, m = built[ln["a"]]
+        c = m["col"][m["pf"](ln["p"])]
+        if c >= S.n and ln["b"] != ln["a"]:
+            live[ln["a"]].setdefault(int(c), ln)
+    maps, N = [], 0
+    for (S, m), lv in zip(built, live):                 # every member's unknowns, then its live columns
+        mp = np.full(len(S.z), -1, dtype=np.intp)
+        mp[:S.n] = N + np.arange(S.n)
+        N += S.n
+        for c in sorted(lv):
+            mp[c], mp[c + 1] = N, N + 1
+            N += 2
+        maps.append(mp)
+    total = N
+    for (S, m), mp in zip(built, maps):                 # the constants after all unknowns
+        rest = np.nonzero(mp < 0)[0]
+        mp[rest] = total + np.arange(len(rest))
+        total += len(rest)
+    Z = np.zeros(total)
+    for (S, m), mp in zip(built, maps):
+        Z[mp] = S.z
+    J = System(Z, N)
+    rank = [0] * len(sketches)                          # a sketch that is referred to comes first: where relations
+    for _ in sketches:                                  # clash, the one in the sketch that refers gives way
+        for k, lv in enumerate(live):
+            for ln in lv.values():
+                rank[k] = max(rank[k], rank[ln["b"]] + 1) if rank[ln["b"]] < len(sketches) else rank[k]
+
+    def wrap(fn, mp):
+        return lambda z: fn(z[mp])
+    for k, ((S, m), mp) in enumerate(zip(built, maps)):
+        for row in S.rows:
+            J.row((1, rank[k], k, row.key), (k, row.rel), (mp[row.ix], wrap(row.fn, mp)))
+        for ix, fn in S.guards:
+            J.guard(mp[ix], (lambda z0, z1, fn=fn, mp=mp: fn(z0[mp], z1[mp])))
+    for k, lv in enumerate(live):
+        (S, m), mp = built[k], maps[k]
+        for c, ln in sorted(lv.items()):
+            Sb, mb = built[ln["b"]]
+            cols = sorted(int(x) for x in ln["d"] if int(x) < Sb.n)
+            jb = maps[ln["b"]][cols] if cols else np.zeros(0, dtype=np.intp)
+            z0 = Z[jb].copy()
+            for ax in (0, 1):
+                coef = np.array([ln["d"][x][ax] for x in cols], float) * (mb["scale"] / m["scale"])
+                at = float(ln["at"][ax]) / m["scale"]
+                j = int(mp[c + ax])
+                Z[j] = J.z[j] = at
+                ix = np.concatenate([[j], jb]).astype(np.intp)
+                g = np.concatenate([[1.0], -coef])
+                J.row((0, 0, k, (c, ax)), ("link", k, ln["p"]),
+                      (ix, (lambda z, j=j, at=at, coef=coef, jb=jb, z0=z0, g=g: (z[j] - at - float(coef @ (z[jb] - z0)), g))))
+    info = J.solve(diagnose=diagnose)
+    reports, broken = [], set()
+    for row, kind, group in info["dependent"]:
+        if row.rel[0] == "link" and kind == "conflict":
+            broken.add((row.rel[1], row.rel[2]))
+    for row in info["unsolved"]:
+        if row.rel[0] == "link":
+            broken.add((row.rel[1], row.rel[2]))
+    for k, ((S, m), mp) in enumerate(zip(built, maps)):
+        view = _View(J.z[mp], S.n)
+        sketches[k]._take(view, m)
+        mine = lambda row: row.rel[0] == k
+        own = lambda row: _Row(row.key, row.rel[1], row.ix, row.fn)
+        part = dict(info, free=np.asarray(info["free"])[mp[:S.n]],
+                    dependent=[(own(row), kind, [own(g) for g in group if mine(g)])
+                               for row, kind, group in info["dependent"] if mine(row)],
+                    unsolved=[own(row) for row in info["unsolved"] if mine(row)])
+        reports.append(sketches[k]._report(view, m, part))
+    return {"ok": bool(info["solved"]) and not broken and all(not r["conflicting"] for r in reports),
+            "solved": bool(info["solved"]), "dof": int(info["dof"]), "reports": reports, "broken": sorted(broken)}

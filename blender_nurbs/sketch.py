@@ -1754,6 +1754,12 @@ def remove_reference(obj, rid):
     return gone
 
 
+REF_TOL = 1e-6          # of the sketch's size: a reference that moved less is where it was. (Curve points and object
+#                         matrices are single precision: what is read back of a sketch solved in double precision
+#                         is a few 1e-7 off, and a sketch solved together with another must not find its references
+#                         moved by that -- its relations onto them hold only as exactly as they were solved.)
+
+
 def place_refs(obj, sk):
     """Put the sketch's references where their objects are now. Returns True
     when one moved (the sketch needs solving) or went stale / came back."""
@@ -1766,17 +1772,18 @@ def place_refs(obj, sk):
             e["stale"] = True                           # its thing is gone: it stays where it was
             continue
         e.pop("stale", None)
-        size = max(1.0, sk.size())
+        tol = REF_TOL * max(1.0, sk.size())
         if e["t"] in ("curve", "section", "silhouette"):
-            changed |= _place_curve(sk, e, now, 1e-10 * size)
+            changed |= _place_curve(sk, e, now, tol)
             continue
-        pts = now[:len(e["p"])]
-        for p, q in zip(e["p"], pts):
-            if p in sk.points and max(abs(sk.points[p][0] - q[0]), abs(sk.points[p][1] - q[1])) > 1e-10 * size:
+        pts = [(p, q) for p, q in zip(e["p"], now[:len(e["p"])]) if p in sk.points]
+        round_ = e["t"] == "circle" and e["c"] in sk.curves
+        if any(max(abs(sk.points[p][0] - q[0]), abs(sk.points[p][1] - q[1])) > tol for p, q in pts) \
+                or (round_ and abs(sk.curves[e["c"]]["r"] - now[1]) > tol):
+            for p, q in pts:                            # (all of it or none: the reference stays one read of its thing)
                 sk.points[p] = [float(q[0]), float(q[1])]
-                changed = True
-        if e["t"] == "circle" and e["c"] in sk.curves and abs(sk.curves[e["c"]]["r"] - now[1]) > 1e-10 * size:
-            sk.curves[e["c"]]["r"] = float(now[1])
+            if round_:
+                sk.curves[e["c"]]["r"] = float(now[1])
             changed = True
     return changed
 
@@ -1806,10 +1813,10 @@ def _place_curve(sk, e, now, tol):
         c["order"] = int(now["order"])
         e["p"] = list(c["p"])
         changed = True
-    for p, q in zip(c["p"], now["cv"]):
-        if max(abs(sk.points[p][0] - q[0]), abs(sk.points[p][1] - q[1])) > tol:
+    if changed or any(max(abs(sk.points[p][0] - q[0]), abs(sk.points[p][1] - q[1])) > tol for p, q in zip(c["p"], now["cv"])):
+        for p, q in zip(c["p"], now["cv"]):
             sk.points[p] = [float(q[0]), float(q[1])]
-            changed = True
+        changed = True
     w = now["w"]
     if (c.get("w") or None) != (w or None):
         changed = True
@@ -1836,6 +1843,102 @@ def follow_refs(obj):
         return False
     _finish(obj, sk, sk.solve(diagnose=False))
     return True
+
+
+def _links(objs, sks):
+    """The references of each sketch onto another of them, as solve_joint
+    wants them: where each referred point is now, and how it moves with the
+    other sketch's unknowns -- found by moving each of those a little and
+    reading the reference again (exact for what is dropped onto the plane; a
+    pierce point's is its slope where the sketches are now)."""
+    from . import sketchsolve as ss
+    links = []
+    for b, (ob, skb) in enumerate(zip(objs, sks)):
+        users = [(a, e) for a, ska in enumerate(sks) if a != b for e in ska.refs
+                 if e["ref"].get("obj") == ob.name and e["ref"].get("t") != "obj" and not e.get("stale")]
+        if not users:
+            continue
+        cols = ss.columns(skb)
+        read = lambda: [_ref_now(objs[a], e["ref"], e["t"], e.get("span")) for a, e in users]
+        base = read()
+        h = 2e-2 * max(1.0, float(skb.size()))
+        slope = {}                                      # (user, point of the reference) -> {column: (du, dv)}
+
+        def tried(col):
+            write_splines(ob, skb)
+            for k, (now, was) in enumerate(zip(read(), base)):
+                if now is None or was is None:
+                    continue
+                P0, P1 = _now_points(was), _now_points(now)
+                if len(P0) != len(P1):
+                    continue
+                for i, (q0, q1) in enumerate(zip(P0, P1)):
+                    d = ((q1[0] - q0[0]) / h, (q1[1] - q0[1]) / h)
+                    if max(abs(d[0]), abs(d[1])) > 1e-4:
+                        slope.setdefault((k, i), {})[col] = d
+        try:
+            for rep_pt, col in cols["points"].items():
+                group = [q for q, r in cols["of"].items() if r == rep_pt]
+                for ax in (0, 1):
+                    for q in group:
+                        skb.points[q][ax] += h
+                    tried(col + ax)
+                    for q in group:
+                        skb.points[q][ax] -= h
+            for cid, col in cols["radii"].items():
+                skb.curves[cid]["r"] += h
+                tried(col)
+                skb.curves[cid]["r"] -= h
+        finally:
+            write_splines(ob, skb)
+        for (k, i), d in slope.items():
+            a, e = users[k]
+            pts = _now_points(base[k])
+            if i < len(e["p"]) and len(e["p"]) >= len(pts) and e["p"][i] in sks[a].points:
+                links.append({"a": a, "p": e["p"][i], "b": b, "at": pts[i], "d": d})
+    return links
+
+
+def solve_together(objs, rounds=8):
+    """Solve the sketch objects as one system: where one refers to another's
+    curves, that reference is no given thing for this solve but follows the
+    other sketch, so a relation in the one moves the other as well (a
+    profile's length pulls the rail its end sits on). Otherwise -- every
+    solve but this one -- a reference is given and only the sketch that
+    holds it moves.
+    The references are tied to the other sketch's points by their slopes
+    where the sketches are (_links), the whole is solved, and where a
+    reference is then not where the solve expected it (a pierce point is no
+    straight function of the other sketch) that is done again from there.
+    Returns {"ok", "solved", "dof", "settled", "rounds", "links", "reports":
+    {object name: its report}}."""
+    from . import sketchsolve as ss
+    objs = [o for k, o in enumerate(objs) if is_sketch(o) and o not in objs[:k]]
+    if len(objs) < 2:
+        raise SketchError("Solve Together: select two or more sketches")
+    for o in objs:
+        unit(o)
+    sks = [fresh(o) for o in objs]
+    out, n_links, settled = None, 0, False
+    for k in range(rounds):
+        links = _links(objs, sks)
+        n_links = max(n_links, len(links))
+        if not links and k == 0:
+            raise SketchError("Solve Together: none of these sketches refers to another's curves "
+                              "(Reference a curve of the other sketch first)")
+        out = ss.solve_joint(sks, links)
+        for o, sk in zip(objs, sks):
+            _finish(o, sk, None)
+        # are the references where the solve put them? (place_refs leaves one that is; else: again from there)
+        moved = [place_refs(o, sk) for o, sk in zip(objs, sks) if sk.refs]
+        if not any(moved) or not out["solved"]:
+            settled = not any(moved)
+            break
+    reports = {}
+    for o, sk, r in zip(objs, sks, out["reports"]):    # each on its own again, on the references as they are read
+        reports[o.name] = _finish(o, sk, sk.solve()) if settled and out["ok"] else _finish(o, sk, r)
+    return {"ok": bool(out["ok"]) and settled and all(r["ok"] for r in reports.values()), "solved": bool(out["solved"]),
+            "dof": int(out["dof"]), "settled": settled, "rounds": k + 1, "links": n_links, "reports": reports}
 
 
 def set_value(obj, rid, value):
