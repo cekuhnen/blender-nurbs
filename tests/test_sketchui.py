@@ -1843,6 +1843,191 @@ nrm = un2(np.array([d1_[1] * ca_, d1_[1] * sa_, -d1_[0]]))
 check("... a line On it and Tangent to it, its end dragged along: on the face and along the face (square to its normal)",
       rep["ok"] and rep2["solved"] and float(np.linalg.norm(bva.rows(ta_)[0] @ Pva - qa_)) < 4e-8
       and abs(float(un2(Wb - Wa) @ nrm)) < 2e-6, (float(un2(Wb - Wa) @ nrm), f"{t_rel * 1e3:.0f} ms for 2 relations and a drag"))
+# a curved face's silhouette: its outline as the sketch sees it (where the face turns away from the sketch's view)
+def touch_axis(W, Nw, A, Z):
+    """How far the lines through the world points W along Nw pass the axis (A, Z)."""
+    c = np.cross(Nw, Z)
+    return np.abs((W - A) @ c) / float(np.linalg.norm(c))
+
+
+def ref_world(obj, rid, n=161):
+    sk_ = sko.load(obj)
+    e_ = next(e for e in sk_.refs if e["id"] == rid)
+    c_ = sk_.curves[e_["c"]]
+    b_ = sk_.basis(e_["c"])
+    return sk_, c_, np.array([sko.to_world(obj, sk_.curve_at(e_["c"], t)) for t in np.linspace(b_.t0, b_.t1, n)], float)
+
+
+def sketch_at(name, loc, rot):
+    o = curve_obj([spec([(0.5, 0.2, 0), (1.5, 0.6, 0)], order=2, endpoint=True)], name, loc=loc, rot=rot)
+    select(o)
+    bpy.ops.nproto.sketch_constrain()
+    ctx.view_layer.update()
+    return o, np.array(o.matrix_world, float)[:3, 2]
+
+
+Cy2 = curve_obj([exact_circle_spec(1.5)], "disc2", loc=(10, 40, 0))
+bpy.ops.nproto.extrude(inputs=json.dumps([[Cy2.name, "S0"]]), distance=4.0, direction="Z", body="NEW")
+Cyl2 = ctx.active_object
+ctx.view_layer.update()
+wall = next(i for i, f in enumerate(st.get_brep(Cyl2).faces()) if not f.surface().is_planar())
+So1, N1 = sketch_at("so1", (10, 34, 2), (math.pi / 2, 0, 0))            # an extruded cylinder from its side
+got, why = su.reference_of(("F", ("F", Cyl2.name, wall), np.array([11.4, 39.5, 2.0])), None, None, "silhouette", So1)
+r_s1 = su.add_reference(ctx, So1, *got)
+sk, c_s1, W1 = ref_world(So1, r_s1)
+check("Silhouette of a cylinder seen from its side: the straight line the sketch sees it end in (2 CVs), on the side "
+      "that was clicked, as long as the cylinder", got[1] == "silhouette" and c_s1["order"] == 2 and len(c_s1["p"]) == 2
+      and float(np.abs(W1[:, 0] - 11.5).max()) < 1e-9 and abs(float(np.ptp(W1[:, 2])) - 4.0) < 1e-6
+      and float(np.abs(W1[:, 1] - 34.0).max()) < 1e-6, (why, c_s1["order"], len(c_s1["p"]), W1[0], W1[-1]))
+check("... its mark says Silhouette", "Silhouette" in [g[1] for g in su.glyph_sites(sk)], [g[1] for g in su.glyph_sites(sk)])
+So2, N2 = sketch_at("so2", (10, 34, 2), (1.2, 0.3, 0.2))                 # ... and from any side
+r_s2 = sko.add_reference(So2, pn.element_ref(("F", Cyl2.name, wall), at=(8.5, 40.2, 2.0)), "silhouette")
+sk, c_s2, W2 = ref_world(So2, r_s2)
+check("... seen at a slant: still a straight line, where the view grazes the cylinder (the other side clicked: the other line)",
+      c_s2["order"] == 2 and float(np.abs(touch_axis(W2, N2, np.array([10.0, 40.0, 0]), np.array([0, 0, 1.0])) - 1.5).max()) < 1e-7
+      and float(np.abs((W2 - np.array([10.0, 34.0, 2])) @ N2).max()) < 1e-6 and float(W2[:, 0].max()) < 10.5,
+      (c_s2["order"], W2[0], W2[-1], float(np.abs(touch_axis(W2, N2, np.array([10.0, 40.0, 0]), np.array([0, 0, 1.0])) - 1.5).max()),
+       float(np.abs((W2 - np.array([10.0, 34.0, 2])) @ N2).max())))
+St2, N3 = sketch_at("st2", (50, 3, 0), (0.4, 0.2, 0.0))                  # the tilted primitive (rows of CVs along it)
+r_s3 = sko.add_reference(St2, pn.element_ref(("F", Tube.name, 0), at=(50.0, -4.0, 0.0)), "silhouette")
+sk, c_s3, W3 = ref_world(St2, r_s3)
+ax_t = np.array([math.sin(float(np.float32(1.2))), 0.0, math.cos(float(np.float32(1.2)))])
+check("... the cylinder primitive (4 spans along it), tilted: one straight line over its whole length",
+      c_s3["order"] == 2 and float(np.abs(touch_axis(W3, N3, np.array([50.0, -5.0, 0.0]), ax_t) - 1.0).max()) < 1e-7
+      and abs(float(np.linalg.norm(np.cross(W3[-1] - W3[0], N3))) - 8.0 * float(np.linalg.norm(np.cross(ax_t, N3)))) < 1e-6,
+      (c_s3["order"], float(np.abs(touch_axis(W3, N3, np.array([50.0, -5.0, 0.0]), ax_t) - 1.0).max())))
+bpy.ops.nproto.add_primitive(kind="SPHERE", radius=2.0)
+Ball = ctx.active_object
+Ball.location, Ball.rotation_euler = (70.0, 1.0, 0.5), (0.0, 0.0, 0.0)
+ctx.view_layer.update()
+cen = np.array([70.0, 1.0, 0.5])
+Sb1, Nb1 = sketch_at("sb1", (70, -5, 0), (math.pi / 2, 0, 0))            # seen square to its axis: through both poles
+t0_ = _time.perf_counter()
+r_b1 = sko.add_reference(Sb1, pn.element_ref(("F", Ball.name, 0), at=(72.0, 1.0, 0.5)), "silhouette")
+t_add = _time.perf_counter() - t0_
+sk, c_b1, Wb1 = ref_world(Sb1, r_b1, 401)
+rb1 = np.linalg.norm(np.cross(Wb1 - cen, Nb1), axis=1)
+bb1 = sk.basis(next(e for e in sk.refs if e["id"] == r_b1)["c"])
+check("Silhouette of a sphere seen square to its axis (the outline runs through both poles, along the seam and a knot line): "
+      "the whole circle, closed, within 1e-8 of the sphere's size",
+      c_b1["order"] == 6 and float(np.abs(rb1 - 2.0).max()) < 8e-8 and close(sk.pos(c_b1["p"][0]), sk.pos(c_b1["p"][-1]), 1e-9)
+      and float(np.ptp(Wb1[:, 0])) > 3.99 and float(np.ptp(Wb1[:, 2])) > 3.99,
+      (c_b1["order"], len(c_b1["p"]), float(np.abs(rb1 - 2.0).max()), f"{t_add * 1e3:.0f} ms"))
+Sb2, Nb2 = sketch_at("sb2", (70, -5, 0), (1.0, 0.4, 0.3))                # ... and from any side: over the seam
+r_b2 = sko.add_reference(Sb2, pn.element_ref(("F", Ball.name, 0), at=(72.0, 1.0, 0.5)), "silhouette")
+sk, c_b2, Wb2 = ref_world(Sb2, r_b2, 401)
+rb2 = np.linalg.norm(np.cross(Wb2 - cen, Nb2), axis=1)
+check("... seen at a slant (the outline goes over the seam, past the poles): the whole circle again",
+      c_b2["order"] == 6 and float(np.abs(rb2 - 2.0).max()) < 8e-8 and close(sk.pos(c_b2["p"][0]), sk.pos(c_b2["p"][-1]), 1e-9)
+      and float(np.ptp(Wb2 @ np.array(Sb2.matrix_world, float)[:3, 0])) > 3.99, (len(c_b2["p"]), float(np.abs(rb2 - 2.0).max())))
+# a sketch circle tangent to the outline, and the ball moved: the outline and the circle follow
+sk = sko.load(Sb2)
+e_b2 = next(e for e in sk.refs if e["id"] == r_b2)
+to_local = lambda o, X: (np.linalg.inv(np.array(o.matrix_world, float)) @ np.array([X[0], X[1], X[2], 1.0]))[:2]
+cl_ = to_local(Sb2, cen)
+ci_b = sk.circle((cl_[0] + 3.2, cl_[1]), 1.0)
+sk.add("fix", sk.curves[ci_b]["c"])
+sk.add("tangent", ci_b, e_b2["c"], mid=1)
+rep_ = sk.solve()
+sko.save(Sb2, sk)
+check("a sketch circle Tangent to the silhouette: it touches the ball's outline (radius = distance of the centres - 2)",
+      rep_["ok"] and abs(sk.curves[ci_b]["r"] - 1.2) < 1e-6, (rep_["problems"], sk.curves[ci_b]["r"]))
+Ball.location = (70.5, 1.0, 0.5)
+ctx.view_layer.update()
+sko.follow_refs(Sb2)
+sk = sko.load(Sb2)
+moved = float(np.linalg.norm(to_local(Sb2, (70.5, 1.0, 0.5)) - cl_))
+check("... the ball moved: the silhouette follows it and the circle still touches it",
+      abs(sk.curves[ci_b]["r"] - (float(np.linalg.norm(to_local(Sb2, (70.5, 1.0, 0.5))
+                                                         - np.array([cl_[0] + 3.2, cl_[1]]))) - 2.0)) < 1e-6 and moved > 0.3,
+      (sk.curves[ci_b]["r"], moved))
+# a trimmed face: the outline stops where the face does
+bpy.ops.nproto.add_primitive(kind="SPHERE", radius=2.0)
+Ball2 = ctx.active_object
+Ball2.location = (90.0, 1.0, 0.5)
+bpy.ops.nproto.add_primitive(kind="BOX", width=4.0, depth=6.0, height=6.0, degree="0")
+Bx = ctx.active_object
+Bx.location = (93.0, 1.0, 0.5)
+ctx.view_layer.update()
+bpy.ops.nproto.boolean(operation="DIFFERENCE", keep_tools=False, names=json.dumps([Ball2.name, Bx.name]))
+Cut = ctx.active_object
+ctx.view_layer.update()
+round_ = next(i for i, f in enumerate(st.get_brep(Cut).faces()) if not f.surface().is_planar())
+Sb3, Nb3 = sketch_at("sb3", (90, -5, 0), (1.0, 0.4, 0.3))
+r_b3 = sko.add_reference(Sb3, pn.element_ref(("F", Cut.name, round_), at=(88.0, 1.0, 0.5)), "silhouette")
+sk, c_b3, Wb3 = ref_world(Sb3, r_b3, 201)
+cen3 = np.array([90.0, 1.0, 0.5])
+Nb3u = Nb3 / np.linalg.norm(Nb3)
+Xb3 = Wb3 + ((cen3 - Wb3) @ Nb3u)[:, None] * Nb3u                        # the points of the ball the outline is seen at
+check("Silhouette of a trimmed face (a ball with a slice cut off): the outline stops at the cut, on both ends (where the "
+      "kernel has the cut's edge: 1e-5 off the true plane)",
+      c_b3["order"] == 6 and float(np.abs(np.linalg.norm(Xb3 - cen3, axis=1) - 2.0).max()) < 8e-8
+      and abs(Xb3[0][0] - 91.0) < 5e-5 and abs(Xb3[-1][0] - 91.0) < 5e-5 and float(Xb3[:, 0].max()) < 91.0 + 5e-5
+      and float(Xb3[:, 0].min()) < 88.5 and not close(sk.pos(c_b3["p"][0]), sk.pos(c_b3["p"][-1]), 1e-3),
+      (c_b3["order"], len(c_b3["p"]), Xb3[0], Xb3[-1], float(np.abs(np.linalg.norm(Xb3 - cen3, axis=1) - 2.0).max())))
+# a revolved free-form face: from its side the outline is its profile; at a slant every point of it is where a line
+# along the sketch's normal just touches the face
+Sv1, Nv1 = sketch_at("sv1", (30, -4, 1.5), (math.pi / 2, 0, 0))
+r_v1 = sko.add_reference(Sv1, pn.element_ref(("F", Vase.name, 0), at=(31.2, 0.0, 1.5)), "silhouette")
+sk, c_v1, Wv1 = ref_world(Sv1, r_v1, 241)
+offv1 = []
+for w_ in Wv1:
+    q_ = np.array([abs(w_[0] - 30.0), w_[2]])
+    offv1.append(float(np.linalg.norm(bva.rows(bva.nearest(Pva, q_))[0] @ Pva - q_)))
+def vase_gap(X):
+    """How far the world point X is outside the vase's wall (inside: negative)."""
+    return math.hypot(X[0] - 30.0, X[1]) - float((bva.rows(bva.t0 + (bva.t1 - bva.t0) * min(max(X[2] / 3.0, 0.0), 1.0))[0] @ Pva)[0])
+
+
+def grazes(P, Nw):
+    """The value of vase_gap where the line through P along Nw comes nearest the wall (0: it just touches it)."""
+    ts_ = np.linspace(-9.0, 9.0, 721)
+    f = np.array([vase_gap(P + t * Nw) for t in ts_])
+    best = None
+    for k in range(1, len(ts_) - 1):
+        sg = 1.0 if f[k] <= f[k - 1] and f[k] <= f[k + 1] else -1.0 if f[k] >= f[k - 1] and f[k] >= f[k + 1] else 0.0
+        if not sg or not 0.0 <= (P + ts_[k] * Nw)[2] <= 3.0:
+            continue
+        lo, hi = float(ts_[k - 1]), float(ts_[k + 1])
+        for _ in range(70):                             # (golden section)
+            a_, b_ = hi - 0.6180339887 * (hi - lo), lo + 0.6180339887 * (hi - lo)
+            if sg * vase_gap(P + a_ * Nw) < sg * vase_gap(P + b_ * Nw):
+                hi = b_
+            else:
+                lo = a_
+        v_ = vase_gap(P + 0.5 * (lo + hi) * Nw)
+        if best is None or abs(v_) < abs(best):
+            best = v_
+    return math.inf if best is None else best
+
+
+gr1 = [abs(grazes(w_, Nv1)) for w_ in Wv1[1:-1:8]]
+check("Silhouette of a revolved free-form face seen from its side (the outline runs along the seam, to and fro over it): the "
+      "profile itself, from its foot to its top (within the last digits of the sketch's own turn)",
+      c_v1["order"] == 6 and max(offv1) < 1e-6 and max(gr1) < 2e-7 and float(np.ptp(Wv1[:, 2])) > 2.999
+      and float(Wv1[:, 0].min()) > 30.0, (max(offv1), max(gr1), len(c_v1["p"]), float(np.ptp(Wv1[:, 2]))))
+Sv2, Nv2 = sketch_at("sv2", (30, -4, 1.5), (math.pi / 2 + 0.3, 0.15, 0.1))
+r_v2 = sko.add_reference(Sv2, pn.element_ref(("F", Vase.name, 0), at=(31.2, 0.0, 1.5)), "silhouette")
+sk, c_v2, Wv2 = ref_world(Sv2, r_v2, 41)
+gr_ = [abs(grazes(w_, Nv2)) for w_ in Wv2[1:-1]]
+check("... seen at a slant (no closed form, the outline crosses the surface's knot lines): a line along the sketch's normal "
+      "through any point of it just touches the face", c_v2["order"] == 6 and max(gr_) < 2e-7,
+      (max(gr_), len(c_v2["p"])))
+# a face that shows no outline of its own, and a flat one
+try:
+    sko.add_reference(So1, pn.element_ref(("F", Sheet.name, 0), at=(2.5, 0.3, 1.5)), "silhouette")
+    why = "added"
+except SketchError as exc:
+    why = str(exc)
+Sz, _ = sketch_at("sz", (0, 0, 5), (0, 0, 0))
+try:
+    sko.add_reference(Sz, pn.element_ref(("F", Sheet.name, 0), at=(2.5, 0.3, 1.5)), "silhouette")
+    why2 = "added"
+except SketchError as exc:
+    why2 = str(exc)
+check("Silhouette of a face seen edge on all over (an extruded sheet from above) is refused, with the reason",
+      "turns away" in why2, (why, why2))
+
 # curvature continuity with a face: Curvature with its section. A curve in the sketch's plane lies on the face to
 # second order exactly when it has the section's curvature (Meusnier: both are the face's normal curvature over
 # the same tilt), so the face's own second derivatives are what it is checked against here

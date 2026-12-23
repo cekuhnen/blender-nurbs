@@ -307,13 +307,17 @@ def solve(obj):
 #           it are G1 in 3D exactly when each is Tangent to it there, and G2
 #           when each has Curvature with it (no bend): the only direction
 #           the two planes share is the trace's.
+#   silhouette  the outline of a curved face as the sketch sees it (where the
+#           face turns away from the sketch's view), dropped onto the plane:
+#           what an extrusion of a sketch curve along the sketch's normal
+#           touches the face along (_outline_face).
 #   section the curve in which a curved face cuts the plane (a plane's trace,
 #           for a face that is not flat). A sketch curve that ends on it is
 #           tangent to the face exactly when it is Tangent to the section
 #           there: the face's tangent plane meets the sketch's plane in the
 #           section's tangent.
 
-REF_KINDS = ("point", "line", "circle", "curve", "pierce", "trace", "section")
+REF_KINDS = ("point", "line", "circle", "curve", "pierce", "trace", "section", "silhouette")
 SECTION_TOL = 1e-8      # of the face's size: how far the section's curve may be off the face's true cut
 CLOSED_TOL = 1e-7       # ... and how far a closed form may be (a line of the surface, a ruled face's conic): object
 #                         matrices are single precision, so a plane "through the axis" is this far from it
@@ -726,8 +730,10 @@ def _bezier_at(cv, t):
     return q[0]
 
 
-def _section_now(obj, ref):
-    """The curve in which the curved face of ref cuts the sketch's plane:
+def _section_now(obj, ref, outline=False):
+    """With `outline`: the face's silhouette as the sketch sees it instead
+    (_outline_face). Else:
+    The curve in which the curved face of ref cuts the sketch's plane:
     {"cv", "w", "order", "off"}, Bezier pieces end to end ("off": how far
     they are from the true cut) -- or None: the face is gone, or the plane
     misses it or only grazes it. Of several cuts of the face: the one
@@ -749,14 +755,15 @@ def _section_now(obj, ref):
         return None
     el, at = r
     M = matrix(obj)
-    key = (obj.name, other.name, el["key"][2])
+    key = (obj.name, other.name, el["key"][2], bool(outline))
     stamp = (other.get(store.PROP_REV, 0), other.get("nproto_build_key"), tuple(np.round(matrix(other), 12).ravel()),
              tuple(np.round(M, 12).ravel()), None if at is None else tuple(np.round(at, 9)))
     hit = _SECTIONS.get(key)
     if hit is not None and hit[0] == stamp:
         return hit[1]
     try:
-        out = _cut_face(obj, other, el["face"], at, M, float(el.get("size") or 0.0) or 1.0)
+        size = float(el.get("size") or 0.0) or 1.0
+        out = _outline_face(obj, el["face"], at, M, size) if outline else _cut_face(obj, other, el["face"], at, M, size)
     except (RuntimeError, ValueError, ArithmeticError, np.linalg.LinAlgError):
         out = None                                      # (the kernel gave up on this face and plane)
     if len(_SECTIONS) >= 64:
@@ -1034,6 +1041,415 @@ def _cut_face(obj, other, F, at, M, size):
     return {"cv": cv, "order": deg + 1, "w": None if max(w) - min(w) <= 1e-12 else w, "off": worst}
 
 
+def _outline_face(obj, F, at, M, size):
+    """The outline (silhouette) of the curved face F as the sketch sees it,
+    dropped onto the sketch's plane: {"cv", "w", "order", "off"} as
+    _cut_face gives a section, or None (the face shows no outline: it does
+    not turn away from the sketch's view anywhere, or is seen edge on all
+    over). Of several outlines: the one nearest the point `at`.
+    The outline is where the face's normal is square to the sketch's
+    (g = N . (Su x Sv) = 0). Its points: the sign changes of g on a grid of
+    the surface (every knot line a grid line), each found exactly along its
+    grid line, walked into chains; chains that go on from one another over
+    the surface's seam or through a pole are one. Its pieces: quintics
+    through exact points with the dropped outline's own direction and bend
+    there (from the surface's derivatives up to the third), halved until
+    they are within SECTION_TOL of the outline. A straight outline (a
+    cylinder's) is one straight piece. The outline stops at the face's
+    edges, and where it is seen end on (a cusp of the outline)."""
+    from . import surfeval
+    s = unit(obj)
+    N = M[:3, 2] / np.linalg.norm(M[:3, 2])
+    Mi = np.linalg.inv(M)
+    R2, o2 = Mi[:2, :3], Mi[:2, 3]
+    try:
+        sv = surfeval.Surf(F.surface())
+    except Exception:
+        return None
+    dom = (sv.u_domain, sv.v_domain)
+    span = (dom[0][1] - dom[0][0], dom[1][1] - dom[1][0])
+    periodic = sv.periodic()
+    knots = [sorted({float(k) for k in K if lo < k < hi} | {lo, hi}) for K, (lo, hi) in ((sv.U, dom[0]), (sv.V, dom[1]))]
+    cr = np.cross
+
+    def lines(K):
+        n = max(1, min(int(math.ceil(48.0 / (len(K) - 1))), 512 // (len(K) - 1)))
+        return np.concatenate([np.linspace(a, b, n + 1)[:-1] for a, b in zip(K[:-1], K[1:])] + [[K[-1]]])
+    grid = [lines(knots[0]), lines(knots[1])]
+    edge = [g.copy() for g in grid]                     # (a pole has no normal: an open rim a little inside)
+    for ax in (0, 1):
+        if not periodic[ax]:                            # (round a closed surface there is no rim, and an outline
+            edge[ax][0] += 1e-7 * span[ax]              # along the seam is found on the seam itself)
+            edge[ax][-1] -= 1e-7 * span[ax]
+
+    def ghat(u, v):
+        d = sv.at(u, v, 1)
+        n = cr(d[(1, 0)], d[(0, 1)])
+        ln = np.linalg.norm(n, axis=1)
+        return np.divide(n @ N, ln, out=np.zeros(len(ln)), where=ln > 0.0)
+    D = sv.grid(edge[0], edge[1], 1)
+    n = cr(D[(1, 0)], D[(0, 1)])
+    ln = np.linalg.norm(n, axis=2)
+    G = np.divide(n @ N, ln, out=np.zeros(ln.shape), where=ln > 0.0)
+    G[np.abs(G) <= 1e-11] = 0.0
+    if float(np.abs(G).max()) <= 1e-9:
+        return None                                     # (seen edge on all over)
+    pos = G >= 0.0
+    nu, nv = pos.shape
+
+    def roots(fixed_ax, I, J):
+        """The zero of g on each grid edge (I, J) -> its next node along the other parameter than fixed_ax."""
+        run = 1 - fixed_ax
+        a = edge[run][I if run == 0 else J].copy()
+        b = edge[run][(I if run == 0 else J) + 1].copy()
+        c = edge[fixed_ax][J if run == 0 else I]
+        fa, fb = G[I, J].copy(), (G[I + 1, J] if run == 0 else G[I, J + 1]).copy()
+        f = (lambda x, k: ghat(x, c[k])) if run == 0 else (lambda x, k: ghat(c[k], x))
+        x = np.where(fa == 0.0, a, np.where(fb == 0.0, b, np.nan))
+        for _ in range(80):
+            k = np.nonzero(np.isnan(x))[0]
+            if not len(k):
+                break
+            m = (a[k] * fb[k] - b[k] * fa[k]) / (fb[k] - fa[k])
+            fm = f(m, k)
+            done = (fm == 0.0) | (np.abs(b[k] - a[k]) <= 1e-15 * span[run])
+            x[k[done]] = m[done]
+            flip = fm * fb[k] < 0.0                     # (Illinois: the end that stays counts half)
+            a[k], fa[k] = np.where(flip, b[k], a[k]), np.where(flip, fb[k], 0.5 * fa[k])
+            b[k], fb[k] = m, fm
+        x = np.where(np.isnan(x), 0.5 * (a + b), x)
+        return [((float(x[k]), float(c[k])) if run == 0 else (float(c[k]), float(x[k]))) for k in range(len(x))]
+    vert = {}                                           # a grid edge with a sign change -> the outline's (u, v) on it
+    Ih, Jh = np.nonzero(pos[:-1, :] != pos[1:, :])
+    for i, j, uv in zip(Ih.tolist(), Jh.tolist(), roots(1, Ih, Jh)):
+        vert[(0, i, j)] = uv
+    Iv, Jv = np.nonzero(pos[:, :-1] != pos[:, 1:])
+    for i, j, uv in zip(Iv.tolist(), Jv.tolist(), roots(0, Iv, Jv)):
+        vert[(1, i, j)] = uv
+    if not vert:
+        return None
+    link = {k: [] for k in vert}
+    cells = {}
+    for (kind, i, j) in vert:
+        for ci, cj in (((i, j), (i, j - 1)) if kind == 0 else ((i, j), (i - 1, j))):
+            if 0 <= ci < nu - 1 and 0 <= cj < nv - 1:
+                cells.setdefault((ci, cj), []).append((kind, i, j))
+    for (ci, cj), es in cells.items():
+        if len(es) == 2:
+            pairs = [es]
+        elif len(es) == 4:                              # a saddle: the middle's sign says which two belong together
+            mid = float(ghat(np.array([0.5 * (edge[0][ci] + edge[0][ci + 1])]), np.array([0.5 * (edge[1][cj] + edge[1][cj + 1])]))[0]) >= 0.0
+            lo_, le_, hi_, ri_ = (0, ci, cj), (1, ci, cj), (0, ci, cj + 1), (1, ci + 1, cj)
+            pairs = [(lo_, le_), (hi_, ri_)] if bool(pos[ci, cj]) != mid else [(lo_, ri_), (hi_, le_)]
+        else:
+            continue
+        for a, b in pairs:
+            link[a].append(b)
+            link[b].append(a)
+    chains, seen = [], set()
+    for start in [k for k in sorted(link) if len(link[k]) == 1] + sorted(link):
+        if start in seen:
+            continue
+        ch, prev, cur = [start], None, start
+        seen.add(start)
+        while True:
+            nxt = [k for k in link[cur] if k != prev and k not in seen]
+            if not nxt:
+                break
+            prev, cur = cur, nxt[0]
+            seen.add(cur)
+            ch.append(cur)
+        if len(ch) >= 2:
+            closed = len(link[start]) == 2 and start in link[cur]
+            chains.append([[vert[k] for k in ch] + ([vert[start]] if closed else []), closed])
+
+    def val(u, v, nd):
+        d = sv.at(np.array([u]), np.array([v]), nd)
+        return {k: a[0] for k, a in d.items()}
+
+    def grad(S):
+        su, sv_ = S[(1, 0)], S[(0, 1)]
+        return (float(N @ cr(su, sv_)), float(N @ (cr(S[(2, 0)], sv_) + cr(su, S[(1, 1)]))),
+                float(N @ (cr(S[(1, 1)], sv_) + cr(su, S[(0, 2)]))))
+
+    def frame(uv, toward=None):
+        """(point in the plane, unit direction, curvature vector, how much of the outline's direction the
+        sketch sees, world point) at the outline's point uv; on a knot line: as the side `toward` has it."""
+        u, v = uv
+        if toward is not None:
+            for ax in (0, 1):
+                x, t = uv[ax], toward[ax]
+                if t != x and any(abs(x - k) <= 1e-12 * span[ax] for k in knots[ax]):
+                    x += math.copysign(1e-11 * span[ax], t - x)
+                    u, v = (x, v) if ax == 0 else (u, x)
+        S = val(u, v, 3)
+        su, sv_ = S[(1, 0)], S[(0, 1)]
+        _, gu, gv = grad(S)
+        guu = float(N @ (cr(S[(3, 0)], sv_) + 2.0 * cr(S[(2, 0)], S[(1, 1)]) + cr(su, S[(2, 1)])))
+        guv = float(N @ (cr(S[(2, 1)], sv_) + cr(S[(2, 0)], S[(0, 2)]) + cr(su, S[(1, 2)])))
+        gvv = float(N @ (cr(S[(1, 2)], sv_) + 2.0 * cr(S[(1, 1)], S[(0, 2)]) + cr(su, S[(0, 3)])))
+        du, dv = -gv, gu
+        ddu, ddv = -(guv * du + gvv * dv), guu * du + guv * dv
+        X1 = su * du + sv_ * dv
+        X2 = S[(2, 0)] * du * du + 2.0 * S[(1, 1)] * du * dv + S[(0, 2)] * dv * dv + su * ddu + sv_ * ddv
+        q1, q2 = R2 @ X1, R2 @ X2
+        l3, l = float(np.linalg.norm(X1)), float(np.linalg.norm(q1))
+        if l3 <= 0.0 or l <= 0.0:
+            return None
+        T = q1 / l
+        return [R2 @ S[(0, 0)] + o2, T, (q2 - float(q2 @ T) * T) / (l * l), l * s / l3, S[(0, 0)], (du, dv)]
+
+    def onto(uv, ax):
+        """The outline's point beside uv with parameter ax as it is (Newton along the other one)."""
+        uv, step = list(uv), math.inf
+        for _ in range(20):
+            g, gu, gv = grad(val(uv[0], uv[1], 2))
+            dd = gv if ax == 0 else gu
+            if dd == 0.0:
+                return None
+            x = min(max(uv[1 - ax] - g / dd, dom[1 - ax][0]), dom[1 - ax][1])
+            step, uv[1 - ax] = abs(x - uv[1 - ax]), x
+            if step <= 4e-15 * span[1 - ax]:
+                break
+        return tuple(uv) if step <= 1e-10 * span[1 - ax] else None
+
+    def to_rim(nodes, end):
+        """A chain's end on the grid's rim: onto the surface's own rim -- or, at a pole, the pole itself with
+        the outline's direction and bend carried there from two points a little before it (nothing is sound
+        at a pole itself)."""
+        uv = nodes[end]["uv"]
+        for ax in (0, 1):
+            for side, rim in ((0, dom[ax][0]), (-1, dom[ax][1])):
+                if abs(uv[ax] - edge[ax][side]) > 1e-12 * span[ax]:
+                    continue
+                at_rim = (rim, uv[1]) if ax == 0 else (uv[0], rim)
+                S = val(at_rim[0], at_rim[1], 1)
+                along, across = (S[(0, 1)], S[(1, 0)]) if ax == 0 else (S[(1, 0)], S[(0, 1)])
+                if float(np.linalg.norm(along)) > 1e-6 * float(np.linalg.norm(across)):
+                    if uv[ax] != rim:                   # (round a closed surface the end is on the seam already)
+                        hit = onto(at_rim, ax)
+                        nodes[end]["uv"] = hit if hit is not None else at_rim
+                    return nodes
+                inward = 1.0 if side == 0 else -1.0
+                helpers = [onto((x, uv[1]) if ax == 0 else (uv[0], x), ax)
+                           for x in (rim + inward * 2e-3 * span[ax], rim + inward * 1e-3 * span[ax])]
+                f2, f1 = (None if h is None else frame(h) for h in helpers)
+                if f1 is None or f2 is None:
+                    return nodes
+                P0 = R2 @ S[(0, 0)] + o2
+                if float((P0 - f1[0]) @ f1[1]) < 0.0:   # (both run towards the pole)
+                    f1[1] = -f1[1]
+                if float(f2[1] @ f1[1]) < 0.0:
+                    f2[1] = -f2[1]
+                s1, s2 = float(np.linalg.norm(f1[0] - P0)), float(np.linalg.norm(f2[0] - P0))
+                h = s2 - s1
+                if h <= 0.0:
+                    return nodes
+                # the direction as a cubic of the way along the outline, through both points with their bends;
+                # the pole is at t = s2 / h of the way from the farther one to the nearer
+                t = s2 / h
+                T0 = (2 * t ** 3 - 3 * t ** 2 + 1) * f2[1] + (t ** 3 - 2 * t ** 2 + t) * h * f2[2] \
+                    + (-2 * t ** 3 + 3 * t ** 2) * f1[1] + (t ** 3 - t ** 2) * h * f1[2]
+                K0 = ((6 * t ** 2 - 6 * t) * f2[1] + (3 * t ** 2 - 4 * t + 1) * h * f2[2]
+                      + (-6 * t ** 2 + 6 * t) * f1[1] + (3 * t ** 2 - 2 * t) * h * f1[2]) / h
+                T0 = T0 / float(np.linalg.norm(T0))
+                K0 = K0 - float(K0 @ T0) * T0
+                keep = [nd for nd in nodes if abs(nd["uv"][ax] - rim) > 2.5e-3 * span[ax]]
+                tail = [{"uv": helpers[0]}, {"uv": helpers[1], "pole": 2},
+                        {"uv": at_rim, "fr": [P0, T0, K0, 1.0, S[(0, 0)], None], "pole": 1}]
+                return keep + tail if end == -1 else tail[::-1] + keep
+        return nodes
+    runs = []
+    for pts, closed in chains:
+        nodes = [{"uv": uv} for uv in pts]
+        if not closed:
+            nodes = to_rim(to_rim(nodes, 0), -1)
+        runs.append(nodes)
+
+    # every point's frame; the outline stops where it leaves the face or is seen end on
+    def inside(W):
+        try:
+            return float(F.closest_point(tuple(float(x) for x in W))[1]) <= 1e-6 * size
+        except Exception:
+            return False
+    def last_inside(a, b):
+        """The outline's point between a (on the face) and b (off it) where it leaves the face: by halving,
+        to within the kernel's own sense of on (1e-7 of the face's size)."""
+        ax = 0 if abs(b["uv"][0] - a["uv"][0]) / span[0] >= abs(b["uv"][1] - a["uv"][1]) / span[1] else 1
+        if any(periodic[k] and abs(a["uv"][k] - b["uv"][k]) > 0.5 * span[k] for k in (0, 1)) or a.get("pole") or b.get("pole"):
+            return None
+        lo, hi, best = 0.0, 1.0, None
+        for _ in range(30):
+            x = 0.5 * (lo + hi)
+            uv = onto([a["uv"][k] + x * (b["uv"][k] - a["uv"][k]) for k in (0, 1)], ax)
+            fr = None if uv is None else frame(uv)
+            if fr is None:
+                return best
+            try:
+                on = float(F.closest_point(tuple(float(v) for v in fr[4]))[1]) <= 1e-7 * size
+            except Exception:
+                return best
+            if on:
+                lo, best = x, {"uv": uv, "fr": fr}
+            else:
+                hi = x
+        return best
+    parts = []
+    for nodes in runs:
+        cur, prev = [], None                            # (prev: the point before, when it is off the face)
+        for nd in nodes:
+            if "fr" not in nd:
+                nd["fr"] = frame(nd["uv"])
+            seen_ = nd["fr"] is not None and nd["fr"][3] > 2e-2
+            if seen_ and inside(nd["fr"][4]):
+                if not cur and prev is not None:
+                    edge_pt = last_inside(nd, prev)
+                    if edge_pt is not None:
+                        cur.append(edge_pt)
+                cur.append(nd)
+                prev = None
+            else:
+                if cur and seen_:
+                    edge_pt = last_inside(cur[-1], nd)
+                    if edge_pt is not None:
+                        cur.append(edge_pt)
+                if cur:
+                    parts.append(cur)
+                cur, prev = [], nd if seen_ else None
+        if cur:
+            parts.append(cur)
+    parts = [p for p in parts if len(p) >= 2]
+    if not parts:
+        return None
+    # chains that go on from one another (over the seam, through a pole) are one
+    near = 1e-7 * size
+    tip = lambda p, e: p[e]["fr"][4]
+    grown = True
+    while grown and len(parts) > 1:
+        grown = False
+        for i in range(len(parts)):
+            for j in range(len(parts)):
+                if i == j:
+                    continue
+                for ei, ej in ((-1, 0), (-1, -1), (0, 0)):
+                    if float(np.linalg.norm(tip(parts[i], ei) - tip(parts[j], ej))) <= near:
+                        a = parts[i] if ei == -1 else parts[i][::-1]
+                        b = parts[j] if ej == 0 else parts[j][::-1]
+                        parts = [p for k, p in enumerate(parts) if k not in (i, j)] + [a + b]
+                        grown = True
+                        break
+                if grown:
+                    break
+            if grown:
+                break
+    if at is not None:
+        at = np.asarray(at, float)
+        part = min(parts, key=lambda p: min(float(np.linalg.norm(nd["fr"][4] - at)) for nd in p))
+    else:
+        part = max(parts, key=len)
+
+    # the direction of each point along the walk (its own: -gv, gu, turned to the next point's side)
+    def turned(nd, nxt, sign):
+        fr = nd["fr"]
+        w = nxt["fr"][0] - fr[0]
+        if float(np.linalg.norm(w)) <= 1e-12 * size / s:
+            return fr
+        if float(w @ fr[1]) * sign < 0.0:
+            fr = [fr[0], -fr[1]] + fr[2:]
+        return fr
+    tol = SECTION_TOL * size
+
+    def off(c, tc, uv):
+        """(how far the plane point c is from the outline along the outline's normal, the outline's (u, v) there)."""
+        uv, last = list(uv), math.inf
+        for _ in range(24):
+            S = val(uv[0], uv[1], 2)
+            g, gu, gv = grad(S)
+            w = R2 @ S[(0, 0)] + o2 - c
+            J = np.array([[gu, gv], [float(tc @ (R2 @ S[(1, 0)])), float(tc @ (R2 @ S[(0, 1)]))]])
+            try:
+                step = np.linalg.solve(J, -np.array([g, float(tc @ w)]))
+            except np.linalg.LinAlgError:
+                return math.inf, None
+            uv = [min(max(uv[k] + step[k], dom[k][0]), dom[k][1]) for k in (0, 1)]
+            last = max(abs(step[0]) / span[0], abs(step[1]) / span[1])
+            if last <= 1e-14:
+                break
+        if last > 1e-10:                                # (beside a pole the last digits of a step are noise)
+            return math.inf, None
+        S = val(uv[0], uv[1], 0)
+        return float(np.linalg.norm(R2 @ S[(0, 0)] + o2 - c)) * s, tuple(uv)
+
+    def one_side(a, b):
+        """Two neighbours' frames as the piece between them has them (across a knot line they may differ)."""
+        out = []
+        for nd, ot in ((a, b), (b, a)):
+            if nd.get("pole") == 1 or not any(abs(nd["uv"][ax] - k) <= 1e-12 * span[ax] for ax in (0, 1) for k in knots[ax][1:-1]):
+                out.append(nd["fr"])
+            else:
+                out.append(frame(nd["uv"], ot["uv"]) or nd["fr"])
+        fa = turned(dict(a, fr=out[0]), dict(b, fr=out[1]), 1.0)
+        fb = turned(dict(b, fr=out[1]), dict(a, fr=out[0]), -1.0)
+        return fa, fb
+
+    def pieces(a, b, depth):
+        fa, fb = one_side(a, b)
+        if float(np.linalg.norm(fb[0] - fa[0])) <= 1e-12 * size / s:
+            return [], 0.0
+        c = _quintic(np.array([fa[0], fb[0]]), np.array([fa[1], fb[1]]), np.array([fa[2], fb[2]]))
+        worst, mid = 0.0, None
+        if a.get("pole") and b.get("pole"):
+            return [c], 0.0
+        if any(periodic[k] and abs(a["uv"][k] - b["uv"][k]) > 0.5 * span[k] for k in (0, 1)):
+            # (the same place from either side of the seam, but for the last digits)
+            return [c], 0.0 if float(np.linalg.norm(fb[0] - fa[0])) * s <= 1e-6 * size else math.inf                             # (the last step to a pole: a thousandth of the surface)
+        for x in (0.25, 0.5, 0.75):
+            q = _bezier_at(c, x)
+            tq = _bezier_at(c, min(x + 1e-4, 1.0)) - _bezier_at(c, max(x - 1e-4, 0.0))
+            e, uv = off(q, tq / float(np.linalg.norm(tq)), [a["uv"][k] + x * (b["uv"][k] - a["uv"][k]) for k in (0, 1)])
+            worst = max(worst, e)
+            if x == 0.5:
+                mid = uv
+        if worst <= tol or depth >= 8 or mid is None:
+            return [c], worst
+        m = {"uv": mid, "fr": frame(mid)}
+        if m["fr"] is None:
+            return [c], worst
+        (ca, ea), (cb, eb) = pieces(a, m, depth + 1), pieces(m, b, depth + 1)
+        return ca + cb, max(ea, eb)
+    # the points pieces start from: the ends, where the walk goes over a knot line, and every few steps between
+    def box(a, b):
+        m = [0.5 * (a["uv"][k] + b["uv"][k]) for k in (0, 1)]
+        return tuple(int(np.searchsorted(knots[k], m[k], side="right")) for k in (0, 1))
+    stops = [0]
+    for i in range(1, len(part) - 1):
+        gap = float(np.linalg.norm(part[i]["fr"][0] - part[stops[-1]]["fr"][0])) * s
+        if part[i].get("pole") or any(part[k].get("pole") == 1 for k in (i - 1, i + 1)) or box(part[i - 1], part[i]) != box(part[i], part[i + 1]) \
+                or (i - stops[-1] >= 6 and gap > 1e-6 * size):
+            stops.append(i)
+    stops.append(len(part) - 1)
+    P = np.array([part[i]["fr"][0] for i in stops])
+    chord = P[-1] - P[0]
+    L = float(np.linalg.norm(chord))
+    if L > 1e-9 * size / s and len(stops) >= 2:
+        d = np.abs(chord[0] * (P[:, 1] - P[0, 1]) - chord[1] * (P[:, 0] - P[0, 0])) / L
+        bend = max(float(np.linalg.norm(part[i]["fr"][2])) for i in stops)
+        if float(d.max()) * s <= 1e-10 * size and bend * L <= 1e-8:
+            return {"cv": [(float(P[0][0]), float(P[0][1])), (float(P[-1][0]), float(P[-1][1]))], "order": 2, "w": None,
+                    "off": float(d.max()) * s}
+    cvs, worst = [], 0.0
+    for i, j in zip(stops[:-1], stops[1:]):
+        got, e = pieces(part[i], part[j], 0)
+        worst = max(worst, e)
+        for c in got:
+            cvs += [c[k] for k in range(1 if cvs else 0, 6)]
+    if len(cvs) < 6 or worst > 100.0 * tol:
+        return None
+    if float(np.linalg.norm(cvs[-1] - cvs[0])) * s <= near:
+        cvs[-1] = cvs[0]
+    return {"cv": [(float(q[0]), float(q[1])) for q in cvs], "order": 6, "w": None, "off": worst}
+
+
 def _trace_plane(ref):
     """(point, unit normal, world points it reaches over | None) of the
     plane a trace reference means: a flat face, an object's own XY plane
@@ -1121,10 +1537,11 @@ def _ref_now(obj, ref, kind, span=None):
     is gone or can't be shown in this sketch (a line seen end on, a curve
     that does not reach the plane, a plane parallel to it)."""
     from . import measurepin
-    if kind in ("curve", "pierce", "trace", "section"):
+    if kind in ("curve", "pierce", "trace", "section", "silhouette"):
         try:
             return _curve_now(obj, ref) if kind == "curve" else _pierce_now(obj, ref) if kind == "pierce" \
-                else _section_now(obj, ref) if kind == "section" else _trace_now(obj, ref, span)
+                else _section_now(obj, ref, kind == "silhouette") if kind in ("section", "silhouette") \
+                else _trace_now(obj, ref, span)
         except Exception as exc:
             print(f"NURBS sketch reference ({kind}): {exc}")
             return None
@@ -1222,7 +1639,7 @@ def _same_place(sk, e, kind, now, tol):
     if len(A) != len(B):
         return False
     same = lambda X, Y: all(abs(a[0] - b[0]) <= tol and abs(a[1] - b[1]) <= tol for a, b in zip(X, Y))
-    if not (same(A, B) or (kind in ("line", "trace", "curve", "section") and same(A, B[::-1]))):
+    if not (same(A, B) or (kind in ("line", "trace", "curve", "section", "silhouette") and same(A, B[::-1]))):
         return False
     return kind != "circle" or abs(sk.curves[e["c"]]["r"] - now[1]) <= tol
 
@@ -1253,7 +1670,9 @@ def add_reference(obj, ref, kind, group=None, lone=True):
                            "curve": "a curve that is not seen end on from the sketch",
                            "pierce": "a curve or edge that goes through the sketch's plane",
                            "trace": "a flat face, a sketch or a flat curve whose plane is not parallel to the sketch",
-                           "section": "a curved face that the sketch's plane cuts through (not one it only touches)"}
+                           "section": "a curved face that the sketch's plane cuts through (not one it only touches)",
+                           "silhouette": "a curved face that turns away from the sketch's view somewhere: one with "
+                                         "an outline of its own, beside its edges"}
                           .get(kind, "nothing to refer to"))
     sk = fresh(obj)
     tol = 1e-9 * max(1.0, float(sk.size()))
@@ -1270,7 +1689,7 @@ def add_reference(obj, ref, kind, group=None, lone=True):
     elif kind in ("line", "trace"):
         e["c"] = sk.line(now[0], now[1])
         e["p"] = list(sk.curves[e["c"]]["p"])
-    elif kind in ("curve", "section"):
+    elif kind in ("curve", "section", "silhouette"):
         e["c"] = sk.spline(now["cv"], order=now["order"], bezier=True, weights=now["w"])
         e["p"] = list(sk.curves[e["c"]]["p"])
     else:
@@ -1348,7 +1767,7 @@ def place_refs(obj, sk):
             continue
         e.pop("stale", None)
         size = max(1.0, sk.size())
-        if e["t"] in ("curve", "section"):
+        if e["t"] in ("curve", "section", "silhouette"):
             changed |= _place_curve(sk, e, now, 1e-10 * size)
             continue
         pts = now[:len(e["p"])]

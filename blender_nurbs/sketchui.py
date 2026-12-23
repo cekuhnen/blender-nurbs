@@ -1080,10 +1080,11 @@ class NPROTO_OT_sketch_remove_relation(bpy.types.Operator):
         return {'FINISHED'}
 
 
-REF_MODES = (None, "pierce", "trace")
-REF_MODE_NAMES = {None: "drop onto the sketch", "pierce": "pierce point", "trace": "trace / section"}
+REF_MODES = (None, "pierce", "trace", "silhouette")
+REF_MODE_NAMES = {None: "drop onto the sketch", "pierce": "pierce point", "trace": "trace / section",
+                  "silhouette": "silhouette"}
 REF_NAMES = {"point": "a point", "line": "a line", "circle": "a circle", "curve": "a curve", "pierce": "a pierce point",
-             "trace": "a plane's trace", "section": "a face's section", "face": "a face's outline"}
+             "trace": "a plane's trace", "section": "a face's section", "silhouette": "a face's silhouette", "face": "a face's outline"}
 
 
 def reference_of(tg, el, snap_obj, mode=None, sketch=None):
@@ -1093,10 +1094,15 @@ def reference_of(tg, el, snap_obj, mode=None, sketch=None):
     curve, or "face": a face's outline), "pierce" (the point where a curve
     goes through the plane) or "trace" (the line in which a flat face's, a
     sketch's or a flat curve's plane cuts it; a curved face: "section", the
-    curve it cuts the plane in)."""
+    curve it cuts the plane in) or "silhouette" (a curved face's outline as
+    the sketch sees it)."""
     from . import measurepin
     if tg is None:
         return None, "nothing there"
+    if mode == "silhouette":
+        if tg[0] != "F":
+            return None, "Silhouette: a curved face"
+        return (measurepin.element_ref(tg[1], at=tg[2]), "silhouette"), ""
     if mode == "pierce":
         if tg[0] != "L":
             return None, "Pierce: a curve or an edge that goes through the sketch's plane"
@@ -1215,11 +1221,13 @@ class NPROTO_OT_sketch_reference(SketchMixin, TargetMixin, bpy.types.Operator):
         ask = {None: "click a point, a curve, an edge or a face of another object",
                "pierce": "click a curve or an edge that goes through the sketch's plane",
                "trace": "click a flat face, a sketch or a flat curve: the line its plane cuts the sketch in "
-                        "(a curved face: the curve it cuts it in)"}[self._mode]
+                        "(a curved face: the curve it cuts it in)",
+               "silhouette": "click a curved face: its outline as the sketch sees it"}[self._mode]
         hints.show(context, f"Reference · {self._name}",
                    [status(obj)[0] if obj is not None else "", (f"{self._made} added · " if self._made else "") + ask],
                    [("Pick", [hints.toggle("P", "pierce point", self._mode == "pierce"),
                               hints.toggle("T", "trace / section", self._mode == "trace"),
+                              hints.toggle("S", "silhouette", self._mode == "silhouette"),
                               hints.key("Alt", "a point on what is under the mouse"),
                               hints.key("Esc", "done")])],
                    [("MOUSE_LMB", "Add reference"), ("MOUSE_RMB", "Done"), ("EVENT_ESC", "Done")])
@@ -1265,8 +1273,8 @@ class NPROTO_OT_sketch_reference(SketchMixin, TargetMixin, bpy.types.Operator):
             self._update(context, event)
             self._take(context)
             self._update(context, event)
-        elif event.value == 'PRESS' and event.type in {'P', 'T'} and not (event.ctrl or event.alt or event.oskey):
-            want = "pierce" if event.type == 'P' else "trace"
+        elif event.value == 'PRESS' and event.type in {'P', 'T', 'S'} and not (event.ctrl or event.alt or event.oskey):
+            want = {'P': "pierce", 'T': "trace", 'S': "silhouette"}[event.type]
             self._mode = None if self._mode == want else want
             self._update(context, event)
         elif event.value == 'PRESS' and event.type in {'ESC', 'RIGHTMOUSE', 'RET', 'NUMPAD_ENTER'}:
@@ -1546,7 +1554,7 @@ def glyph_sites(sk, unit=1.0):
     for e in sk.refs:                                   # a reference says so (a click removes it)
         at = mid(e["c"]) if e.get("c") in sk.curves else sk.pos(e["p"][0]) if e["p"] and e["p"][0] in sk.points else None
         if at is not None:
-            lab = {"pierce": "Pierce", "trace": "Trace", "section": "Section"}.get(e["t"], "Ref")
+            lab = {"pierce": "Pierce", "trace": "Trace", "section": "Section", "silhouette": "Silhouette"}.get(e["t"], "Ref")
             out.append((("ref", e["id"]), lab + " ?" if e.get("stale") else lab, at))
     return out
 
