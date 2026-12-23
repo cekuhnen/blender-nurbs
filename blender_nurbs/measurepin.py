@@ -201,6 +201,10 @@ def resolve(ref):
             return measurepair.edge_el(obj, i), at
         if obj.type != 'CURVE' or int(r[1:] or 0) >= len(obj.data.splines):
             return None
+        if ref.get("seg") and at is not None:           # one piece of the curve: the one at its point
+            pe = measurepair.piece_el(obj, r, at)
+            if pe is not None:
+                return pe, at
         return measurepair.spline_el(obj, r), at
     if not store.is_nurbs(obj):
         return None
@@ -619,6 +623,8 @@ class NPROTO_OT_measure_pin_remove(bpy.types.Operator):
         if not 0 <= self.index < len(sc.nproto_pins):
             return {'CANCELLED'}
         sc.nproto_pins.remove(self.index)
+        from . import sketchui
+        sketchui.prune(sc)                  # a sketch's driving dimension: its relation goes with it
         _redraw()
         return {'FINISHED'}
 

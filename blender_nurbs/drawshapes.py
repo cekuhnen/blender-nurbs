@@ -497,7 +497,9 @@ class _ShapeTool(SketchMixin):
         for k in self.PARAMS:                               # the redo panel's values
             params[k] = getattr(self, k)
         obj = place_primitive(context, d["name"], d["op"], params, Matrix(d["matrix"]))
-        _select_new(context, [obj])
+        from . import sketchui
+        if not sketchui.take_object(context, self, obj):    # into the constrained sketch being worked on
+            _select_new(context, [obj])
         return {'FINISHED'}
 
     def _make(self, context, kind):
@@ -517,7 +519,9 @@ class _ShapeTool(SketchMixin):
             params = primitive_params("prim_circle", radius=float(self.radius), elliptic=False,
                                       **circle_degree(getattr(self, "ctype", "EXACT"), getattr(self, "spans_u", 8)))
             obj = place_primitive(context, "NURBS Circle", "prim_circle", params, Matrix(d["matrix"]))
-        _select_new(context, [obj])
+        from . import sketchui
+        if not sketchui.take_object(context, self, obj):    # into the constrained sketch being worked on
+            _select_new(context, [obj])
         return {'FINISHED'}
 
 

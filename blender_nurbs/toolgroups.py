@@ -59,6 +59,9 @@ GROUPS = (
             (_t("nproto.draw_polygon", "Polygon", 'SEQ_CHROMA_SCOPE'), _t("nproto.draw_slot", "Slot", 'MESH_CAPSULE'),
              _t("nproto.draw_helix", "Helix", 'FORCE_VORTEX')),
             (_t("nproto.draw_profile", "Profile", 'MESH_CIRCLE'),),
+            # the opt-in constrained sketch: with the tools that draw into it
+            (_t("nproto.sketch_constrain", "Constrain", 'CON_KINEMATIC'),
+             _t("nproto.sketch_edit", "Relations", 'RESTRICT_SELECT_OFF')),
         )),
         ("Between Curves", (
             (_t("nproto.blend_curve", icon='IPO_EASE_IN_OUT', needs=EDGES),
