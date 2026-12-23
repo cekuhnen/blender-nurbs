@@ -11,7 +11,8 @@ its glyph removes it; a click on the Equal glyph removes that. Constrain
 again switches the sketch off: the curves stay.
 A wavy free-form curve and a line: T with the curve clicked in a valley
 makes the line touch it there, K with it clicked at an inflection lays the
-line along it there. Reference with T on a tilted tube gives its section.
+line along it there. Reference with T on a tilted tube gives its section,
+with S its silhouette.
     python3 tools/run_headless.py tests/test_sketch_gui.py
 The background run writes an empty .blend, starts a GUI Blender with
 --enable-event-simulate on it, and reads back what that run found."""
@@ -598,6 +599,35 @@ def gui():
             shot("5j_section")
             key('ESC'); yield 0.3
             sko.remove_reference(S, se["id"])
+
+        # --- Reference with S on a curved face: its silhouette as the sketch sees it ---------------------------
+        n0 = len(sk_().refs)
+        with over():
+            bpy.ops.nproto.sketch_reference('INVOKE_DEFAULT')
+        yield 0.3
+        move(wpx((10.0 + math.sin(1.2), -4.4, 0.0))); yield 0.4    # the wall, towards its +Y side
+        key('S'); yield 0.3
+        area.tag_redraw(); yield 0.3
+        shot("5k_reference_silhouette")
+        click(); yield 0.5
+        key('ESC'); yield 0.3
+        sk = sk_()
+        si = next((e for e in sk.refs[n0:] if e["t"] == "silhouette"), None)
+        ends = [np.asarray(sko.to_world(S, sk.pos(q_)), float) for q_ in (sk.curves[si["c"]]["p"] if si is not None else [])]
+        check("Reference with S on the tube's wall: its silhouette, the straight line the sketch sees the tube end in on "
+              "the side that was clicked, as long as the tube is seen", si is not None and sk.curves[si["c"]]["order"] == 2
+              and len(ends) == 2 and max(abs(e_[1] + 4.0) + abs(e_[2]) for e_ in ends) < 1e-5
+              and abs(abs(ends[1][0] - ends[0][0]) - 8.0 * math.sin(1.2)) < 1e-5,
+              ([(e["t"], e["ref"]) for e in sk.refs[n0:]], ends))
+        if si is not None:
+            with over():
+                bpy.ops.nproto.sketch_edit('INVOKE_DEFAULT')
+            yield 0.3
+            check("its Silhouette mark is on screen", glyph_px(("ref", si["id"])) is not None, su.GLYPHS.get(region.as_pointer()))
+            area.tag_redraw(); yield 0.3
+            shot("5l_silhouette")
+            key('ESC'); yield 0.3
+            sko.remove_reference(S, si["id"])
         bpy.data.objects.remove(tube)
         yield 0.3
 
