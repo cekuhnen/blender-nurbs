@@ -1737,7 +1737,8 @@ def _end_continuity(sk, sp, k, other, k2, tol):
 
 def _mid_touch(sk, sp, ot, tol):
     """Does the line, arc or circle `ot` touch the free-form curve sp in its
-    middle? {} (at a point the two share), {"u": about where} or None."""
+    middle? {} (at a point the two share), {"u": about where} or None; with
+    "kiss": 1 where it is found by the curve's bend (no point on both)."""
     c = sk.curves[ot]
     cr = lambda a, b: float(a[0] * b[1] - a[1] * b[0])
     try:
@@ -1752,27 +1753,58 @@ def _mid_touch(sk, sp, ot, tol):
                 A, B = sk._seg(ot)
                 return {} if abs(cr(B - A, T)) / nT <= tol else None
             return {} if abs(float((sk.pos(c["c"]) - P) @ T)) / nT <= tol else None
-        u = sk._mid_u(sp, ot)
         b = sk.basis(sp)
-        if u is None or (not b.cyclic and not b.t0 < u < b.t1):
-            return None
-        C = sk.curve_at(sp, u)
-        if c["t"] == "line":
-            A, B = sk._seg(ot)
-            d = B - A
-            L = float(np.linalg.norm(d))
-            if L <= tol or abs(cr(d, C - A)) / L > tol or not (-tol / L <= float((C - A) @ d) / L ** 2 <= 1.0 + tol / L):
-                return None
-        elif abs(float(np.linalg.norm(C - sk.pos(c["c"]))) - c["r"]) > tol or (c["t"] == "arc" and not _on_arc(sk, ot, C, tol)):
-            return None
-        return {"u": float(u)}
+
+        def touches(u, along=False):
+            if u is None or (not b.cyclic and not b.t0 < u < b.t1):
+                return False
+            C, T = sk.curve_at(sp, u, 1)
+            nT = float(np.linalg.norm(T))
+            if c["t"] == "line":
+                A, B = sk._seg(ot)
+                d = B - A
+                L = float(np.linalg.norm(d))
+                return L > tol and abs(cr(d, C - A)) / L <= tol and -tol / L <= float((C - A) @ d) / L ** 2 <= 1.0 + tol / L \
+                    and (not along or (nT > 0.0 and abs(cr(d, T)) / nT <= tol))
+            w = C - sk.pos(c["c"])
+            return abs(float(np.linalg.norm(w)) - c["r"]) <= tol and (c["t"] != "arc" or _on_arc(sk, ot, C, tol)) \
+                and (not along or (nT > 0.0 and abs(float(w @ T)) / nT <= tol))
+        # bent alike there as well (a line through the curve's inflection, the curve's own circle of curvature):
+        # looked for by the bend, since such a place is no single place the two run side by side at
+        got = sk._bend_u(sp, ot)
+        if got is not None and touches(got[0], along=True):
+            return {"u": float(got[0]), "kiss": 1}
+        u = sk._mid_u(sp, ot)
+        return {"u": float(u)} if touches(u) else None
     except SketchError:
         return None
 
 
+def _mid_bend(sk, sp, ot, more, tol):
+    """Is the line, arc or circle `ot`, which touches the free-form curve sp
+    in its middle (more: _mid_touch's answer), bent like the curve there as
+    well: the curve without curvature where the line touches it, the circle
+    the curve's circle of curvature?"""
+    try:
+        c = sk.curves[ot]
+        u = more["u"] if "u" in more else sk.nearest_u(sp, sk.pos(sk._on_both(sp, ot)))
+        C, T = sk.curve_at(sp, u, 1)
+        reach = float(np.ptp(sk._cvs(sp), axis=0).max())
+        if c["t"] == "line":
+            A, B = sk._seg(ot)
+            want, reach = 0.0, min(reach, float(np.linalg.norm(B - A)))
+        else:
+            w = sk.pos(c["c"]) - C
+            want, reach = math.copysign(1.0 / c["r"], T[0] * w[1] - T[1] * w[0]), min(reach, c["r"])
+        return abs(sk.curvature(sp, u) - want) * reach * reach <= tol
+    except (SketchError, TypeError):
+        return False
+
+
 def _mid_touch_curves(sk, a, b, tol):
     """Do the free-form curves a and b touch in their middles? {} (at a
-    point the two share), {"u": about where on a} or None."""
+    point the two share), {"u": about where on a} or None; with "kiss": 1
+    where they also have one curvature there."""
     try:
         Pa, Pb = sk._cvs(a), sk._cvs(b)
         if bool(np.any(Pa.min(axis=0) > Pb.max(axis=0) + tol)) or bool(np.any(Pb.min(axis=0) > Pa.max(axis=0) + tol)):
@@ -1785,14 +1817,26 @@ def _mid_touch_curves(sk, a, b, tol):
             if min(na, nb) <= 0.0 or max(float(np.linalg.norm(Ca - P)), float(np.linalg.norm(Cb - P))) > tol:
                 return None
             reach = min(float(np.ptp(Pa, axis=0).max()), float(np.ptp(Pb, axis=0).max()))
-            return {} if abs(float(Ta[0] * Tb[1] - Ta[1] * Tb[0])) / (na * nb) * reach <= tol else None
-        pair = sk._mid_pair(a, b)
-        if pair is None or pair[2] > tol:
-            return None
-        for c, t in ((a, pair[0]), (b, pair[1])):
-            bs = sk.basis(c)
-            if not bs.cyclic and not bs.t0 < t < bs.t1:
+            if abs(float(Ta[0] * Tb[1] - Ta[1] * Tb[0])) / (na * nb) * reach > tol:
                 return None
+            sg = 1.0 if float(Ta @ Tb) >= 0.0 else -1.0
+            ka, kb = sk.curvature(a, sk.nearest_u(a, P)), sk.curvature(b, sk.nearest_u(b, P))
+            return {"kiss": 1} if abs(ka - sg * kb) * reach * reach <= tol else {}
+        reach = min(float(np.ptp(Pa, axis=0).max()), float(np.ptp(Pb, axis=0).max()))
+
+        def inside(pairs):
+            return all(sk.basis(c).cyclic or sk.basis(c).t0 < t < sk.basis(c).t1 for c, t in pairs)
+        # kissing curves first: where two curves kiss, the places they run side by side are no single ones
+        got = sk._kiss_u(a, b)
+        if got is not None and inside(((a, got[0]), (b, got[1]))):
+            (Ca, Ta), (Cb, Tb) = sk.curve_at(a, got[0], 1), sk.curve_at(b, got[1], 1)
+            na, nb = float(np.linalg.norm(Ta)), float(np.linalg.norm(Tb))
+            if float(np.linalg.norm(Ca - Cb)) <= tol and min(na, nb) > 0.0 \
+                    and abs(float(Ta[0] * Tb[1] - Ta[1] * Tb[0])) / (na * nb) * reach <= tol:
+                return {"u": float(got[0]), "kiss": 1}
+        pair = sk._mid_pair(a, b)
+        if pair is None or pair[2] > tol or not inside(((a, pair[0]), (b, pair[1]))):
+            return None
         return {"u": float(pair[0])}
     except SketchError:
         return None
@@ -1962,10 +2006,17 @@ def infer(sk, new=None, tol_rel=DRAWN_TOL, frame=False, wide=(), only=None, step
                         if kind:
                             add(kind, sp, ot, end=[k] + ([k2] if k2 is not None else []))
                 if not hits:
-                    # a line, an arc, a circle or another free-form curve touching the curve in its middle
+                    # a line, an arc, a circle or another free-form curve touching the curve in its middle,
+                    # and bent like it there or not
                     more = _mid_touch_curves(sk, a, b, tol) if both else _mid_touch(sk, sp, ot, tol)
                     if more is not None:
-                        add("tangent", *((a, b) if both else (sp, ot)), mid=1, **more)
+                        pair = (a, b) if both else (sp, ot)
+                        bent = more.pop("kiss", 0) or (not both and _mid_bend(sk, sp, ot, more, tol))
+                        n_made = len(made)
+                        if bent:
+                            add("curvature", *pair, mid=1, **more)
+                        if len(made) == n_made:
+                            add("tangent", *pair, mid=1, **more)
                 continue
             if ca["t"] == "line" and cb["t"] == "line":
                 if not (meet(a, b) or a in wide or b in wide):

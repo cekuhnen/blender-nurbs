@@ -965,6 +965,68 @@ def rows_curv_round_spline(pl, ic, ir, cv, basis, st, side):
     return (ix, across), (ix, along)
 
 
+def _kiss_h(pl, ba, P, bb, Q, sense):
+    """h(s) -> (curvature of A at s - sense * curvature of B at its point
+    nearest A(s), the slope of that along A)."""
+    def h(s):
+        Ra = ba.rows(s, 3)
+        a1, a2 = Ra[1] @ P, Ra[2] @ P
+        t, Rb, dq, _ = _spline_at(bb, Q, Ra[0] @ P, 3)
+        b1, b2 = Rb[1] @ Q, Rb[2] @ Q
+        ka, gaa, gba = _kappa(pl, a1, a2)
+        kb, gab, gbb = _kappa(pl, b1, b2)
+        return (ka - sense * kb,
+                float(gaa @ a2 + gba @ (Ra[3] @ P)) - sense * float(gab @ b2 + gbb @ (Rb[3] @ Q)) * float(dq @ a1))
+    return h
+
+
+def rows_kiss(pl, cva, ba, cvb, bb, i_s, i_t, sense):
+    """Two free-form curves are curvature continuous with each other in
+    their middles (they kiss) at A(s) = B(t), the two parameters unknowns
+    of the system themselves (z[i_s], z[i_t]): where curves kiss, the
+    places they run side by side are no single ones any more, so the place
+    can't be found from the curves each time as a Tangent's is. Four rows:
+    the same point (2), the same direction, curvature A = sense * B."""
+    memo = {}
+    wrap = lambda bs, x: bs.t0 + (x - bs.t0) % (bs.t1 - bs.t0) if bs.cyclic else min(max(x, bs.t0), bs.t1)
+
+    def at(z):
+        P, Q, u, v = z[cva], z[cvb], float(z[i_s]), float(z[i_t])
+        key = (u, v, P.tobytes(), Q.tobytes())
+        if key not in memo:
+            if len(memo) >= 4:
+                memo.clear()
+            Ra, Rb = ba.rows(wrap(ba, u), 3), bb.rows(wrap(bb, v), 3)
+            memo[key] = (Ra, Rb, [r @ P for r in Ra], [r @ Q for r in Rb])
+        return memo[key]
+
+    def same(e):
+        def fn(z):
+            Ra, Rb, A, B = at(z)
+            return float(e @ (A[0] - B[0])), np.concatenate([[float(e @ A[1]), -float(e @ B[1])],
+                                                           np.outer(Ra[0], e).ravel(), -np.outer(Rb[0], e).ravel()])
+        return fn
+
+    def along(z):
+        Ra, Rb, A, B = at(z)
+        na, nb = math.sqrt(float(A[1] @ A[1])), math.sqrt(float(B[1] @ B[1]))
+        if na < TINY or nb < TINY:
+            raise Degenerate()
+        r = pl.cross(A[1], B[1]) / (na * nb)
+        ga, gb = -pl.perp(B[1]) / (na * nb) - r * A[1] / (na * na), pl.perp(A[1]) / (na * nb) - r * B[1] / (nb * nb)
+        return r, np.concatenate([[float(ga @ A[2]), float(gb @ B[2])], np.outer(Ra[1], ga).ravel(), np.outer(Rb[1], gb).ravel()])
+
+    def bend(z):
+        Ra, Rb, A, B = at(z)
+        ka, gaa, gba = _kappa(pl, A[1], A[2])
+        kb, gab, gbb = _kappa(pl, B[1], B[2])
+        return ka - sense * kb, np.concatenate([
+            [float(gaa @ A[2] + gba @ A[3]), -sense * float(gab @ B[2] + gbb @ B[3])],
+            (np.outer(Ra[1], gaa) + np.outer(Ra[2], gba)).ravel(), -sense * (np.outer(Rb[1], gab) + np.outer(Rb[2], gbb)).ravel()])
+    ix = np.concatenate([[i_s, i_t], cva.ravel(), cvb.ravel()])
+    return (ix, same(pl.ex)), (ix, same(pl.ey)), (ix, along), (ix, bend)
+
+
 def row_spline_len(cv, g, D, value):
     """A free-form curve's length = value (g, D: Basis.gauss())."""
     def fn(z):
@@ -1636,6 +1698,49 @@ class Sketch:
         u, v, gap = min(found.values(), key=(lambda c: abs(c[0] - hint)) if hint is not None else (lambda c: c[2]))
         return float(u), float(v), float(gap)
 
+    def _kiss_u(self, a, b, hint=None):
+        """(u, v, sense): where the free-form curve a is bent like b is at
+        b's point nearest it, and that point's parameter (sense 1: the two
+        run the same way there, -1: against each other) -- nearest `hint`,
+        or the place where the two are closest to touching. None: there is
+        none."""
+        ba, bb, sc, pl = self.basis(a), self.basis(b), self.size(), Plane()
+        P, Q = self._cvs(a) / sc, self._cvs(b) / sc
+        ts = ba.samples()[0]
+        at_b = lambda u: float(bb.nearest(Q, ba.rows(u)[0] @ P))
+
+        def look(s):
+            a0, a1, a2 = (r @ P for r in ba.rows(s, 2))
+            t = bb.nearest(Q, a0)
+            b0, b1, b2 = (r @ Q for r in bb.rows(t, 2))
+            na, nb = float(np.linalg.norm(a1)), float(np.linalg.norm(b1))
+            if na < TINY or nb < TINY:
+                raise Degenerate()
+            sg = 1 if float(a1 @ b1) >= 0.0 else -1
+            if not bb.cyclic and (t <= bb.t0 or t >= bb.t1):
+                sg = 0                                  # (beside b's end: no place of b's)
+            return (_kappa(pl, a1, a2)[0] - sg * _kappa(pl, b1, b2)[0], sg,
+                    float(np.linalg.norm(a0 - b0)) + abs(pl.cross(a1, b1)) / (na * nb))
+        try:
+            vals = [look(float(x)) for x in ts]
+        except Degenerate:
+            return None
+        out = []
+        for k in range(len(ts) - 1):
+            (ha, sa, _), (hb, sb, _) = vals[k], vals[k + 1]
+            if sa != sb or sa == 0 or ha * hb > 0.0 or (ha == 0.0 and hb == 0.0):
+                continue
+            try:
+                u = ba.root(_kiss_h(pl, ba, P, bb, Q, sa), float(ts[k]), float(ts[k + 1])) if ha != 0.0 and hb != 0.0 \
+                    else float(ts[k] if ha == 0.0 else ts[k + 1])
+                out.append((float(u), sa, look(u)[2]))
+            except Degenerate:
+                continue
+        if not out:
+            return None
+        u, sg, _ = min(out, key=(lambda c: abs(c[0] - hint)) if hint is not None else (lambda c: c[2]))
+        return u, at_b(u), sg
+
     def _bend_u(self, sp, other, hint=None):
         """(u, side): where the free-form curve sp could have a line along
         it with no curvature between them (an inflection; side 0), or an
@@ -1779,9 +1884,18 @@ class Sketch:
                 p = self._on_both(on[0], on[1])
                 if p is not None:
                     rel["u"] = float(self.nearest_u(on[0], self.pos(p)))
-                if what[1] == "spline":
-                    if kind == "curvature":
-                        raise SketchError("curvature between two free-form curves holds at an end of one")
+                if what[1] == "spline" and kind == "curvature":
+                    if p is None:
+                        # nothing on both: they kiss where the one is bent like the other beside it; that place moves
+                        got = self._kiss_u(on[0], on[1], hint)
+                        if got is None:
+                            raise SketchError("the two curves are bent alike nowhere along each other: shape them "
+                                              "roughly alike first, or put a point on both (Coincident)")
+                        rel["u"], rel["v"], rel["sense"], rel["slide"] = got[0], got[1], int(more.get("sense", got[2])), 1
+                    else:
+                        Ta, Tb = (self.curve_at(c, self.nearest_u(c, self.pos(p)), 1)[1] for c in on)
+                        rel["sense"] = int(more.get("sense", 1 if float(Ta @ Tb) >= 0.0 else -1))
+                elif what[1] == "spline":
                     if p is None:
                         # nothing on both: they touch where they run side by side, and that place moves along both
                         pair = self._mid_pair(on[0], on[1], hint)
@@ -2095,7 +2209,16 @@ class Sketch:
             if self.curves[cid]["t"] in ROUND:
                 rcol[cid] = n
                 n += 1
+        ucol = {}                                       # two kissing curves' place: its two parameters are unknowns
+        for rel in self.relations:
+            if rel["t"] == "curvature" and rel.get("slide") and "v" in rel and all(
+                    not isinstance(c, list) and c in self.curves and self.curves[c]["t"] == "spline" for c in rel["on"]):
+                ucol[rel["id"]] = n
+                n += 2
         z = np.zeros(n + 6 + 2 * len(given))
+        for rel in self.relations:
+            if rel["id"] in ucol:
+                z[ucol[rel["id"]]:ucol[rel["id"]] + 2] = (rel["u"], rel["v"])
         for rep in reps:
             z[col[rep]:col[rep] + 2] = np.array(self.points[rep]) / scale
         for k, rep in enumerate(sorted(given)):
@@ -2356,6 +2479,16 @@ class Sketch:
                     row = row_tan_splines(pl, cv, bs, cv2, b2, st)
                     S.row(key(0), rid, row)
                     track(rel, row, st)
+                elif p is None and rid in ucol:
+                    b2, iu = self.basis(on[1]), ucol[rid]
+                    for k, row in enumerate(rows_kiss(pl, cv, bs, cvix(on[1]), b2, iu, iu + 1, float(rel.get("sense", 1)))):
+                        S.row(key(k), rid, row)
+
+                    def on_curves(z0, z1, iu=iu, ends=[(b_.t0, b_.t1) if not b_.cyclic else None for b_ in (bs, b2)]):
+                        """The kissing place stays on both curves (never off an open curve's end)."""
+                        return all(e is None or e[0] <= z1[iu + k] <= e[1] or not e[0] <= z0[iu + k] <= e[1]
+                                   for k, e in enumerate(ends))
+                    S.guard(np.array([iu, iu + 1]), on_curves)
                 elif p is None and rel.get("slide") and t == "curvature" and (lin or (kind in ROUND and rel.get("side"))):
                     st = [float(rel.get("u", 0.5 * (bs.t0 + bs.t1)))]
                     two = rows_curv_line_spline(pl, *lix(on[1]), cv, bs, st) if lin else \
@@ -2367,6 +2500,9 @@ class Sketch:
                     S.row(key(0), rid, row_never())     # the point it stood on is gone
                 elif p is not None:
                     ip = pix(p)
+                    if rid in ucol:                     # (a point on both since: the place is that point, these rest)
+                        for k in (0, 1):
+                            S.row(key(8 + k), rid, row_value(ucol[rid] + k, float(z[ucol[rid] + k])))
                     A = dir_line(*lix(on[1])) if kind in ("line", "axis", "pair") else \
                         dir_round(pl, ip, pix(self.curves[on[1]]["c"])) if kind in ROUND else \
                         dir_spline(ip, cvix(on[1]), self.basis(on[1]))
@@ -2377,6 +2513,10 @@ class Sketch:
                         S.row(key(1), rid, row_osculate(pl, ip, pix(self.curves[on[1]]["c"]), cv, bs))
                     elif t == "curvature" and lin:
                         S.row(key(1), rid, kap_spline(pl, ip, cv, bs))      # (no curvature there)
+                    elif t == "curvature":
+                        S.row(key(1), rid, row_kappa(kap_spline(pl, ip, cv, bs),
+                                                     kap_spline(pl, ip, cvix(on[1]), self.basis(on[1])),
+                                                     float(rel.get("sense", 1))))
                 else:
                     st = [float(rel.get("u", 0.5 * (bs.t0 + bs.t1)))]
                     row = row_tan_line_spline(pl, *lix(on[1]), cv, bs, st) if kind in ("line", "axis", "pair") else \
@@ -2439,7 +2579,7 @@ class Sketch:
                 S.row(key(), rid, row_angle(pl, *a, *b, rel["sign"] * math.radians(rel["value"])))
             elif t == "radius":
                 S.row(key(), rid, row_value(rcol[on[0]], rel["value"] / scale))
-        return S, {"scale": scale, "col": col, "rcol": rcol, "pf": pf, "lf": lf, "redundant": redundant,
+        return S, {"scale": scale, "col": col, "rcol": rcol, "ucol": ucol, "pf": pf, "lf": lf, "redundant": redundant,
                    "track": tracked}
 
     def _take(self, S, m):
@@ -2454,6 +2594,13 @@ class Sketch:
             q = m["lf"](p)
             if q != p and float(np.abs(self.pos(p) - self.pos(q)).max()) <= MERGE_TOL * scale:
                 self.points[p] = list(self.points[q])
+        for rel in self.relations:
+            if rel["id"] in m["ucol"]:
+                c = m["ucol"][rel["id"]]
+                for k, name in enumerate(("u", "v")):
+                    bs = self.basis(rel["on"][k])
+                    x = float(S.z[c + k])
+                    rel[name] = bs.t0 + (x - bs.t0) % (bs.t1 - bs.t0) if bs.cyclic else min(max(x, bs.t0), bs.t1)
         for rel, st, locate in m["track"]:              # where a line or circle touches a curve's middle now
             try:
                 t, ok = locate(S.z)

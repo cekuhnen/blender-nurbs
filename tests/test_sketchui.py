@@ -1629,6 +1629,52 @@ check("... one fixed, a CV of the other dragged: they still touch, further along
 gl = [g for g in su.glyph_sites(sk) if g[0] == rl["id"]]
 check("... one T where they touch", len(gl) == 1 and gl[0][1] == "T" and close(gl[0][2], Xa, 1e-6), gl)
 
+# Constrain reads the bend as well: a line through a curve's inflection along it, a curve's own circle of curvature,
+# two curves that kiss
+wipe()
+WV = np.array([(0, 0), (1, 2), (3, 2.5), (4, 0.5), (5, -1.5), (7, -1), (8, 1)], float)        # (point-symmetric: its
+b7 = sso.Basis(7, 4)                                                                        # inflection is at u = 2)
+Ci_, Ti_ = (r @ WV for r in b7.rows(2.0, 1))
+Ck_, Tk_, C2k_ = (r @ WV for r in b7.rows(0.8, 2))
+kk_ = cr2(Tk_, C2k_) / float(np.linalg.norm(Tk_)) ** 3
+cen_ = Ck_ + np.array([-Tk_[1], Tk_[0]]) / float(np.linalg.norm(Tk_)) / kk_                 # the centre of curvature at u = 0.8
+oc_ = Sketch()
+oc_sp = oc_.spline([tuple(p) for p in WV], order=4)
+oc_ci = oc_.circle(tuple(cen_), abs(1.0 / kk_))
+sko.infer(oc_, [oc_ci])
+check("... and a circle that is a curve's circle of curvature as Curvature there (the place found by the bend)",
+      [(r["t"], r.get("slide"), r.get("side"), round(r.get("u", -1), 3)) for r in oc_.relations if r.get("mid")]
+      == [("curvature", 1, 1 if kk_ > 0 else -1, 0.8)], [(r["t"], r["on"], r.get("u"), r.get("side")) for r in oc_.relations])
+BD = curve_obj([spec([z3(p) for p in WV], order=4, endpoint=True),
+                spec([z3(Ci_ - 1.2 * un2(Ti_)), z3(Ci_ + 1.5 * un2(Ti_))], order=2, endpoint=True)], "bend",
+               loc=(1, 2, 3), rot=(0.3, 0.2, 0.1))
+select(BD)
+bpy.ops.nproto.sketch_constrain()
+sk = sko.load(BD)
+got_ = [(r["t"], r.get("slide"), round(r.get("u", -1), 4)) for r in sk.relations if r.get("mid")]
+check("Constrain reads a line that lies along a curve through its inflection as Curvature there (not only Tangent)",
+      got_ == [("curvature", 1, 2.0)], ([(r["t"], r["on"], r.get("u")) for r in sk.relations], su.status(BD)))
+wipe()
+A0_ = np.array([(0, 0), (1, 2), (3, 2.5), (5, 1), (6, -1)], float)
+B0_ = np.array([(0.3, 1.2), (1.4, 3.4), (3.0, 3.1), (4.6, 2.4), (5.6, 0.2)], float)
+ks_ = Sketch()
+ka_ = ks_.spline([tuple(p) for p in A0_], order=4)
+for q_ in ks_.curves[ka_]["p"]:
+    ks_.add("fix", q_)
+kb_ = ks_.spline([tuple(p) for p in B0_], order=4)
+ks_.add("curvature", kb_, ka_)
+ks_.solve()                                             # (the solver makes the second curve kiss the first)
+KS = curve_obj([spec([z3(p) for p in A0_], order=4, endpoint=True),
+                spec([z3(ks_.pos(q_)) for q_ in ks_.curves[kb_]["p"]], order=4, endpoint=True)], "kissing",
+               loc=(1, 2, 3), rot=(0.3, 0.2, 0.1))
+select(KS)
+bpy.ops.nproto.sketch_constrain()
+sk = sko.load(KS)
+got_ = [(r["t"], r.get("slide")) for r in sk.relations if r.get("mid")]
+check("Constrain reads two free-form curves that kiss in their middles as Curvature (18 freedoms: 20 - 2)",
+      got_ == [("curvature", 1)] and su.status(KS)[0] == "18 DOF", ([(r["t"], r["on"], r.get("u"), r.get("v")) for r in sk.relations],
+                                                                   su.status(KS)))
+
 # a curved face's section
 wipe()
 Cy = curve_obj([exact_circle_spec(1.5)], "disc", loc=(10, 0, 0))

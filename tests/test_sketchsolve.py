@@ -1204,7 +1204,74 @@ def mid_slide():
         why = ""
     except ss.SketchError as exc:
         why = str(exc)
-    check("Curvature between two curves' middles is refused", "end of one" in why, why)
+    check("Curvature between two curves that bend against each other everywhere is refused, with the reason",
+          "bent alike nowhere" in why, why)
+
+    # two curves that kiss in their middles: the place's two parameters are unknowns of the system
+    A0 = np.array([(0, 0), (1, 2), (3, 2.5), (5, 1), (6, -1)], float)
+    B0 = np.array([(0.3, 1.2), (1.4, 3.4), (3.0, 3.1), (4.6, 2.4), (5.6, 0.2)], float)
+    worst, seen = {}, 0
+    for trial in range(12):
+        for d in (2, 3):
+            uv, uv2 = A0 + 0.1 * rng.normal(size=(5, 2)), B0 + 0.1 * rng.normal(size=(5, 2))
+            sk = Sketch()
+            got = sk._kiss_u(sk.spline([tuple(x) for x in uv], order=4), sk.spline([tuple(x) for x in uv2], order=4))
+            if got is None or not (0.1 < got[0] < 1.9 and 0.1 < got[1] < 1.9):
+                continue
+            seen += 1
+            if d == 2:
+                pl, lift = Plane(), lambda X: np.asarray(X, float)
+            else:
+                fr, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+                pl = Plane(fr[:, 0], fr[:, 1])
+                lift = lambda X: np.outer(np.atleast_2d(X)[:, 0], fr[:, 0]) + np.outer(np.atleast_2d(X)[:, 1], fr[:, 1])
+            z = np.concatenate([lift(uv).ravel(), lift(uv2).ravel(), [got[0] + 0.05, got[1] - 0.04]])
+            cv, cv2 = np.arange(5 * d).reshape(5, d), np.arange(5 * d, 10 * d).reshape(5, d)
+            for name, row in zip(("x", "y", "along", "bend"), ss.rows_kiss(pl, cv, b, cv2, b, 10 * d, 10 * d + 1, float(got[2]))):
+                scale = max(1.0, float(np.abs(row[1](z)[1]).max()))
+                key = ("3D " if d == 3 else "") + name
+                worst[key] = max(worst.get(key, 0.0), fd_error(row, z) / scale)
+    bad = {k_: v for k_, v in worst.items() if v > 2e-6}
+    check("two kissing curves' rows: gradients match differences (2D and 3D, the place's parameters among the unknowns)",
+          not bad and len(worst) == 8 and seen >= 10, f"worst {max(worst.values()):.1e} {bad} {seen}")
+
+    def kiss(s, rel):
+        a_, c_ = rel["on"]
+        (A, Ta), (B, Tb) = s.curve_at(a_, rel["u"], 1), s.curve_at(c_, rel["v"], 1)
+        return (float(np.linalg.norm(A - B)), abs(cross(unit(Ta), unit(Tb))),
+                abs(s.curvature(a_, rel["u"]) - rel["sense"] * s.curvature(c_, rel["v"])))
+    s = Sketch()
+    a = s.spline([tuple(x) for x in A0], order=4)
+    for q_ in s.curves[a]["p"]:
+        s.add("fix", q_)
+    c2 = s.spline([tuple(x) for x in B0], order=4)
+    rk = s.add("curvature", c2, a)
+    rel = s.relation(rk)
+    rep = s.solve()
+    check("two free-form curves with no point on both, Curvature: they kiss -- one point, one direction, one curvature -- "
+          "in the middle of both (8 freedoms: 10 - 2)", rep["ok"] and rep["dof"] == 8 and rel.get("slide") and max(kiss(s, rel)) < 1e-9
+          and 0.0 < rel["u"] < 2.0 and 0.0 < rel["v"] < 2.0 and abs(s.curvature(a, rel["v"])) > 0.1, (rep["dof"], kiss(s, rel), rel))
+    u0 = rel["u"]
+    rep = s.drag({s.curves[c2]["p"][2]: (3.4, 3.6)})
+    check("... a CV dragged: they still kiss, the place moved along both", rep["solved"] and max(kiss(s, rel)) < 1e-9
+          and abs(rel["u"] - u0) > 0.01, (kiss(s, rel), u0, rel["u"]))
+    s2 = Sketch.from_dict(json.loads(json.dumps(s.to_dict())))
+    rep2 = s2.solve()
+    check("... the record round-trips and solves to the same place", rep2["ok"] and abs(s2.relation(rk)["u"] - rel["u"]) < 1e-9
+          and abs(s2.relation(rk)["v"] - rel["v"]) < 1e-9, (s2.relation(rk), rel))
+    s = Sketch()
+    a = s.spline([tuple(x) for x in A0], order=4)
+    c2 = s.spline([tuple(x) for x in B0], order=4)
+    p = s.point(2.8, 2.6)
+    s.add("on", p, a)
+    s.add("on", p, c2)
+    rk = s.add("curvature", a, c2)
+    rep = s.solve()
+    ua, uc = s.nearest_u(a, s.pos(p)), s.nearest_u(c2, s.pos(p))
+    check("two curves with a point on both, Curvature: one direction and one curvature at that point (18 freedoms: 20 + 2 - 4)",
+          rep["ok"] and rep["dof"] == 18 and not s.relation(rk).get("slide")
+          and abs(cross(unit(s.curve_at(a, ua, 1)[1]), unit(s.curve_at(c2, uc, 1)[1]))) < 1e-9
+          and abs(s.curvature(a, ua) - s.curvature(c2, uc)) < 1e-9, (rep["dof"], s.curvature(a, ua), s.curvature(c2, uc)))
 
     # a line along a curve's inflection
     wave = [(0, 0), (1, 2), (3, 2.5), (4, 0.5), (5, -1.5), (7, -1), (8, 1)]
