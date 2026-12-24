@@ -33,6 +33,7 @@ FIELDS = {
     "extrude_face": ["distance", "direction", "dir_vec", "tilt", "tilt_azimuth", "draft", "draft_flip", "symmetric"],
     "revolve": ["angle", "axis", "pivot", "seam_angle", "axis_point", "axis_dir", "caps"],
     "offset": ["distance"],
+    "extension": ["extend_type", "distance"],
     "unroll": ["ur_place", "ur_relax"],
     "flow": ["fw_rigid", "fw_fold", "fw_flip_u", "fw_flip_v", "fw_swap"],
     "emboss": ["em_op", "em_mode", "em_height", "em_overlap", "em_far", "fw_flip_u", "fw_flip_v", "fw_swap"],
@@ -90,7 +91,7 @@ LABELS = {"tan_a": "Tangent A", "tan_b": "Tangent B", "cur_a": "Curvature A", "c
 PRETTY = {"patch": "Patch", "dome": "Dome", "square": "Square", "sweep": "Sweep", "pipe": "Pipe", "boundary": "Boundary", "iso_curve": "Iso Curve",
           "dup_edge": "Duplicate Edge", "project_curve": "Projected Curve", "intersect": "Intersection",
           "join": "Join", "split_region": "Split", "iso_detach": "Detach at Isoparm", "boolean": "Boolean", "boundary_fill": "Boundary Fill", "join_curves": "Join Curves", "offset_curve": "Offset Curve", "offset_on_surface": "Offset on Surface", "flange": "Flange", "network": "Curve Network", "rail_revolve": "Rail Revolve", "loft_rails": "Loft Rails", "surface_fillet": "Surface Fillet", "loft": "Loft", "blend_curve": "Blend Curve", "extrude": "Extrude", "extrude_face": "Extrude Face", "revolve": "Revolve",
-          "offset": "Offset", "thicken": "Thicken", "planar": "Planar", "perp_profile": "Profile",
+          "offset": "Offset", "extension": "Extension", "thicken": "Thicken", "planar": "Planar", "perp_profile": "Profile",
           "subd_to_brep": "SubD to BREP", "pattern": "Pattern", "unroll": "Unroll Surface",
           "flow": "Flow Along Surface", "emboss": "Emboss"}
 
@@ -617,6 +618,8 @@ class NprotoFeature(bpy.types.PropertyGroup):
                                                    ("CHAMFER", "Chamfer", "")], **_F())
     os_corner: EnumProperty(name="Corners", items=[("SHARP", "Sharp", ""), ("ROUND", "Round", ""),
                                                    ("CHAMFER", "Chamfer", "")], **_F())
+    extend_type: EnumProperty(name="Type", items=[("NATURAL", "Natural", "Continue the surface's own shape"),
+                                                  ("LINEAR", "Linear", "Straight on along its tangents (G1)")], **_F())
     fl_mode: EnumProperty(name="Mode", items=[("FLANGE", "Flange", ""), ("DRAFT", "Draft", "")], **_F())
     fl_corner: EnumProperty(name="Corners", items=[("MITRE", "Mitre", "Far edges run on (or back) to where they meet"),
                                                    ("BLEND", "Blend", "Round outside corners, inside ones mitred"),
@@ -964,7 +967,7 @@ def draw_feature(layout, context):
                     if op == "dome" and name == "dome_cvs" and pg.dome_layout != "DRAPED":
                         continue
                     if name in ("degree", "square_degree", "jc_mode", "bool_op", "lr_degree", "lr_mode", "pp_shape",
-                                "dome_cont", "dome_layout", "oc_mode", "oc_corner", "os_corner", "fl_mode", "fl_corner",
+                                "dome_cont", "dome_layout", "oc_mode", "oc_corner", "os_corner", "fl_mode", "fl_corner", "extend_type",
                                 "measure",
                                 "nw_cont", "rr_height", "em_op", "em_mode"):
                         col.row().prop(pg, name, expand=True)

@@ -378,7 +378,7 @@ _ex_s.scale = (1.5, 1.5, 1.5); ctx.view_layer.update()
 _ex_dev = []
 for _edge in ("U0", "U1", "V0", "V1"):
     for _d in (0.4, -0.3):
-        _x = _plain(_OpEx, inputs=json.dumps([[_ex_s.name, _edge]]), distance=_d)
+        _x = _plain(_OpEx, extend_type="NATURAL", new_object=False, inputs=json.dumps([[_ex_s.name, _edge]]), distance=_d)
         _ok = _x.drag_setup(ctx, None)
         _rows, _path = _x._strip()
         _h = _x.drag_handles()[0]
@@ -1917,7 +1917,7 @@ check("extend trimmed: the trim edge is refused (why), the boundary piece taken"
       _ext.refusal(etr, f"E{_arc[0]}") == _ext.TRIM_EDGE and _ext.refusal(etr, _up) == ""
       and _ext.resolve(etr, _up)[0] == _xe, f"{_ext.refusal(etr, f'E{_arc[0]}')!r} {_ext.resolve(etr, _up)}")
 # the preview band spans only the picked piece (y 1..2) and lies on the result
-_x = _plain(_OpEx, inputs=json.dumps([[etr.name, _up]]), distance=1.0)
+_x = _plain(_OpEx, extend_type="NATURAL", new_object=False, inputs=json.dumps([[etr.name, _up]]), distance=1.0)
 _ok = _x.drag_setup(ctx, None)
 _rows, _path = _x._strip()
 _R = np.vstack(_rows)
