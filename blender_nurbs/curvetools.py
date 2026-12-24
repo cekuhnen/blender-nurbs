@@ -23,10 +23,11 @@ Extend Curve lengthens an open curve at one or both ends, exactly keeping the
 original part:
   Natural -- the end span continued as the same polynomial (a rational arc
              continues as the same circle);
-  Line    -- a straight tangent segment (G1);
+  Linear  -- a straight tangent segment (G1);
   Arc     -- a circular arc with the end's tangent and curvature (G2).
 By Distance (arc length of the added piece) or To Active Curve (up to where
-the extension first meets the active curve).
+the extension first meets the active curve). New Object leaves the curve alone and
+makes only the added pieces, as a curve of their own.
 """
 
 import json
@@ -415,14 +416,11 @@ def arc_extension(P, T, kvec, length=None, angle=None):
     return out
 
 
-def extend_end(spans, kind, length=None, target=None, reach=None, tol=curvetrim.TOL):
-    """Spans with the END extended. target: spans of a curve to extend up to
-    (length is then ignored; reach = the longest extension tried).
-
-    Where the extension continues the end span's own shape (Natural; Line on a
-    straight end; Arc on an exact arc) the last span itself is lengthened:
-    no span is added, so a line just gets its end CV moved and a Bezier-knot
-    or single-span curve keeps its CV count."""
+def end_extension(spans, kind, length=None, target=None, reach=None, tol=curvetrim.TOL):
+    """What extending the END adds: (e, pieces) -- the added spans, and how far
+    (in the last span's own parameter past t = 1) they continue that span's
+    shape, None when they are a shape of their own. target: spans of a curve to
+    extend up to (length is then ignored; reach = the longest extension tried)."""
     last = spans[-1]
     P, T, kv = end_frame(last)
     natural = (kind == "NATURAL" or (kind == "LINE" and is_straight(last))
@@ -437,19 +435,40 @@ def extend_end(spans, kind, length=None, target=None, reach=None, tol=curvetrim.
             if not hits:
                 raise ValueError("the extension never reaches the boundary curve")
             e = min(h[0] for h in hits) * E
-        longer, _ = curvetrim.split_bezier(last, 1.0 + e)
-        return [s.copy() for s in spans[:-1]] + [longer]
+        return e, [_natural_piece(last, e)]
     if target is None:
-        ext = [line_extension(P, T, length)] if kind == "LINE" else arc_extension(P, T, kv, length)
-    else:
-        ext = [line_extension(P, T, reach)] if kind == "LINE" else arc_extension(P, T, kv, length=reach)
-        hits = [h for h in curvetrim.intersect(ext, target, tol)
-                if np.linalg.norm(h[2] - P) > tol]
-        if not hits:
-            raise ValueError("the extension never reaches the boundary curve")
-        g = min(h[0] for h in hits)
-        ext = curvetrim.split_spans(ext, [g], False)[0][0]
+        return None, [line_extension(P, T, length)] if kind == "LINE" else arc_extension(P, T, kv, length)
+    ext = [line_extension(P, T, reach)] if kind == "LINE" else arc_extension(P, T, kv, length=reach)
+    hits = [h for h in curvetrim.intersect(ext, target, tol)
+            if np.linalg.norm(h[2] - P) > tol]
+    if not hits:
+        raise ValueError("the extension never reaches the boundary curve")
+    g = min(h[0] for h in hits)
+    return None, curvetrim.split_spans(ext, [g], False)[0][0]
+
+
+def extend_end(spans, kind, length=None, target=None, reach=None, tol=curvetrim.TOL):
+    """Spans with the END extended (see end_extension).
+
+    Where the extension continues the end span's own shape (Natural; Line on a
+    straight end; Arc on an exact arc) the last span itself is lengthened:
+    no span is added, so a line just gets its end CV moved and a Bezier-knot
+    or single-span curve keeps its CV count."""
+    e, ext = end_extension(spans, kind, length, target, reach, tol)
+    if e is not None:
+        longer, _ = curvetrim.split_bezier(spans[-1], 1.0 + e)
+        return [s.copy() for s in spans[:-1]] + [longer]
     return [s.copy() for s in spans] + ext
+
+
+def extensions(spans, ends, kind, length=None, target=None, reach=None, tol=curvetrim.TOL):
+    """Only the added pieces: one list of spans per end, running the way the curve does."""
+    out = []
+    if "START" in ends:
+        out.append(curvejoin._reverse(end_extension(curvejoin._reverse(spans), kind, length, target, reach, tol)[1]))
+    if "END" in ends:
+        out.append(end_extension(spans, kind, length, target, reach, tol)[1])
+    return out
 
 
 def extend(spans, ends, kind, length=None, target=None, reach=None, tol=curvetrim.TOL):
@@ -766,15 +785,16 @@ class NPROTO_OT_rebuild_curve(bpy.types.Operator):
 
 class NPROTO_OT_extend_curve(bpy.types.Operator):
     """Extend the selected open curves at their ends (the original part stays
-    exact): Natural continuation, a tangent Line or a curvature-matching Arc,
-    by a distance or up to another curve. A line just gets its end CV moved"""
+    exact): Natural continuation, straight on (Linear) or a curvature-matching
+    Arc, by a distance or up to another curve, in place or as a new object. A
+    line just gets its end CV moved"""
     bl_idname = "nproto.extend_curve"
     bl_label = "Extend Curve"
     bl_options = {'REGISTER', 'UNDO'}
 
     ec_type: EnumProperty(name="Type", default="NATURAL", items=[
         ("NATURAL", "Natural", "Continue the end span's own shape (a line stays a line, an arc the same circle)"),
-        ("LINE", "Line", "Straight tangent extension (G1)"),
+        ("LINE", "Linear", "Straight tangent extension (G1)"),
         ("ARC", "Arc", "Circular arc matching the end's tangent and curvature (G2)")])
     ec_to: EnumProperty(name="Extend", default="DISTANCE", items=[
         ("DISTANCE", "By Distance", "Add this much length"),
@@ -791,6 +811,9 @@ class NPROTO_OT_extend_curve(bpy.types.Operator):
                                        "several spans gains CVs) is refit with its own degree and CV count instead; "
                                        "the deviation is reported. Lines, arcs, Bezier and single-span curves "
                                        "never gain CVs")
+    new_object: BoolProperty(name="New Object", default=False,
+                             description="Leave the curve as it is and make only the extension, as a curve of its "
+                                         "own (Object Mode: a new object; Edit Mode: a new spline)")
     tolerance: FloatProperty(name="Tolerance", default=curvetrim.TOL, min=1e-7, precision=6, unit='LENGTH',
                              options={'HIDDEN'})
     names: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
@@ -810,7 +833,9 @@ class NPROTO_OT_extend_curve(bpy.types.Operator):
         lay.prop(self, "ec_end")
         if self.ec_to == "DISTANCE":
             lay.prop(self, "distance")
-        lay.prop(self, "keep_cvs")
+        lay.prop(self, "new_object")
+        if not self.new_object:
+            lay.prop(self, "keep_cvs")
 
     def _boundary(self, context, obj, i):
         """World spans the extension of spline (obj, i) runs up to, or None."""
@@ -854,9 +879,10 @@ class NPROTO_OT_extend_curve(bpy.types.Operator):
                         (" and, last, the boundary curve" if self.ec_to == "ACTIVE" else ""))
             return {'CANCELLED'}
         cursor = np.array(context.scene.cursor.location, float)
-        done, errors, notes = 0, [], []
+        done, errors, notes, made = 0, [], [], []
         for obj, idx in targets:
             M = geom.world_matrix(obj)
+            added = []           # New Object: the extensions of obj's splines (world spans)
             for i in sorted(idx, reverse=True):
                 sp = obj.data.splines[i]
                 try:
@@ -871,6 +897,12 @@ class NPROTO_OT_extend_curve(bpy.types.Operator):
                     if target is not None:
                         allp = np.vstack([curvejoin._cart(s) for s in spans + target])
                         reach = 3.0 * float(np.linalg.norm(np.ptp(allp, axis=0)))
+                    if self.new_object:
+                        if target is None and self.distance <= 1e-12:
+                            raise ValueError("New Object makes the added part: it needs a distance above 0")
+                        added += extensions(spans, ends, self.ec_type, self.distance, target, reach, self.tolerance)
+                        done += 1
+                        continue
                     new = extend(spans, ends, self.ec_type, self.distance, target, reach, self.tolerance)
                     before = len(sp.bezier_points) if sp.type == 'BEZIER' else len(sp.points)
                     refit = None
@@ -886,13 +918,40 @@ class NPROTO_OT_extend_curve(bpy.types.Operator):
                 else:
                     _write_world(self, obj, i, world_spans=new)
                 done += 1
+            if added:
+                made.append(self._write_added(obj, added, M, edit))
         for e in errors:
             self.report({'WARNING'}, e)
         if not done:
             return {'CANCELLED'}
-        self.report({'INFO'}, f"Extended {done} curve(s) ({self.ec_type.title()})" +
+        if made and not edit:
+            for o in context.selected_objects:
+                o.select_set(False)
+            for o in made:
+                o.select_set(True)
+            context.view_layer.objects.active = made[-1]
+        kind = {"NATURAL": "Natural", "LINE": "Linear", "ARC": "Arc"}[self.ec_type]
+        self.report({'INFO'}, f"Extended {done} curve(s) ({kind}" + (", as new curves)" if made else ")") +
                     (" · " + ", ".join(notes) if notes else ""))
         return {'FINISHED'}
+
+    def _write_added(self, obj, pieces, M, edit):
+        """New Object: the added pieces as splines of one new curve object placed
+        like obj (Edit Mode: as new, selected splines of obj itself)."""
+        from .primitives import _add_spline
+        Minv = np.linalg.inv(np.array(M, float))
+        specs = [curvejoin.spans_to_spec(curvejoin.transform_spans(p, Minv)) for p in pieces]
+        if edit:
+            curvetrim._drop_history(self, obj)
+            for sp in obj.data.splines:
+                curvetrim.select_spline(sp, False)
+        new = obj if edit else curvetrim.curve_like(obj, obj.name + "_extension")
+        for s in specs:
+            _add_spline(new.data, s)
+            if edit:
+                curvetrim.select_spline(new.data.splines[-1])
+        curvetrim.touch(new)
+        return new
 
     def _ends(self, sp, spans, target, cursor, edit):
         if self.ec_end == "BOTH":
