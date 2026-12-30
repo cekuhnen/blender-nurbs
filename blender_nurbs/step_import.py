@@ -35,6 +35,7 @@ import time
 import numpy as np
 
 from . import curvejoin, curvetrim, store
+from .repeats import Repeats
 from .extend import _deboor
 
 # --------------------------------------------------------------------------
@@ -1483,15 +1484,35 @@ def _curve_object(coll, name, splines, M, placement, origin):
     return obj
 
 
+def _size_ratios(res):
+    """id(brep) -> how many times larger than that body (box diagonals) all bodies together are, as placed."""
+    box, lo, hi = {}, [], []
+    for _, brep, M, _ in res:
+        if id(brep) not in box:
+            box[id(brep)] = np.array(brep.bounding_box(), float).reshape(2, 3)
+        b = box[id(brep)]
+        C = np.array([[b[i, 0], b[j, 1], b[k, 2]] for i in (0, 1) for j in (0, 1) for k in (0, 1)])
+        M = np.asarray(M, float)
+        C = C @ M[:3, :3].T + M[:3, 3]
+        lo.append(C.min(axis=0))
+        hi.append(C.max(axis=0))
+    if len(res) < 2:                # (on its own it is the model, however its box grows as it is turned)
+        return {}
+    model = float(np.linalg.norm(np.max(hi, axis=0) - np.min(lo, axis=0)))
+    return {k: model / (float(np.linalg.norm(b[1] - b[0])) or model or 1.0) for k, b in box.items()}
+
+
 def import_into_scene(context, path, stitch=True, extra_scale=1.0, placement='ORIGINAL', origin='KEEP',
-                      curves=True):
+                      curves=True, detail='MODEL'):
     """placement ORIGINAL: bodies keep their place in space; WORLD: every body
     is moved to the world origin (no assembly transform).
     origin KEEP: a body's origin is the world origin (with ORIGINAL the
     assembly placement goes into the geometry); CENTRE: it moves to the
     centre of the body's bounding box. With WORLD + CENTRE each body ends
     up centred on the world origin. curves: the file's free curves become
-    curve objects too (placed the same way)."""
+    curve objects too (placed the same way). detail MODEL: small bodies are
+    meshed as finely as the whole model asks (store.body_settings); BODY: every
+    body as finely as its own size does."""
     sc = (context.scene.unit_settings.scale_length or 1.0)
     wm = context.window_manager
     wm.progress_begin(0, 100)
@@ -1504,42 +1525,47 @@ def import_into_scene(context, path, stitch=True, extra_scale=1.0, placement='OR
     coll = bpy.data.collections.new(stem)
     (context.collection or context.scene.collection).children.link(coll)
     objs = []
+    ratio = _size_ratios(res) if detail == 'MODEL' else {}
     texts = {}
     centred = {}
-    for name, brep, M, info in res:
-        M = np.array(M, float)
-        key = (id(brep), M.tobytes(), origin, placement)
-        if origin == 'CENTRE':
-            ck = id(brep)
-            if ck not in centred:              # instances share one brep: move it once
-                c = _body_centre(brep)
-                nb = brep.copy()
-                if np.abs(c).max() > 0.0:
-                    from .kernel import load
-                    load().translate(nb, tuple(float(-x) for x in c))
-                centred[ck] = (nb, c)
-            geo, c = centred[ck]
-            T = np.eye(4)
-            T[:3, 3] = c
-            M = np.eye(4) if placement == 'WORLD' else M @ T
-        elif placement == 'ORIGINAL' and np.abs(M - np.eye(4)).max() > 1e-12:
-            # origin at the world origin, the body stays where the assembly puts it:
-            # the placement goes into the geometry
+    with Repeats() as repeats:
+        for name, brep, M, info in res:
+            M = np.array(M, float)
+            key = (id(brep), M.tobytes(), origin, placement)
+            if origin == 'CENTRE':
+                ck = id(brep)
+                if ck not in centred:              # instances share one brep: move it once
+                    c = _body_centre(brep)
+                    nb = brep.copy()
+                    if np.abs(c).max() > 0.0:
+                        from .kernel import load
+                        load().translate(nb, tuple(float(-x) for x in c))
+                    centred[ck] = (nb, c)
+                geo, c = centred[ck]
+                T = np.eye(4)
+                T[:3, 3] = c
+                M = np.eye(4) if placement == 'WORLD' else M @ T
+            elif placement == 'ORIGINAL' and np.abs(M - np.eye(4)).max() > 1e-12:
+                # origin at the world origin, the body stays where the assembly puts it:
+                # the placement goes into the geometry
+                if key not in texts:
+                    geo = store.moved_copy(brep, M)
+                    texts[key] = store.brep_to_text(geo)
+                geo, M = None, np.eye(4)
+            else:
+                geo, M = brep, np.eye(4) if placement == 'WORLD' else M
             if key not in texts:
-                geo = store.moved_copy(brep, M)
                 texts[key] = store.brep_to_text(geo)
-            geo, M = None, np.eye(4)
-        else:
-            geo, M = brep, np.eye(4) if placement == 'WORLD' else M
-        if key not in texts:
-            texts[key] = store.brep_to_text(geo)
-        me = bpy.data.meshes.new(name)
-        obj = bpy.data.objects.new(name, me)
-        coll.objects.link(obj)
-        obj.matrix_world = Matrix([list(r) for r in M])
-        store.set_geometry_text(obj, texts[key], context, keep_untrimmed=False)
-        obj["nproto_step_source"] = os.path.basename(path)
-        objs.append(obj)
+            me = bpy.data.meshes.new(name)
+            obj = bpy.data.objects.new(name, me)
+            coll.objects.link(obj)
+            obj.matrix_world = Matrix([list(r) for r in M])
+            # (exact: no coarse mesh first, whose exact one would follow without the repeats)
+            store.set_geometry_text(obj, texts[key], context, keep_untrimmed=False,
+                                    detail=ratio.get(id(brep), 1.0), exact=True)
+            obj["nproto_step_source"] = os.path.basename(path)
+            objs.append(obj)
+    rep["repeats"] = repeats.used
     for name, splines, M in rep.get("wires", []):
         obj = _curve_object(coll, name, splines, M, placement, origin)
         obj["nproto_step_source"] = os.path.basename(path)
@@ -1571,6 +1597,13 @@ class NPROTO_OT_import_step(bpy.types.Operator, ImportHelper):
         items=[('KEEP', "Keep", "Body origin at the world origin (bodies keep their position through their geometry)"),
                ('CENTRE', "Centered", "Move the body origin to the centre of each body")])
 
+    detail: EnumProperty(
+        name="Mesh Detail", default='MODEL',
+        items=[('MODEL', "Whole Model", "Small parts of a large model get fewer triangles: much quicker to import and "
+                                        "display. An edited part gets its full detail, and so do selected ones with "
+                                        "Rebuild / Re-tessellate. The exact surfaces are the same either way"),
+               ('BODY', "Each Part", "Every part is meshed as finely as its own size asks, however small it is")])
+
     def draw(self, context):
         lay = self.layout
         lay.use_property_split = True
@@ -1580,13 +1613,14 @@ class NPROTO_OT_import_step(bpy.types.Operator, ImportHelper):
         lay.prop(self, "extra_scale")
         lay.prop(self, "placement")
         lay.prop(self, "origin")
+        lay.prop(self, "detail")
 
     def execute(self, context):
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
         try:
             objs, rep = import_into_scene(context, self.filepath, self.stitch, self.extra_scale,
-                                          self.placement, self.origin, self.curves)
+                                          self.placement, self.origin, self.curves, self.detail)
         except Exception as exc:
             self.report({'ERROR'}, f"STEP import failed: {exc}")
             return {'CANCELLED'}

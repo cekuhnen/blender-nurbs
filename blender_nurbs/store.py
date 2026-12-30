@@ -166,8 +166,9 @@ def _infer_natural(obj):
         return False
 
 
-def set_geometry_text(obj, text, context=None, keep_untrimmed=True):
-    """Replace an object's B-rep with kernel ASCII (e.g. a worker result)."""
+def set_geometry_text(obj, text, context=None, keep_untrimmed=True, detail=1.0, exact=False):
+    """Replace an object's B-rep with kernel ASCII (e.g. a worker result). detail: see PROP_DETAIL (any other change
+    of the geometry gives the body its own full detail back). exact: see write_mesh."""
     if keep_untrimmed and PROP_UNTRIM not in obj and PROP_BREP in obj:
         obj[PROP_UNTRIM] = obj[PROP_BREP]
         obj[PROP_UNTRIM + "_natural"] = obj.get(PROP_NATURAL, 0)
@@ -175,9 +176,13 @@ def set_geometry_text(obj, text, context=None, keep_untrimmed=True):
     obj[PROP_BREP] = text
     obj[PROP_NATURAL] = 0
     obj[PROP_REV] = _new_rev(obj)
-    obj[PROP_DISP] = json.dumps(_display_data(brep))
+    disp = _display_data(brep)
+    obj[PROP_DISP] = json.dumps(disp)
     _cache[obj.session_uid] = (obj[PROP_REV], brep)
-    write_mesh(obj, brep, context)
+    set_detail(obj, detail)
+    if REPEATS[0] is not None:
+        REPEATS[0].disp = disp
+    write_mesh(obj, brep, context, exact)
 
 
 # --------------------------------------------------------------------------
@@ -375,6 +380,35 @@ def _crease_pieces(surf, angle_deg, v_rows=None):
             pieces.append(ext.surface_from_cvs(du, dv, [tuple(map(float, x)) for x in Pq.reshape(-1, 3)], Ur, Uc,
                                                [float(w) for w in Wq.ravel()] if rational else None))
     return pieces
+
+
+PROP_DETAIL = "nproto_detail"   # how many times larger the model a body came in with is than the body: its mesh is
+                                # as fine as the model asks, not as its own size does. None: the body's own size
+
+
+def set_detail(obj, ratio):
+    if ratio > 1.0:
+        obj[PROP_DETAIL] = float(ratio)
+    elif PROP_DETAIL in obj:
+        del obj[PROP_DETAIL]
+
+
+def body_settings(obj, context=None):
+    """(chord, angle, edge angle, max edge) obj is meshed with: the scene's settings, wider for a small part of a
+    large model (PROP_DETAIL). Relative to its own size, every bolt of a boat would get as many triangles as the
+    hull. The edge length is kept relative to the model; the angles grow with the square root of the ratio, which
+    keeps the height of the arcs over their chords the same (so do the slits between neighbours), within limits that
+    leave a small part looking round from near. The chord height stays relative to the body: more of it took the
+    roundness off thin bent tubes, long next to their radius (their mesh 16 % off in volume)."""
+    chord, angle = tess_settings(context)
+    edge_angle, max_edge = edge_angle_setting(context), max_edge_setting(context)
+    r = float(obj.get(PROP_DETAIL, 1.0))
+    if r > 1.0:
+        k = r ** 0.5
+        angle = max(angle, min(angle * min(k, 2.0), 15.0))
+        edge_angle = max(edge_angle, min(edge_angle * min(k, 5.0), 15.0))
+        max_edge = max_edge and max(max_edge, min(max_edge * r, 1.0))
+    return chord, angle, edge_angle, max_edge
 
 
 LAST_RAW = [0]     # triangles the kernel gave the last _tessellate (facetex: which face each one is on)
@@ -1280,11 +1314,13 @@ def _remember_mesh(key, *entry):
         total -= size(_meshes.popitem(last=False)[1])
 
 
+REPEATS = [None]            # repeats.Repeats while an import is meshing its bodies
+
+
 def write_mesh(obj, brep, context=None, exact=False):
     """obj's mesh from its B-rep. exact: at once, whatever it takes (see _coarse_first)."""
     set_waits(obj, W_PREVIEW | W_DRAFT, False)
-    chord, angle = tess_settings(context)
-    edge_angle, max_edge = edge_angle_setting(context), max_edge_setting(context)
+    chord, angle, edge_angle, max_edge = body_settings(obj, context)
     if "nproto_tex" not in obj.keys():          # (a textured body needs the kernel's triangles, one run per face)
         for src in MESH_SOURCES:
             try:
@@ -1321,6 +1357,18 @@ def _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, draft):
         _meshes.move_to_end(key)
         _write_remembered(obj, *hit[:4])
         return hit[4]
+    repeats = None if draft or "nproto_tex" in obj.keys() else REPEATS[0]
+    if repeats is not None:
+        try:
+            twin = repeats.find(brep)
+        except Exception as exc:
+            print("NURBS repeated parts:", exc)
+            twin = None
+        if twin is not None:
+            _write_remembered(obj, *twin[:4])
+            if key is not None:
+                _remember_mesh(key, *twin, _shape(obj[PROP_BREP])[1])
+            return twin[4]
     if draft and brep.face_count() > 1:
         # a quarter of the time: most triangles come from the angles and the edge length limit. Not from the
         # chord height, and a coarser one lets the mesher cut across bends (1 % of the size off a bent sheet);
@@ -1366,11 +1414,15 @@ def _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, draft):
         print("NURBS normals:", exc)
     me.update()
     took = time.perf_counter() - t0
-    if key is not None and shaded and isinstance(tris, np.ndarray) and tris.ndim == 2 and tris.shape[1] == 3:
+    if (key is not None or repeats is not None) and shaded and isinstance(tris, np.ndarray) and tris.ndim == 2 \
+            and tris.shape[1] == 3:
         if loop_n is not None:
             loop_n = np.array(loop_n, np.float32).reshape(-1, 3) if len(loop_n) == len(me.loops) else None
-        _remember_mesh(key, np.array(pts, np.float32), np.array(nrm, np.float32), tris.astype(np.int32), loop_n, took,
-                       _shape(obj[PROP_BREP])[1])
+        entry = np.array(pts, np.float32), np.array(nrm, np.float32), tris.astype(np.int32), loop_n, took
+        if key is not None:
+            _remember_mesh(key, *entry, _shape(obj[PROP_BREP])[1])
+        if repeats is not None:
+            repeats.add(*entry)
     if textured:
         from . import facetex
         LAST_RAW[0] = n_raw
@@ -1807,6 +1859,7 @@ def set_geometry(obj, geom, context=None):
     obj[PROP_REV] = _new_rev(obj)
     obj[PROP_DISP] = json.dumps(_display_data(brep))
     _cache[obj.session_uid] = (obj[PROP_REV], brep)
+    set_detail(obj, 1.0)
     write_mesh(obj, brep, context)
 
 
