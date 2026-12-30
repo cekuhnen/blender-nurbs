@@ -166,9 +166,10 @@ def _infer_natural(obj):
         return False
 
 
-def set_geometry_text(obj, text, context=None, keep_untrimmed=True, detail=1.0, exact=False):
+def set_geometry_text(obj, text, context=None, keep_untrimmed=True, detail=1.0, mesh=True):
     """Replace an object's B-rep with kernel ASCII (e.g. a worker result). detail: see PROP_DETAIL (any other change
-    of the geometry gives the body its own full detail back). exact: see write_mesh."""
+    of the geometry gives the body its own full detail back). mesh False: the caller sees to the mesh. -> the
+    overlay's edges and nets (display)."""
     if keep_untrimmed and PROP_UNTRIM not in obj and PROP_BREP in obj:
         obj[PROP_UNTRIM] = obj[PROP_BREP]
         obj[PROP_UNTRIM + "_natural"] = obj.get(PROP_NATURAL, 0)
@@ -180,9 +181,9 @@ def set_geometry_text(obj, text, context=None, keep_untrimmed=True, detail=1.0, 
     obj[PROP_DISP] = json.dumps(disp)
     _cache[obj.session_uid] = (obj[PROP_REV], brep)
     set_detail(obj, detail)
-    if REPEATS[0] is not None:
-        REPEATS[0].disp = disp
-    write_mesh(obj, brep, context, exact)
+    if mesh:
+        write_mesh(obj, brep, context)
+    return disp
 
 
 # --------------------------------------------------------------------------
@@ -1314,7 +1315,40 @@ def _remember_mesh(key, *entry):
         total -= size(_meshes.popitem(last=False)[1])
 
 
-REPEATS = [None]            # repeats.Repeats while an import is meshing its bodies
+# -- meshes made elsewhere (importmesh) ---------------------------------------
+# An entry is what _meshes holds first: (points, normals, triangles, corner normals or None, s it took).
+
+def remembered_mesh(obj, brep, settings):
+    """The entry of a mesh made of the same shape before, or None. settings: body_settings."""
+    hit = _meshes.get(_mesh_key(obj, brep, *settings, False))
+    return None if hit is None else hit[:5]
+
+
+def kernel_mesh(brep, settings):
+    """The exact mesh of a B-rep as an entry, as _write_kernel_mesh makes it; None: not all triangles. Also run by
+    the worker, in a Python without Blender."""
+    t0 = time.perf_counter()
+    pts, nrm, tris = _tessellate(brep, *settings)
+    if not (isinstance(tris, np.ndarray) and tris.ndim == 2 and tris.shape[1] == 3):
+        return None
+    good = (tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 2] != tris[:, 0])
+    n_own = int(good[:LAST_RAW[0]].sum())
+    tris = tris[good]
+    loop_n = _corner_normals(brep, pts, nrm, tris.tolist(), n_own)
+    if loop_n is not None:
+        loop_n = np.array(loop_n, np.float32).reshape(-1, 3)
+    return (np.array(pts, np.float32), np.array(nrm, np.float32), tris.astype(np.int32), loop_n,
+            time.perf_counter() - t0)
+
+
+def put_mesh(obj, brep, settings, entry):
+    """Give obj the mesh of an entry, and remember it."""
+    set_waits(obj, W_PREVIEW | W_DRAFT, False)
+    _write_remembered(obj, *entry[:4])
+    _exact_cost[obj.session_uid] = (brep.face_count(), entry[4])
+    key = _mesh_key(obj, brep, *settings, False)
+    if key is not None:
+        _remember_mesh(key, *entry, _shape(obj[PROP_BREP])[1])
 
 
 def write_mesh(obj, brep, context=None, exact=False):
@@ -1357,18 +1391,6 @@ def _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, draft):
         _meshes.move_to_end(key)
         _write_remembered(obj, *hit[:4])
         return hit[4]
-    repeats = None if draft or "nproto_tex" in obj.keys() else REPEATS[0]
-    if repeats is not None:
-        try:
-            twin = repeats.find(brep)
-        except Exception as exc:
-            print("NURBS repeated parts:", exc)
-            twin = None
-        if twin is not None:
-            _write_remembered(obj, *twin[:4])
-            if key is not None:
-                _remember_mesh(key, *twin, _shape(obj[PROP_BREP])[1])
-            return twin[4]
     if draft and brep.face_count() > 1:
         # a quarter of the time: most triangles come from the angles and the edge length limit. Not from the
         # chord height, and a coarser one lets the mesher cut across bends (1 % of the size off a bent sheet);
@@ -1414,15 +1436,11 @@ def _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, draft):
         print("NURBS normals:", exc)
     me.update()
     took = time.perf_counter() - t0
-    if (key is not None or repeats is not None) and shaded and isinstance(tris, np.ndarray) and tris.ndim == 2 \
-            and tris.shape[1] == 3:
+    if key is not None and shaded and isinstance(tris, np.ndarray) and tris.ndim == 2 and tris.shape[1] == 3:
         if loop_n is not None:
             loop_n = np.array(loop_n, np.float32).reshape(-1, 3) if len(loop_n) == len(me.loops) else None
-        entry = np.array(pts, np.float32), np.array(nrm, np.float32), tris.astype(np.int32), loop_n, took
-        if key is not None:
-            _remember_mesh(key, *entry, _shape(obj[PROP_BREP])[1])
-        if repeats is not None:
-            repeats.add(*entry)
+        _remember_mesh(key, np.array(pts, np.float32), np.array(nrm, np.float32), tris.astype(np.int32), loop_n, took,
+                       _shape(obj[PROP_BREP])[1])
     if textured:
         from . import facetex
         LAST_RAW[0] = n_raw
@@ -1623,7 +1641,6 @@ def _corner_normals(brep, pts, nrm, tris, n_raw=None, draft=False):
     crease |= _shallow_crease_vertices(P, bends)
     if not crease.any():
         return None
-    from .square import _foot
     sm, _ = _k()
     faces = brep.faces()
     # which face a triangle lies on: the nearest of the faces whose box holds
@@ -1677,7 +1694,7 @@ def _corner_normals(brep, pts, nrm, tris, n_raw=None, draft=False):
                         w = sm.surface_closest_point(s, tuple(map(float, P[v])))[1][0]
                         uv = (float(w.x), float(w.y)) if hasattr(w, "x") else (float(w[0]), float(w[1]))
                     except Exception:
-                        uv = _foot(s, P[v], None)
+                        uv = _square_foot(s, P[v], None)
                     n = np.array(f.outward_normal_at_uv(*uv), float)
                 n /= np.linalg.norm(n) or 1.0
                 if n @ tri_n[k] < 0:
@@ -1753,14 +1770,9 @@ def _shallow_crease_vertices(P, bends):
              and hi > SHARP_DEG and lo < CREASE_DEG + 5.0]
     if not edges or not len(P):
         return out
-    from mathutils import kdtree
     P = np.asarray(P, float)
     lo_, hi_ = P.min(axis=0), P.max(axis=0)
     eps = 1e-6 * (float(np.linalg.norm(hi_ - lo_)) or 1.0)
-    tree = kdtree.KDTree(len(P))
-    for i, p in enumerate(P):
-        tree.insert(p, i)
-    tree.balance()
     for pts in edges:
         a, b = pts[:-1], pts[1:]
         d = b - a
@@ -1772,15 +1784,17 @@ def _shallow_crease_vertices(P, bends):
         t_[1:-1] = np.linalg.norm(pts[2:] - 2.0 * pts[1:-1] + pts[:-2], axis=1)
         t_[0], t_[-1] = t_[1], t_[-2]
         sag = 0.25 * np.maximum(t_[:-1], t_[1:]) + eps
-        for k in range(len(a)):
-            if L2[k] <= 0.0:
-                continue
-            c, r = 0.5 * (a[k] + b[k]), 0.5 * math.sqrt(L2[k]) + sag[k]
-            for _co, i, _dist in tree.find_range(c, r):
-                q = P[i] - a[k]
-                t = min(1.0, max(0.0, float(q @ d[k]) / L2[k]))
-                if np.linalg.norm(q - t * d[k]) <= sag[k]:
-                    out[i] = True
+        real = L2 > 0.0
+        a, d, L2, sag = a[real], d[real], L2[real], sag[real]
+        if not len(a):
+            continue
+        pad = 1.001 * float(sag.max())              # only the vertices in the edge's own box, against all its chords
+        near = np.nonzero(np.all((P >= pts.min(axis=0) - pad) & (P <= pts.max(axis=0) + pad), axis=1) & ~out)[0]
+        for ids in np.array_split(near, len(near) // 1024 + 1):
+            q = P[ids][:, None] - a
+            t = np.clip(np.einsum("ijk,jk->ij", q, d) / L2, 0.0, 1.0)
+            q -= t[..., None] * d
+            out[ids[(np.einsum("ijk,ijk->ij", q, q) <= sag * sag).any(axis=1)]] = True
     return out
 
 
@@ -1825,9 +1839,13 @@ def _true_creases(brep, P, crease, band=0.01, m=7, bends=None):
     return out
 
 
+def _square_foot(*args):
+    from .square import _foot           # (here, not above: the worker has no Blender for it)
+    return _foot(*args)
+
+
 def _crease_normal(sm, faces, fi, surf_cache, flat_n, p, tri_n):
     """The exact normal of face fi at point p (on a crease), turned like the triangle's."""
-    from .square import _foot
     f = faces[fi]
     s = surf_cache.setdefault(fi, f.surface())
     try:
@@ -1843,7 +1861,7 @@ def _crease_normal(sm, faces, fi, surf_cache, flat_n, p, tri_n):
                 w = sm.surface_closest_point(s, tuple(map(float, p)))[1][0]
                 uv = (float(w.x), float(w.y)) if hasattr(w, "x") else (float(w[0]), float(w[1]))
             except Exception:
-                uv = _foot(s, p, None)
+                uv = _square_foot(s, p, None)
             n = np.array(f.outward_normal_at_uv(*uv), float)
         n /= np.linalg.norm(n) or 1.0
         return -n if n @ tri_n < 0 else n

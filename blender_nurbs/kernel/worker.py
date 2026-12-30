@@ -10156,7 +10156,69 @@ def job_subd_solve(job):
     return {"faces": len(nets)}
 
 
-JOBS = {"subd_solve": job_subd_solve, "retarget": job_retarget, "edge_fillet": job_edge_fillet, "trim": job_trim, "untrim_region": job_untrim_region, "untrim_preview": job_untrim_preview, "fillet": job_fillet, "split": job_split, "join": job_join, "unjoin": job_unjoin, "boolean": job_boolean, "push_pull": job_push_pull, "rotate_face": job_rotate_face, "move_face": job_move_face, "replace_face": job_replace_face, "extrude_face": job_extrude_face,
+_STORE = [None]
+
+
+class _NeedsBlender(BaseException):
+    """Meshing came to something only Blender has. (No Exception: the meshing code gets round those in its own way,
+    and the mesh would not be the one Blender makes.)"""
+
+
+def _store():
+    """The add-on's store module, for its meshing (kernel_mesh and what that calls use no Blender): imported in a
+    package of its own with this process's kernel, beside stand-ins for bpy and mathutils that only say so when
+    something does use them."""
+    if _STORE[0] is None:
+        import importlib
+        import types
+        here = os.path.dirname(os.path.abspath(__file__))
+
+        def absent(name):
+            def __getattr__(attr):
+                if attr.startswith("__"):
+                    raise AttributeError(attr)
+                raise _NeedsBlender(f"{name}.{attr}")
+            return __getattr__
+
+        class Absent:
+            def __new__(cls, *args, **kw):
+                raise _NeedsBlender("mathutils")
+        for name in ("bpy", "mathutils"):
+            m = types.ModuleType(name)
+            m.__getattr__ = absent(name)
+            sys.modules[name] = m
+        sys.modules["mathutils"].Matrix = sys.modules["mathutils"].Vector = Absent
+        pack, kern = types.ModuleType("nproto_addon"), types.ModuleType("nproto_addon.kernel")
+        pack.__path__, kern.__path__ = [os.path.dirname(here)], [here]
+        kern.sm, kern.ext, kern.load = sm, ext, lambda: sm
+        pack.kernel = kern
+        sys.modules[pack.__name__], sys.modules[kern.__name__] = pack, kern
+        _STORE[0] = importlib.import_module("nproto_addon.store")
+    return _STORE[0]
+
+
+def job_mesh(job):
+    """The display mesh of a B-rep (importmesh), its arrays saved to job["mesh"]."""
+    import contextlib
+    import io
+    np = _np()
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(said):
+            entry = _store().kernel_mesh(load(job["brep"]), job["settings"])
+    except _NeedsBlender as exc:
+        raise RuntimeError(f"needs Blender ({exc})")
+    if entry is None:
+        raise RuntimeError("the mesh is not all triangles")
+    pts, nrm, tris, loop_n, took = entry
+    arrays = {"pts": pts, "nrm": nrm, "tris": tris}
+    if loop_n is not None:
+        arrays["loop_n"] = loop_n
+    np.savez(job["mesh"], **arrays)
+    return {"took": took, "said": said.getvalue()}
+
+
+JOBS = {"mesh": job_mesh, "subd_solve": job_subd_solve, "retarget": job_retarget, "edge_fillet": job_edge_fillet, "trim": job_trim, "untrim_region": job_untrim_region, "untrim_preview": job_untrim_preview, "fillet": job_fillet, "split": job_split, "join": job_join, "unjoin": job_unjoin, "boolean": job_boolean, "push_pull": job_push_pull, "rotate_face": job_rotate_face, "move_face": job_move_face, "replace_face": job_replace_face, "extrude_face": job_extrude_face,
         "flip": job_flip, "cap_solid": job_cap_solid, "boundary_fill": job_boundary_fill, "offset": job_offset, "thicken": job_thicken, "shell": job_shell, "remove_fillets": job_remove_fillets, "merge_faces": job_merge_faces, "remove_faces": job_remove_faces,
         "mesh_to_brep": job_mesh_to_brep, "face_cvs": job_face_cvs, "imprint": job_imprint}
 

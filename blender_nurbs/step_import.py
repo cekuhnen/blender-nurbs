@@ -35,7 +35,6 @@ import time
 import numpy as np
 
 from . import curvejoin, curvetrim, store
-from .repeats import Repeats
 
 # --------------------------------------------------------------------------
 # Part 21 parser
@@ -1512,9 +1511,15 @@ def import_into_scene(context, path, stitch=True, extra_scale=1.0, placement='OR
     wm.progress_begin(0, 100)
     try:
         res, rep = read_step(path, extra_scale / sc, stitch,
-                             progress=lambda d, t: wm.progress_update(int(100 * d / max(t, 1))), curves=curves)
+                             progress=lambda d, t: wm.progress_update(int(50 * d / max(t, 1))), curves=curves)
+        return _build_scene(context, path, res, rep, placement, origin, detail,
+                            lambda d, t: wm.progress_update(50 + int(50 * d / max(t, 1))))
     finally:
         wm.progress_end()
+
+
+def _build_scene(context, path, res, rep, placement, origin, detail, progress):
+    """The objects of what read_step gave (see import_into_scene)."""
     stem = os.path.splitext(os.path.basename(path))[0]
     coll = bpy.data.collections.new(stem)
     (context.collection or context.scene.collection).children.link(coll)
@@ -1522,7 +1527,8 @@ def import_into_scene(context, path, stitch=True, extra_scale=1.0, placement='OR
     ratio = _size_ratios(res) if detail == 'MODEL' else {}
     texts = {}
     centred = {}
-    with Repeats() as repeats:
+    from .importmesh import Mesher
+    with Mesher(context, len(res), sum(b.face_count() for _, b, _, _ in res)) as mesher:
         for name, brep, M, info in res:
             M = np.array(M, float)
             key = (id(brep), M.tobytes(), origin, placement)
@@ -1554,12 +1560,13 @@ def import_into_scene(context, path, stitch=True, extra_scale=1.0, placement='OR
             obj = bpy.data.objects.new(name, me)
             coll.objects.link(obj)
             obj.matrix_world = Matrix([list(r) for r in M])
-            # (exact: no coarse mesh first, whose exact one would follow without the repeats)
-            store.set_geometry_text(obj, texts[key], context, keep_untrimmed=False,
-                                    detail=ratio.get(id(brep), 1.0), exact=True)
+            disp = store.set_geometry_text(obj, texts[key], context, keep_untrimmed=False,
+                                           detail=ratio.get(id(brep), 1.0), mesh=False)
+            mesher.add(obj, store.get_brep(obj), disp)
             obj["nproto_step_source"] = os.path.basename(path)
             objs.append(obj)
-    rep["repeats"] = repeats.used
+        mesher.finish(progress)
+    rep["repeats"], rep["unmeshed"] = mesher.repeated, len(mesher.crashed)
     for name, splines, M in rep.get("wires", []):
         obj = _curve_object(coll, name, splines, M, placement, origin)
         obj["nproto_step_source"] = os.path.basename(path)
@@ -1632,6 +1639,9 @@ class NPROTO_OT_import_step(bpy.types.Operator, ImportHelper):
             if not rep["failed"]:
                 self.report({'WARNING'}, msg)
                 return {'FINISHED'}
+        if rep["unmeshed"]:
+            self.report({'WARNING'}, f"{rep['unmeshed']} parts can't be shown (the kernel crashed on their meshes); "
+                                     "their exact surfaces are there")
         if rep["failed"]:
             top = sorted(rep["reasons"].items(), key=lambda kv: -kv[1])[:3]
             msg += f" -- {rep['failed']} faces could not be built: " + "; ".join(f"{k} ({v})" for k, v in top)

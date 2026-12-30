@@ -8,7 +8,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 import blender_nurbs
 blender_nurbs.register()
-from blender_nurbs import repeats, step_export as se, step_import as si, store
+from blender_nurbs import step_export as se, step_import as si, store
 
 ok = True
 def check(name, cond, extra=""):
@@ -87,7 +87,6 @@ def place(items, **kw):
 cyl = primitive(kind='CYLINDER', radius=0.02, height=0.1, caps=True)
 hull = primitive(kind='CYLINDER', radius=1.0, height=6.0, caps=True)
 I = np.eye(4)
-repeats.WORTH = 0.0                       # (however fast this machine is)
 
 # -- repeats ---------------------------------------------------------------------------------
 Ms = [I, turned((1, 2, 3), 77, (3, 1, 2)), turned((0, 1, 0), 180, (-4, 0, 1))]
@@ -165,7 +164,6 @@ def tab(sag):
     return sm.trim_surface_with_3d_curves(s, [4], [line((0, 0), (1, 0)), arc, line((1, 1), (0, 1)), line((0, 1), (0, 0))])
 objs, rep = place([(tab(0.4), I), (tab(-0.4), I)], detail='BODY')
 check("outlines that differ only in which way an arc bulges are told apart", rep["repeats"] == 0)
-check("outside an import nothing is looked for", store.REPEATS[0] is None)
 
 # -- detail ----------------------------------------------------------------------------------
 tris = lambda o: len(o.data.polygons)
