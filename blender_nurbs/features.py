@@ -2616,7 +2616,9 @@ CAP_OPS = {"sweep", "loft"}
 def build_offset(inputs, p):
     """Result in the source object's local space (same matrix). One plain
     surface: the kernel's exact offset surface. Trimmed faces / joined sheets /
-    solids: every face offset, trims kept, corners extended until they meet."""
+    solids: every face offset, trims kept, corners extended until they meet.
+    by_normal (Thicken too): a mirrored object goes to the side the preview
+    shows; missing on older steps, which keep the side they were made on."""
     sm, _ = _k()
     obj, _ = inputs[0]
     d = p.get("distance", 0.1)
@@ -2624,7 +2626,7 @@ def build_offset(inputs, p):
         surf = store.fresh_surfaces(obj)[0]  # fresh: the offset keeps a pointer to its base
         return sm.create_offset_surface(surf, d)
     from . import jobs
-    _, breps = jobs.run("offset", {"target": obj}, ["result"], distance=d)
+    _, breps = jobs.run("offset", {"target": obj}, ["result"], distance=d, by_normal=bool(p.get("by_normal")))
     return ("brep_text", breps["result"])
 
 
@@ -2635,7 +2637,7 @@ def build_thicken(inputs, p):
     obj, _ = inputs[0]
     from . import jobs
     _, breps = jobs.run("thicken", {"target": obj}, ["result"], distance=p.get("distance", 0.1),
-                        symmetric=bool(p.get("symmetric", False)))
+                        symmetric=bool(p.get("symmetric", False)), by_normal=bool(p.get("by_normal")))
     return ("brep_text", breps["result"])
 
 
