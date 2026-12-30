@@ -36,16 +36,13 @@ import numpy as np
 
 from . import curvejoin, curvetrim, store
 from .repeats import Repeats
-from .extend import _deboor
 
 # --------------------------------------------------------------------------
 # Part 21 parser
 # --------------------------------------------------------------------------
 
-_ENTITY = re.compile(r"#(\d+)\s*=\s*((?:[^;']|'(?:[^']|'')*')*);", re.S)
-_TOKEN = re.compile(r"\s*(?:(?P<str>'(?:[^']|'')*')|(?P<ref>#\d+)|(?P<enum>\.[A-Z_0-9]+\.)|"
-                    r"(?P<num>[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)|(?P<id>[A-Z_][A-Z_0-9]*)|"
-                    r"(?P<p>[(),$*]))")
+_ENTITY = re.compile(r"#(\d+)\s*=\s*([^;']*(?:'[^']*'[^;']*)*);")
+_TOKEN = re.compile(r"'(?:[^']|'')*'|[(),]|[^\s(),']+")
 _POINT = re.compile(r"^\s*CARTESIAN_POINT\s*\(\s*'(?:[^']|'')*'\s*,\s*\(([^)]*)\)\s*\)\s*$", re.S)
 
 
@@ -63,63 +60,45 @@ class Typed:
 
 
 def _parse(text):
-    toks = []
-    pos = 0
-    n = len(text)
-    while pos < n:
-        m = _TOKEN.match(text, pos)
-        if m is None:
-            if text[pos:].strip() == "":
-                break
-            raise ValueError(f"STEP syntax near: {text[pos:pos + 40]!r}")
-        pos = m.end()
-        k = m.lastgroup
-        v = m.group(k)
-        toks.append((k, v))
-    i = 0
-
-    def value():
-        nonlocal i
-        k, v = toks[i]
-        i += 1
-        if k == "p":
-            if v == "(":
-                out = []
-                if toks[i] == ("p", ")"):
-                    i += 1
-                    return out
-                while True:
-                    out.append(value())
-                    k2, v2 = toks[i]
-                    i += 1
-                    if v2 == ")":
-                        return out
-            if v in "$*":
-                return None
-            raise ValueError("unexpected " + v)
-        if k == "ref":
-            return Ref(int(v[1:]))
-        if k == "num":
-            return float(v)
-        if k == "str":
-            return v[1:-1].replace("''", "'")
-        if k == "enum":
-            return Enum(v[1:-1])
-        if k == "id":
-            if i < len(toks) and toks[i] == ("p", "("):
-                args = value()
-                return Typed(v, args)
-            return Typed(v, [])
-        raise ValueError(v)
-
-    if toks and toks[0] == ("p", "("):          # complex entity: (A(..) B(..) ...)
-        i = 1
-        parts = {}
-        while toks[i] != ("p", ")"):
-            t = value()
-            parts[t.name] = t.args
-        return parts
-    return value()
+    """An entity's value: Typed, or for a complex one ((A(..) B(..) ...)) its parts by name."""
+    top = []
+    now, stack = top, []
+    name = None                             # the Typed just read, whose arguments may follow
+    for t in _TOKEN.findall(text):
+        c = t[0]
+        if c == ",":
+            name = None
+        elif c == "#":
+            now.append(Ref(t[1:]))
+        elif c == "(":
+            new = []
+            if name is not None:
+                name.args = new
+                name = None
+            else:
+                now.append(new)
+            stack.append(now)
+            now = new
+        elif c == ")":
+            name = None
+            if not stack:
+                raise ValueError(f"STEP syntax near: {text[:40]!r}")
+            now = stack.pop()
+        elif c == "'":
+            now.append(t[1:-1].replace("''", "'"))
+        elif c == "." and t[-1] == "." and len(t) > 2:
+            now.append(Enum(t[1:-1]))
+        elif t in ("$", "*"):
+            now.append(None)
+        elif c.isalpha() or c == "_":
+            name = Typed(t, [])
+            now.append(name)
+        else:
+            now.append(float(t))            # (raises ValueError on anything else)
+    if stack or len(top) != 1:
+        raise ValueError(f"STEP syntax near: {text[:40]!r}")
+    e = top[0]
+    return {t.name: t.args for t in e} if isinstance(e, list) else e
 
 
 class StepFile:
@@ -152,20 +131,28 @@ class StepFile:
         e = self[ref]
         return (e.name == name) if isinstance(e, Typed) else (name in e)
 
+    def _index(self):
+        """{type: refs of the simple entities of it}, refs of the complex ones, every ref's place in the file."""
+        if self._types is None:
+            simple, mixed = {}, []
+            for k, raw in self.raw.items():
+                name = raw[:raw.find("(")].strip()
+                if name:
+                    simple.setdefault(name, []).append(k)
+                else:
+                    mixed.append(k)
+            self._types = simple, mixed, {k: i for i, k in enumerate(self.raw)}
+        return self._types
+
     def of_type(self, *names):
-        """Refs whose (simple) entity type is one of names -- found by text,
-        parsed lazily."""
-        out = []
-        pat = re.compile(r"^\s*\(?\s*(?:[A-Z_0-9]+\s*\([^;]*?\)\s*)*?(" + "|".join(names) + r")\s*\(")
-        for k, raw in self.raw.items():
-            head = raw.lstrip()[:60]
-            if any(head.startswith(nm) for nm in names) or (head.startswith("(") and any(nm in raw for nm in names)):
-                e = self[k]
-                if isinstance(e, Typed) and e.name in names:
-                    out.append(k)
-                elif isinstance(e, dict) and any(nm in e for nm in names):
-                    out.append(k)
-        return out
+        """Refs whose entity type is one of names (or which hold a part of one), in the file's order."""
+        simple, mixed, place = self._index()
+        out = [k for nm in dict.fromkeys(names) for k in simple.get(nm, ())]
+        for k in mixed:
+            raw = self.raw[k]
+            if any(nm in raw for nm in names) and any(nm in self[k] for nm in names):
+                out.append(k)
+        return sorted(out, key=place.__getitem__)
 
     def point(self, ref):
         raw = self.raw[int(ref)]
@@ -242,7 +229,7 @@ def placement(sf, ref, f=1.0):
         x = np.array([1.0, 0, 0]) if abs(z[0]) < 0.9 else np.array([0, 1.0, 0])
     x = x - (x @ z) * z
     x /= np.linalg.norm(x)
-    y = np.cross(z, x)
+    y = np.array([z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]])
     return o, x, y, z
 
 
@@ -259,17 +246,27 @@ def placement_matrix(sf, ref, f=1.0):
 
 def bspline_spans(Pw, U, p):
     """[(span, t0, t1)] Bezier spans of a B-spline with any knot vector
-    (clamped or not): each span's CVs are blossoms of its polynomial piece."""
-    Pw = [np.asarray(x, float) for x in Pw]
-    n = len(Pw) - 1
-    out = []
-    for k in range(p, n + 1):
-        a, b = U[k], U[k + 1]
-        if b - a <= 1e-14 * max(1.0, abs(b)):
-            continue
-        cv = [_deboor(Pw, U, p, k, [a] * (p - i) + [b] * i) for i in range(p + 1)]
-        out.append((np.array(cv), float(a), float(b)))
-    return out
+    (clamped or not): each span's CVs are blossoms of its polynomial piece
+    (natext.deboor's steps, for all spans and all their CVs at once)."""
+    P = np.array([np.asarray(x, float) for x in Pw])
+    n = len(P) - 1
+    ks = [k for k in range(p, n + 1) if not U[k + 1] - U[k] <= 1e-14 * max(1.0, abs(U[k + 1]))]
+    if not ks:
+        return []
+    U = np.asarray(U, float)
+    K = np.array(ks)
+    i = np.arange(p + 1)
+    d = np.repeat(P[K[:, None] - p + i][:, None], p + 1, axis=1)       # (span, CV, de Boor point, ...)
+    for r in range(1, p + 1):
+        # the r-th argument of a span's i-th blossom: its start p - i times, then its end
+        t = np.where(r - 1 < p - i, U[K][:, None], U[K + 1][:, None])
+        for j in range(p, r - 1, -1):
+            q = K - p + j
+            den = (U[q + p + 1 - r] - U[q])[:, None]
+            a = np.where(den != 0, (t - U[q][:, None]) / np.where(den != 0, den, 1.0), 0.0)
+            a = a.reshape(a.shape + (1,) * (P.ndim - 1))
+            d[:, :, j] = (1.0 - a) * d[:, :, j - 1] + a * d[:, :, j]
+    return [(d[m, :, p].copy(), float(U[k]), float(U[k + 1])) for m, k in enumerate(ks)]
 
 
 def arc_spans(o, x, y, r1, r2, a0, a1):
@@ -308,16 +305,18 @@ def sub_spans(spans, ta, tb):
     return out
 
 
+_T9, _T17 = np.linspace(0, 1, 9), np.linspace(0, 1, 17)
+
+
 def closest_param(spans, P):
-    best = None
-    for s, t0, t1 in spans:
-        ts = np.linspace(0, 1, 17)
-        Q = curvejoin.eval_span(s, ts)
-        d = np.linalg.norm(Q - P, axis=1)
-        k = int(np.argmin(d))
-        if best is None or d[k] < best[0]:
-            best = (d[k], s, t0, t1, ts[k])
-    _, s, t0, t1, t = best
+    if len({len(s) for s, _, _ in spans}) == 1:             # all spans at once
+        H = curvejoin._bernstein(len(spans[0][0]) - 1, _T17.tobytes()) @ np.array([s for s, _, _ in spans])
+        Q = H[..., :3] / H[..., 3:]
+    else:
+        Q = np.array([curvejoin.eval_span(s, _T17) for s, _, _ in spans])
+    k, j = divmod(int(np.argmin(np.linalg.norm(Q - P, axis=2))), len(_T17))
+    s, t0, t1 = spans[k]
+    t = _T17[j]
     for _ in range(30):
         C, dC = curvetrim.eval_d(s, t)
         h = 1e-6
@@ -351,7 +350,7 @@ def spans_to_kernel(ext, spans):
     U = [0.0] * (q + 1) + [float(k) for k in range(1, n) for _ in range(q)] + [float(n)] * (q + 1)
     U = [u / n for u in U]
     rational = np.abs(W - W[0]).max() > 1e-12 or abs(W[0] - 1) > 1e-12
-    return ext.curve_from_cvs(q, [tuple(map(float, p)) for p in P], U, [float(w) for w in W] if rational else None)
+    return ext.curve_from_cvs(q, list(map(tuple, P.tolist())), U, W.tolist() if rational else None)
 
 
 # --------------------------------------------------------------------------
@@ -896,16 +895,11 @@ class Importer:
         """prof rows (radial*w, axial*w, w) revolved about z from th0 to th1."""
         cs = arc_spans(np.zeros(3), np.array([1.0, 0, 0]), np.array([0, 1.0, 0]), 1.0, 1.0, th0, th1)
         crow, Uu = self._spans_rows(cs, cart3=True)
-        G = np.zeros((len(crow), len(prof), 4))
-        for i, c in enumerate(crow):
-            wc = c[3]
-            cx, cy = c[0] / wc, c[1] / wc
-            for j, pr in enumerate(prof):
-                wp = pr[2]
-                r, h = pr[0] / wp, pr[1] / wp
-                P = o + h * z + r * (cx * x + cy * y)
-                w = wc * wp
-                G[i, j] = [*(P * w), w]
+        c = crow[:, None, :3] / crow[:, None, 3:]                          # (across, 1, xyz)
+        rh = (prof[:, :2] / prof[:, 2:])[None]                             # (1, along, radius and height)
+        w = crow[:, None, 3:] * prof[None, :, 2:]
+        P = o + rh[..., 1:] * z + rh[..., :1] * (c[..., :1] * x + c[..., 1:2] * y)
+        G = np.concatenate([P * w, w], axis=2)
         return 2, dv, G, Uu, Uv
 
     def _revolve_3d(self, spans, o, x, y, z, th0, th1):
@@ -945,9 +939,8 @@ class Importer:
             a, b = Uu[0], Uu[-1]
             Uu = [a + b - u for u in reversed(Uu)]
         norm = lambda K: [(k - K[0]) / (K[-1] - K[0]) for k in K]
-        nu, nv = G.shape[:2]
         w = G[..., 3]
-        pts = [tuple(map(float, G[i, j, :3] / w[i, j])) for i in range(nu) for j in range(nv)]
+        pts = list(map(tuple, (G[..., :3] / w[..., None]).reshape(-1, 3).tolist()))
         rational = np.abs(w - 1.0).max() > 1e-12
         return self.ext.surface_from_cvs(int(du), int(dv), pts, norm(Uu), norm(Uv),
                                          [float(v) for v in w.reshape(-1)] if rational else None)
@@ -961,7 +954,7 @@ class Importer:
             if whole is not None:
                 return whole
             raise ValueError("face without edge loops")
-        pts = np.vstack([curvejoin.eval_span(s, np.linspace(0, 1, 9)) for _, L in loops for e in L for s in e])
+        pts = np.vstack([curvejoin.eval_span(s, _T9) for _, L in loops for e in L for s in e])
         seam_pts = None
         if seams:
             seam_pts = np.vstack([curvejoin.eval_span(s, [0.5]) for ec in seams for s in self.edge_spans(ec)])
@@ -1354,7 +1347,7 @@ def read_step(path, scale=1.0, stitch=True, progress=None, curves=True):
     report = {"bodies": 0, "faces": 0, "failed": 0, "solids": 0, "reasons": {}, "curves": 0, "wires": []}
     cache = {}
     total = sum(len(body_faces(sf, b)[0]) for b, _, _, _ in bodies)
-    done = 0
+    done, told = 0, -1
     for body, name, M, ctx in bodies:
         Lf, Af = length_factor(sf, ctx) if ctx is not None else (0.001, 1.0)
         f = Lf * scale                                   # file units -> Blender units
@@ -1370,7 +1363,8 @@ def read_step(path, scale=1.0, stitch=True, progress=None, curves=True):
             brep, nok, nfail = None, 0, 0
             for fr in faces:
                 done += 1
-                if progress:
+                if progress and 100 * done // total != told:       # (once per percent)
+                    told = 100 * done // total
                     progress(done, total)
                 try:
                     fb = imp.face(fr)
