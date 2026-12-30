@@ -2442,7 +2442,7 @@ class NPROTO_OT_offset(ValueDrag, AskValue, bpy.types.Operator):
         try:
             for o in [o for o in context.selected_objects if store.is_nurbs(o)]:
                 made.append(_make_result(context, o.name + "_offset", "offset", [(o, "U0")],
-                                         {"distance": self.distance}, geom.world_matrix(o)))
+                                         {"distance": self.distance, "by_normal": True}, geom.world_matrix(o)))
         except Exception as exc:
             self.report({'ERROR'}, f"Offset failed: {exc}")
             return {'CANCELLED'}
@@ -2540,7 +2540,7 @@ class NPROTO_OT_thicken(ValueDrag, AskValue, bpy.types.Operator):
         for o in [o for o in context.selected_objects if store.is_nurbs(o)]:
             try:
                 made.append(_make_result(context, o.name + "_thick", "thicken", [(o, "SURF")],
-                                         {"distance": self.distance, "symmetric": self.symmetric},
+                                         {"distance": self.distance, "symmetric": self.symmetric, "by_normal": True},
                                          geom.world_matrix(o)))
             except Exception as exc:
                 self.report({'ERROR'}, f"Thicken {o.name} failed: {exc}")
