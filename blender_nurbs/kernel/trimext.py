@@ -20,9 +20,9 @@ Kernel and numpy only: used by extend.py in Blender, testable without it.
 import numpy as np
 
 try:
-    from .natext import deboor, end_curve, extend_u_end, flip, span
+    from .natext import deboor, end_curve, extend_u_end, flip, linear_end, span
 except ImportError:          # the worker imports the kernel folder's modules top-level
-    from natext import deboor, end_curve, extend_u_end, flip, span
+    from natext import deboor, end_curve, extend_u_end, flip, linear_end, span
 
 EDGES = ("U0", "U1", "V0", "V1")
 FIT_REL = 1e-4          # UV trim curves within this share of the surface size of their edges
@@ -149,9 +149,10 @@ def _grid(d):
             list(map(float, d["knots_u"])), list(map(float, d["knots_v"])), int(d["degree_u"]), int(d["degree_v"]))
 
 
-def extended_surface(surf, iso, distance):
+def extended_surface(surf, iso, distance, kind="NATURAL"):
     """surf extended at iso by distance, knots NOT normalised: the old part
-    keeps its parameters (a trim in UV stays where it was)."""
+    keeps its parameters (a trim in UV stays where it was). kind: NATURAL
+    (the same polynomial) or LINEAR (straight on, G1)."""
     _, ext = _k()
     G, Uu, Uv, du, dv = _grid(ext.surface_cvs(surf))
     if iso in ("V0", "V1"):
@@ -160,10 +161,10 @@ def extended_surface(surf, iso, distance):
     far = Uu[-1]
     if start:
         G, Uu = flip(G, Uu)
-    G, Uu = extend_u_end(G, Uu, du, Uv, dv, distance)
+    G, Uu = extend_u_end(G, Uu, du, Uv, dv, distance, kind=kind)
     if start:
         G, Uu = flip(G, Uu)
-        Uu = [x + far - Uu[-1] for x in Uu]       # flipping back shifts them: the far end stays put
+        Uu = [far + (x - Uu[-1]) for x in Uu]     # flipping back shifts them: the far end stays put, exactly
     if iso in ("V0", "V1"):
         G, Uu, Uv, du, dv = G.transpose(1, 0, 2).copy(), Uv, Uu, dv, du
     w = G[..., 3]
@@ -203,6 +204,44 @@ def extended_surface_to(surf, iso, value):
     return ext.surface_from_cvs(du, dv, pts, Uu, Uv, [float(x) for x in w.reshape(-1)] if rational else None)
 
 
+def extension_patch(surf, iso, distance, kind="NATURAL", along=None):
+    """Only what extended_surface adds at iso: an untrimmed surface from the
+    old boundary to the new one (along: the range (lo, hi) of the boundary it
+    spans, None: all of it), running the same way as surf in u and v. A LINEAR
+    one is ruled: degree 1 across."""
+    if distance <= 0:
+        raise ValueError("the extension needs a distance above 0")
+    _, ext = _k()
+    if kind == "LINEAR":
+        G, Uu, Uv, du, dv = _grid(ext.surface_cvs(surf))
+        if iso in ("V0", "V1"):
+            G, Uu, Uv, du, dv = G.transpose(1, 0, 2).copy(), Uv, Uu, dv, du
+        start = iso in ("U0", "V0")
+        if start:
+            G, Uu = flip(G, Uu)
+        A, N, _, _ = linear_end(G, Uu, du, Uv, dv, distance)
+        G, Uu, du = np.array([N, A] if start else [A, N]), [0.0, 0.0, 1.0, 1.0], 1
+    else:
+        G, Uu, Uv, du, dv = _grid(ext.surface_cvs(extended_surface(surf, iso, distance)))
+        if iso in ("V0", "V1"):
+            G, Uu, Uv, du, dv = G.transpose(1, 0, 2).copy(), Uv, Uu, dv, du
+        old = _boundary_value(surf, iso)
+        lo, hi = (Uu[0], old) if iso in ("U0", "V0") else (old, Uu[-1])
+        cols = [_cut(list(G[:, j]), Uu, du, lo, hi) for j in range(G.shape[1])]
+        G, Uu = np.array([c[0] for c in cols]).transpose(1, 0, 2), cols[0][1]
+    if along is not None:
+        lo, hi = max(min(along), Uv[0]), min(max(along), Uv[-1])
+        rows = [_cut(list(R), Uv, dv, lo, hi) for R in G]
+        G, Uv = np.array([r[0] for r in rows]), rows[0][1]
+    if iso in ("V0", "V1"):
+        G, Uu, Uv, du, dv = G.transpose(1, 0, 2).copy(), Uv, Uu, dv, du
+    w = G[..., 3]
+    pts = [tuple(map(float, q[:3] / q[3])) for q in G.reshape(-1, 4)]
+    rational = np.abs(w - 1.0).max() > 1e-12
+    unit = lambda K: [(float(x) - K[0]) / (K[-1] - K[0]) for x in K]
+    return ext.surface_from_cvs(du, dv, pts, unit(Uu), unit(Uv), [float(x) for x in w.reshape(-1)] if rational else None)
+
+
 def _iso_cvs(surf, fixed_u, value):
     """(homogeneous CVs, knots, degree) of the iso curve of surf at u = value
     (fixed_u) or v = value: exact."""
@@ -224,7 +263,9 @@ def _cut(Q, U, p, lo, hi):
     if lo > U[0] + 1e-12:
         far = U[-1]
         Qf, Uf = flip(np.array(Q), U)
-        Qf, Uf = end_curve(list(Qf), Uf, p, U[0] + U[-1] - lo)
+        t = U[0] + U[-1] - lo
+        near = min(Uf, key=lambda x: abs(x - t))       # on a knot but for rounding: no sliver span
+        Qf, Uf = end_curve(list(Qf), Uf, p, near if abs(near - t) <= 1e-12 * (U[-1] - U[0]) else t)
         Q, U = flip(np.array(Qf), Uf)
         U = [x + far - U[-1] for x in U]
     return list(Q), list(U)
@@ -352,10 +393,11 @@ def run_range(brep, iso, at, tol=None):
 # extend / shrink
 # --------------------------------------------------------------------------
 
-def extend_trimmed(brep, iso, at, distance, to=None):
+def extend_trimmed(brep, iso, at, distance, to=None, kind="NATURAL"):
     """A new Brep: the one-face trimmed brep extended (distance > 0) or cut
     back (< 0) at the run of boundary edges on iso around along = at. to:
-    grow until that boundary sits at this parameter instead (distance unused)."""
+    grow until that boundary sits at this parameter instead (distance unused).
+    kind: NATURAL or LINEAR (extending by a distance only)."""
     if brep.face_count() != 1:
         raise RuntimeError("only single surfaces can be extended (Unjoin first)")
     if to is not None:
@@ -363,11 +405,11 @@ def extend_trimmed(brep, iso, at, distance, to=None):
     if abs(distance) <= 1e-12:
         return brep.copy()
     if distance > 0:
-        return _grow(brep, iso, at, distance)
+        return _grow(brep, iso, at, distance, kind=kind)
     return _shrink(brep, iso, at, distance)
 
 
-def _grow(brep, iso, at, distance, to=None):
+def _grow(brep, iso, at, distance, to=None, kind="NATURAL"):
     sm, ext = _k()
     face = brep.faces()[0]
     surf = face.surface()
@@ -384,7 +426,7 @@ def _grow(brep, iso, at, distance, to=None):
     area0 = face.area(1e-6)
 
     def attempt(tight):
-        big = extended_surface(surf, iso, distance) if to is None else extended_surface_to(surf, iso, to)
+        big = extended_surface(surf, iso, distance, kind) if to is None else extended_surface_to(surf, iso, to)
         c_new = _boundary_value(big, iso)
         n = len(outer)
         start = (idx[-1] + 1) % n        # the loop from just after the run back round to it
