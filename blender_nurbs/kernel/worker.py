@@ -8089,6 +8089,71 @@ def _follow_rims(job, b, edges, took, size):
     return list(dict.fromkeys(took))
 
 
+def _rim_fillet_merged(b, sel, r):
+    """_rim_fillet after the tangent seams that meet the rim's vertices are
+    removed where their faces are pieces of one surface (an exact merge: the
+    shape stays). A joined Loft Rails body has its band split wherever a wall
+    seam meets it, so at every joint of the rim between band and walls two
+    tangent seams cross at once: no one face runs along the rim, and the
+    kernel fails from a radius of about 0.02 (SM_ERR 1001) and kinks its
+    corners by up to 13 deg where it gets through (Test_fillet_ClassA-
+    ProtoNurbs.blend, 0.8 m wide). Merged, the band is one face round the
+    body and the ball rolls round it. (None, None) when no seam can go or it
+    is still no such rim, else as _rim_fillet."""
+    np = _np()
+    import mergefaces
+    lo, hi = (np.array(v, float) for v in b.bounding_box())
+    size = float(np.linalg.norm(hi - lo)) or 1.0
+    verts = []
+    for e in sel:
+        t0, t1 = e.parameter_range()
+        verts += [np.array(e.point_at(t0), float), np.array(e.point_at(t1), float)]
+    verts = np.array(verts)
+    seams = []
+    for e in b.edges():
+        if any(e == x for x in sel) or len(e.faces()) != 2:
+            continue
+        t0, t1 = e.parameter_range()
+        if min(float(np.linalg.norm(verts - np.array(e.point_at(t), float), axis=1).min())
+               for t in (t0, t1)) > 1e-5 * size or _edge_max_bend(e) >= TANGENT_DEG:
+            continue
+        m = _edge_mid(e)
+        if m is not None:
+            seams.append([float(c) for c in m])
+    if not seams:
+        return None, None
+    try:
+        merged, _ = mergefaces.merge(sm, b.copy(), picked=seams, vertices=False)
+        if merged is not None:
+            try:                                     # (rimfillet copies edges by their CVs: no lines)
+                for e in merged.edges():
+                    ext.curve_cvs(e.curve())
+            except ValueError:
+                merged = sm.turn_to_nurbs(merged)
+    except Exception:
+        return None, None
+    if merged is None:
+        return None, None
+    # the rim on the merged body: the edges that lie along the picked ones
+    # (a fixed number of points per edge, distances point by point)
+    segs = []
+    for e in sel:
+        P = np.array(_edge_poly(e, 200), float)
+        segs.append((P[:-1], P[1:] - P[:-1]))
+
+    def off(p):
+        best = np.inf
+        for A, D in segs:
+            t = np.clip(np.einsum("ij,ij->i", p - A, D) / np.maximum(np.einsum("ij,ij->i", D, D), 1e-300), 0.0, 1.0)
+            best = min(best, float(np.linalg.norm(A + D * t[:, None] - p, axis=1).min()))
+        return best
+    chain = [e for e in merged.edges()
+             if len(e.faces()) == 2 and all(off(np.array(p, float)) <= 1e-4 * size for p in _edge_poly(e, 7)[1:-1])]
+    if len(chain) < 2:
+        return None, None
+    return _rim_fillet(merged, chain, r)
+
+
 def _edge_fillet_job(job):
     np = _np()
     b = world_brep(job, "target")
@@ -8217,6 +8282,8 @@ def _edge_fillet_job(job):
         if x is not None:
             return _edge_fillet_out(job, b_ring, x, len(sel), exact=True)
         x, no_fit = _rim_fillet(b, sel, r0)       # a whole rim across tangent seams (a cut SubD body)
+        if x is None and no_fit is None:          # ... seams on both sides (a joined Loft Rails band)
+            x, no_fit = _rim_fillet_merged(b, sel, r0)
         if x is not None:
             return _edge_fillet_out(job, b_ring, x, len(sel), exact=True)
     first = None
@@ -8984,48 +9051,282 @@ def _from_origin(r, c):
     return sm.translate(r, c) if r is not None and max(abs(v) for v in c) > 0.0 else r
 
 
+def _sheet_space(job):
+    """(b, k, mirrored) for a job that goes along the target's normals: the
+    target where its world size is k times its own. A placement that scales
+    every axis alike (mirrored or not) leaves b in the object's own space:
+    moving it there and back is wasted, and a mirrored B-rep has its normals
+    turned over (the wall went to the other side than the preview showed) and
+    a procedural offset surface refitted (1 mm off on a 1.8 m part). Else b is
+    in world space, k = None."""
+    x = job.get("xforms", {}).get("target")
+    if x is None:
+        return load(job["breps"]["target"]), 1.0, False
+    a = [abs(float(v)) for v in x["scale"]]
+    mirrored = x["scale"][0] * x["scale"][1] * x["scale"][2] < 0
+    if max(a) - min(a) <= 1e-6 * max(a):
+        return load(job["breps"]["target"]), sum(a) / 3.0, mirrored
+    return world_brep(job, "target"), None, mirrored
+
+
+def _is_solid(b):
+    try:
+        return bool(b.is_manifold_solid())
+    except Exception:
+        return False
+
+
+def _along_normals(job, d, k, mirrored, solid):
+    """The kernel's distance for the world distance d along the normals
+    Blender shows. by_normal missing: made before mirrored sheets were put
+    right, a rebuild keeps the side it had."""
+    if solid or not mirrored:
+        return d / (k or 1.0)
+    if k is None:
+        return -d if job.get("by_normal") else d
+    return (d if job.get("by_normal") else -d) / k
+
+
+def _to_world_point(p, x):
+    np = _np()
+    p = np.array(p, float)
+    if is_identity(x):
+        return p
+    p = p * np.array(x["scale"], float)
+    ax, a = np.array(x["axis"], float), np.radians(float(x["angle"]))
+    ax = ax / (np.linalg.norm(ax) or 1.0)
+    return (p * np.cos(a) + np.cross(ax, p) * np.sin(a) + ax * (ax @ p) * (1.0 - np.cos(a))
+            + np.array(x["loc"], float))
+
+
+def _smooth_sheet(b):
+    """Does every edge between two faces of b run on tangentially (or is b one
+    face)? Its offset then needs no extending to close its corners."""
+    np = _np()
+    sin_t = np.sin(np.radians(SHELL_TANGENT_DEG))
+    for e in b.edges():
+        fs = list(e.faces())
+        if len(fs) < 2 or (len(fs) == 2 and fs[0] == fs[1]):
+            continue
+        if len(fs) > 2:
+            return False
+        t0, t1 = e.parameter_range()
+        for s in (0.02, 0.25, 0.5, 0.75, 0.98):
+            p = e.point_at(t0 + s * (t1 - t0))
+            nA, nB = _face_normal(fs[0], p), _face_normal(fs[1], p)
+            if float(np.linalg.norm(np.cross(nA, nB))) >= sin_t or float(nA @ nB) <= 0:
+                return False
+    return True
+
+
+def _tightest(b, side):
+    """(radius, point): the tightest radius of the faces of b that bend
+    towards the side their normals point to (side > 0) or the other one;
+    (inf, None) if none does. An offset to that side folds over past it."""
+    np = _np()
+    lo, hi = (np.array(v, float) for v in b.bounding_box())
+    size = float(np.linalg.norm(hi - lo)) or 1.0
+    faces = [F for F in b.faces() if not F.surface().is_planar()]
+    n = 33 if len(faces) <= 4 else 17 if len(faces) <= 20 else 9
+    best = (0.0, None)
+    for F in faces:
+        srf = F.surface()
+        dom = [tuple(map(float, srf.u_domain())), tuple(map(float, srf.v_domain()))]
+        try:
+            cv = ext.surface_cvs(srf)
+            K = [cv["knots_u"], cv["knots_v"]]
+        except Exception:                    # an offset surface: no knots of its own
+            K = [[], []]
+        spans, h = [], []
+        for (a, z), ks in zip(dom, K):
+            spans.append(np.array([a] + sorted({float(x) for x in ks if a < float(x) < z}) + [z]))
+            h.append(1e-5 * (z - a))
+
+        def bend(u, v):
+            """(curvature towards side, point) at (u, v), the differences
+            taken inside its knot span (across a crease they mean nothing)."""
+            uv = []
+            for x, br, g in zip((u, v), spans, h):
+                i = min(max(int(np.searchsorted(br, x, side="right")) - 1, 0), len(br) - 2)
+                g = min(g, 0.2 * (br[i + 1] - br[i]))
+                uv.append((min(max(x, br[i] + 1.5 * g), br[i + 1] - 1.5 * g), g))
+            (u, gu), (v, gv) = uv
+
+            def at(u, v):
+                D = np.array(srf.derivatives(float(u), float(v)), float)
+                m = np.cross(D[1], D[2])
+                ln = float(np.linalg.norm(m))
+                if ln <= 1e-9 * np.linalg.norm(D[1]) * np.linalg.norm(D[2]) or ln <= 1e-14 * size * size:
+                    raise ZeroDivisionError              # a pole
+                return D, m / ln
+            try:
+                D, m = at(u, v)
+                nu = (at(u + gu, v)[1] - at(u - gu, v)[1]) / (2.0 * gu)
+                nv = (at(u, v + gv)[1] - at(u, v - gv)[1]) / (2.0 * gv)
+                I = np.array([[D[1] @ D[1], D[1] @ D[2]], [D[1] @ D[2], D[2] @ D[2]]])
+                II = -np.array([[D[1] @ nu, D[1] @ nv], [D[2] @ nu, D[2] @ nv]])
+                k = np.linalg.eigvals(np.linalg.solve(I, II)).real * sg
+            except Exception:
+                return 0.0, None
+            return float(k.max()), D[0]
+
+        try:
+            um, vm = (0.5 * (a + z) for a, z in dom)
+            sg = 1.0 if float(np.dot(srf.normal(um, vm), F.outward_normal_at_uv(um, vm))) > 0 else -1.0
+        except Exception:
+            sg = 1.0
+        sg *= 1.0 if side > 0 else -1.0
+        got = []
+        axes = []
+        for (a, z), br in zip(dom, spans):       # the ends, the spans' ends and an even spread
+            br = br if len(br) <= n else br[::len(br) // n + 1]
+            g = 2e-5 * (z - a)
+            axes.append(np.unique(np.clip(np.concatenate([np.linspace(a, z, n), br - g, br + g]), a, z)))
+        for u in axes[0]:
+            for v in axes[1]:
+                k, p = bend(u, v)
+                if k > 0.0:
+                    got.append((k, u, v, p))
+        for e in F.edges():                      # a trim can cut close past the grid's points
+            t0, t1 = e.parameter_range()
+            for t in np.linspace(t0, t1, n):
+                try:
+                    _, uvs, _ = sm.surface_closest_point(srf, tuple(map(float, e.point_at(float(t)))))
+                    u, v = _uvxy(uvs[0])
+                except Exception:
+                    continue
+                k, p = bend(u, v)
+                if k > 0.0:
+                    got.append((k, u, v, p))
+        got.sort(key=lambda g: -g[0])
+        on = lambda p: F.closest_point(tuple(map(float, p)))[1] <= 1e-6 * size
+        for k, u, v, p in got:
+            if k <= best[0]:
+                break
+            if not on(p):
+                continue                         # trimmed away
+            du, dv = ((z - a) / (n - 1) for a, z in dom)
+            for _ in range(3):                   # closer in round the worst one
+                for uu in np.clip(np.linspace(u - du, u + du, 7), *dom[0]):
+                    for vv in np.clip(np.linspace(v - dv, v + dv, 7), *dom[1]):
+                        k2, p2 = bend(uu, vv)
+                        if k2 > k and on(p2):
+                            k, u, v, p = k2, uu, vv, p2
+                du, dv = du / 3.0, dv / 3.0
+            best = (k, p)
+            break
+    return (1.0 / best[0], best[1]) if best[0] > 1e-9 / size else (float("inf"), None)
+
+
+def _too_tight(job, b, k, sides):
+    """Why b's offsets by the kernel's distances `sides` can't be made: the
+    first past the tightest radius on its side ("" if none is). Lengths and
+    points are written {len:..} and {at:..}; Blender's side puts them in the
+    scene's units (jobs._in_units)."""
+    for d in sides:
+        r, p = _tightest(b, d)
+        if abs(d) >= 0.999 * r:
+            f = k or 1.0
+            q = _to_world_point(p, job.get("xforms", {}).get("target")) if k is not None else p
+            return (f"too thick for this side: the surface's tightest radius there is {{len:{r * f:.9g}}}, at "
+                    f"{{at:{q[0]:.9g},{q[1]:.9g},{q[2]:.9g}}}, and it would go {{len:{abs(d) * f:.9g}}} that way "
+                    "and fold over. Stay below that radius, or go to the other side")
+    return ""
+
+
+def _within(b, r, t):
+    """No point of r farther than t from the sheet b (300 of its mesh's
+    points)? An offset that ran wild goes much farther."""
+    np = _np()
+    lo, hi = (np.array(v, float) for v in b.bounding_box())
+    size = float(np.linalg.norm(hi - lo)) or 1.0
+    V = np.asarray(mesh_arrays(sm, r)[0]["points"], float).reshape(-1, 3)
+    far = np.linalg.norm(np.maximum(np.maximum(lo - V, V - hi), 0.0), axis=1)      # off the sheet's box
+    V = np.concatenate([V[::max(1, len(V) // 300)], V[np.argsort(-far)[:8]]])
+    F = list(b.faces())
+    return all(min(f.closest_point(tuple(map(float, p)))[1] for f in F) <= 1.01 * t + 1e-5 * size for p in V)
+
+
+def _sheet_offset(b, d, smooth):
+    """b offset by d. A smooth sheet's isn't extended past its edges (an
+    extended free-form surface can swing far out and drag the face along)."""
+    if smooth:
+        try:
+            r = sm.offset_brep(b.copy(), d, extended_offset=False, self_intersection=True)
+            if r is not None and r.face_count():
+                return r
+        except Exception:
+            pass
+    return sm.offset_brep(b, d, extended_offset=True, self_intersection=True)
+
+
 def job_offset(job):
     """Offset every face of a (joined) sheet or solid by `distance` along its
-    normals; corners between faces extended until they meet. World space in,
-    local space of the target out (the distance is a world distance)."""
-    b = world_brep(job, "target")
+    normals; corners between faces extended until they meet. Local space of
+    the target out (the distance is a world distance)."""
+    b, k, mirrored = _sheet_space(job)
     d = float(job["distance"])
     if abs(d) <= 0:
         raise RuntimeError("the distance is zero")
+    solid = _is_solid(b)
+    d = _along_normals(job, d, k, mirrored, solid)
     c = _to_origin(b)
-    r = _from_origin(sm.offset_brep(b, d, extended_offset=True, self_intersection=True), c)
+    why = "no offset (the distance may be bigger than a concave radius)"
+    try:
+        r = _sheet_offset(b, d, not solid and _smooth_sheet(b))
+    except Exception as exc:
+        r, why = None, str(exc)
     if r is None or r.face_count() == 0:
-        raise RuntimeError("no offset (the distance may be bigger than a concave radius)")
-    save(to_local(r, job.get("xforms", {}).get("target")), job["out"]["result"])
+        raise RuntimeError(why)
+    r = _from_origin(r, c)
+    save(r if k is not None else to_local(r, job["xforms"]["target"]), job["out"]["result"])
     return {"faces": r.face_count()}
 
 
 def job_thicken(job):
     """A closed solid from a (joined) sheet: the sheet, its offset by
-    `distance` and the side walls between them. symmetric: half each way."""
-    b = world_brep(job, "target")
+    `distance` and the side walls between them. symmetric: half each way.
+    Refused where a smooth sheet bends tighter than the wall is thick: the
+    kernel gives a folded solid, an open one, an error or never returns."""
+    b, k, mirrored = _sheet_space(job)
     d = float(job["distance"])
     if abs(d) <= 0:
         raise RuntimeError("the thickness is zero")
-    try:
-        solid = bool(b.is_manifold_solid())
-    except Exception:
-        solid = False
-    if solid:
+    if _is_solid(b):
         raise RuntimeError("this is already a closed solid -- Thicken works on open surfaces (use Offset)")
+    d = _along_normals(job, d, k, mirrored, False)
+    sides = (-0.5 * d, 0.5 * d) if job.get("symmetric") else (d,)
+    smooth = _smooth_sheet(b)
+    if smooth:
+        why = _too_tight(job, b, k, sides)
+        if why:
+            raise RuntimeError(why)
+    sheet = b.copy()
     c = _to_origin(b)
-    if job.get("symmetric"):
-        b = sm.offset_brep(b, -0.5 * d, extended_offset=True, self_intersection=True)
-    r = _from_origin(sm.shell_brep(b, d, extended_offset=True, self_intersection=True, create_solid=True), c)
-    if r is None or r.face_count() == 0:
-        raise RuntimeError("no solid (the thickness may be bigger than a concave radius)")
-    volume = 0.0
-    try:
-        if r.is_manifold_solid():
-            volume = abs(r.volume(REPORT_ACC))
-    except Exception:
-        pass
-    save(to_local(r, job.get("xforms", {}).get("target")), job["out"]["result"])
+    r, loose, err = None, None, None
+    for extended in ((False, True) if smooth else (True,)):      # only a crease needs its offsets extended
+        try:
+            s = _sheet_offset(b.copy(), sides[0], smooth) if job.get("symmetric") else b.copy()
+            r = sm.shell_brep(s, d, extended_offset=extended, self_intersection=True, create_solid=True)
+        except Exception as exc:
+            r, err = None, err or exc
+            continue
+        if r is None or r.face_count() == 0:
+            r = None
+            continue
+        r = _from_origin(r, c)
+        if _is_solid(r) and (not smooth or _within(sheet, r, max(abs(x) for x in sides))):
+            break
+        loose, r = r, None
+    if r is None:
+        why = "" if smooth else _too_tight(job, sheet, k, sides)
+        if why:
+            raise RuntimeError(why)
+        if loose is None or smooth:
+            raise err or RuntimeError("the kernel could not close the wall into a solid")
+        r = loose                                # a creased sheet's open result, as before
+    volume = abs(r.volume(REPORT_ACC)) * (k or 1.0) ** 3 if _is_solid(r) else 0.0
+    save(r if k is not None else to_local(r, job["xforms"]["target"]), job["out"]["result"])
     return {"faces": r.face_count(), "volume": volume}
 
 
@@ -9858,7 +10159,82 @@ def job_subd_solve(job):
     return {"faces": len(nets)}
 
 
-JOBS = {"subd_solve": job_subd_solve, "retarget": job_retarget, "edge_fillet": job_edge_fillet, "trim": job_trim, "untrim_region": job_untrim_region, "untrim_preview": job_untrim_preview, "fillet": job_fillet, "split": job_split, "join": job_join, "unjoin": job_unjoin, "boolean": job_boolean, "push_pull": job_push_pull, "rotate_face": job_rotate_face, "move_face": job_move_face, "replace_face": job_replace_face, "extrude_face": job_extrude_face,
+_STORE = [None]
+
+
+class _NeedsBlender(BaseException):
+    """Meshing came to something only Blender has. (No Exception: the meshing code gets round those in its own way,
+    and the mesh would not be the one Blender makes.)"""
+
+
+def _store():
+    """The add-on's store module, for its meshing (kernel_mesh and what that calls use no Blender): imported in a
+    package of its own with this process's kernel, beside stand-ins for bpy and mathutils that only say so when
+    something does use them."""
+    if _STORE[0] is None:
+        import importlib
+        import types
+        here = os.path.dirname(os.path.abspath(__file__))
+
+        def absent(name):
+            def __getattr__(attr):
+                if attr.startswith("__"):
+                    raise AttributeError(attr)
+                raise _NeedsBlender(f"{name}.{attr}")
+            return __getattr__
+
+        class Absent:
+            def __new__(cls, *args, **kw):
+                raise _NeedsBlender("mathutils")
+        for name in ("bpy", "mathutils"):
+            m = types.ModuleType(name)
+            m.__getattr__ = absent(name)
+            sys.modules[name] = m
+        sys.modules["mathutils"].Matrix = sys.modules["mathutils"].Vector = Absent
+        pack, kern = types.ModuleType("nproto_addon"), types.ModuleType("nproto_addon.kernel")
+        pack.__path__, kern.__path__ = [os.path.dirname(here)], [here]
+        kern.sm, kern.ext, kern.load = sm, ext, lambda: sm
+        pack.kernel = kern
+        sys.modules[pack.__name__], sys.modules[kern.__name__] = pack, kern
+        _STORE[0] = importlib.import_module("nproto_addon.store")
+    return _STORE[0]
+
+
+def job_mesh(job):
+    """What importmesh needs of a B-rep: the overlay's data as JSON (saved to job["disp"]), the display mesh and
+    what it is remembered by (arrays, saved to job["mesh"])."""
+    import contextlib
+    import io
+    np = _np()
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(said):
+            store = _store()
+            brep = load(job["brep"])
+            with open(job["disp"], "w") as f:
+                json.dump(store._display_data(brep), f)
+            with open(job["brep"]) as f:
+                rest, nums = store._shape(f.read())
+            entry = store.kernel_mesh(brep, job["settings"])
+    except _NeedsBlender as exc:
+        raise RuntimeError(f"needs Blender ({exc})")
+    if entry is None:
+        raise RuntimeError("the mesh is not all triangles")
+    pts, nrm, tris, loop_n, took = entry
+    arrays = {"nums": nums, "pts": pts, "nrm": nrm, "tris": tris}
+    if loop_n is not None:
+        arrays["loop_n"] = loop_n
+    np.savez(job["mesh"], **arrays)
+    return {"took": took, "rest": rest.hex(), "said": said.getvalue()}
+
+
+def job_measure(job):
+    """What a body measures (measurebg)."""
+    from massprops import measures
+    return measures(load(job["brep"]), 1e-6)
+
+
+JOBS = {"mesh": job_mesh, "measure": job_measure, "subd_solve": job_subd_solve, "retarget": job_retarget, "edge_fillet": job_edge_fillet, "trim": job_trim, "untrim_region": job_untrim_region, "untrim_preview": job_untrim_preview, "fillet": job_fillet, "split": job_split, "join": job_join, "unjoin": job_unjoin, "boolean": job_boolean, "push_pull": job_push_pull, "rotate_face": job_rotate_face, "move_face": job_move_face, "replace_face": job_replace_face, "extrude_face": job_extrude_face,
         "flip": job_flip, "cap_solid": job_cap_solid, "boundary_fill": job_boundary_fill, "offset": job_offset, "thicken": job_thicken, "shell": job_shell, "remove_fillets": job_remove_fillets, "merge_faces": job_merge_faces, "remove_faces": job_remove_faces,
         "mesh_to_brep": job_mesh_to_brep, "face_cvs": job_face_cvs, "imprint": job_imprint}
 

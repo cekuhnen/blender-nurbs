@@ -11,11 +11,14 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+
+import bpy
 
 from . import geom, store
 
@@ -415,10 +418,23 @@ def _write_job(tmp, op, parts, out_keys, params):
     return jpath
 
 
+def _in_units(text):
+    """A worker's message with its {len:x} and {at:x,y,z} (Blender units,
+    world space) written in the scene's units."""
+    def put(m):
+        us = bpy.context.scene.unit_settings
+        def one(x):
+            x = round(float(x) * (us.scale_length or 1.0), 6) + 0.0      # no -0
+            return f"{x:.4g}" if us.system == 'NONE' else bpy.utils.units.to_string(us.system, 'LENGTH', x, precision=3)
+        vals = [one(x) for x in m.group(2).split(",")]
+        return vals[0] if m.group(1) == "len" else "(" + ", ".join(vals) + ")"
+    return re.sub(r"\{(len|at):([^}]*)\}", put, text)
+
+
 def _results(key, tmp, res, t0):
     """(result dict, {name: brep text}) of a finished job, remembered for the next time it is asked for."""
     if not res.get("ok"):
-        exc = JobError(res.get("error", "kernel error"))
+        exc = JobError(_in_units(res.get("error", "kernel error")))
         exc.shared = res.get("shared", False)
         raise exc
     breps = {}

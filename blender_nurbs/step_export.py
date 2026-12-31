@@ -8,7 +8,29 @@ or TOROIDAL_SURFACE, a SURFACE_OF_REVOLUTION or _LINEAR_EXTRUSION, an OFFSET_SUR
 a true cylinder in the file, its holes and bosses recognised by the reader) -- with full B-rep topology (vertices, edge curves shared by their two
 faces, oriented edges, outer / inner face bounds, face sense). Closed bodies
 become MANIFOLD_SOLID_BREPs, open ones SHELL_BASED_SURFACE_MODELs. Each object
-is one body, in world space, written in the chosen length unit.
+is one body, written in the chosen length unit.
+
+Structure: one object alone is a plain part (one PRODUCT), its geometry where
+it is in the world. Several are an assembly under a root PRODUCT named after
+the file: every object a part named after it, its geometry in its own frame
+(its origin and axes; scale, shear and mirror stay in the geometry since
+placements are rigid), placed by one NEXT_ASSEMBLY_USAGE_OCCURRENCE with a
+CONTEXT_DEPENDENT_SHAPE_REPRESENTATION carrying the rigid transform. Objects
+with the same B-rep (or curve data), scale and colour are ONE part placed
+several times. Sub-assemblies come from the collection tree, the parent tree
+or none (Structure). An empty instancing a collection places that collection's
+sub-assembly (written once, its own child collections and instances nested
+in it, the collection's instance offset taken off) wherever it instances it. Each part is reached by exactly one path from the root:
+a second, flat SHAPE_REPRESENTATION_RELATIONSHIP to the same part would make
+assembly readers (FreeCAD, SolidWorks, our importer) load it twice.
+
+Up axis Y turns the model -90 degrees about X (on the root's placements, or on
+a plain part's geometry), for programs that show Y up.
+
+Colours: STYLED_ITEMs (surface styles for bodies and faces, curve styles for
+wires) in a MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION beside
+the part's shape, in sRGB as CAD programs store them: from the materials
+(per B-rep face where faces carry their own), else the object colour.
 
 Curve objects (sketches, guide curves) go out as wireframe: each spline one
 exact B-spline curve (rational where it has weights; Bezier, poly and every
@@ -532,7 +554,9 @@ class StepExporter:
         self.unit_prefix, unit_factor = UNITS[unit]
         self.scale = scale * unit_factor
         self.analytic = analytic
+        self.curves = True                  # curve objects inside instanced collections too
         self.stats = {"bodies": 0, "faces": 0, "edges": 0, "solids": 0, "sheets": 0, "wires": 0, "curves": 0,
+                      "parts": 0, "instances": 0, "assemblies": 0, "coloured": 0, "collection_instances": 0,
                       "analytic": {"CYLINDRICAL_SURFACE": 0, "CONICAL_SURFACE": 0, "SPHERICAL_SURFACE": 0,
                                    "TOROIDAL_SURFACE": 0, "SURFACE_OF_REVOLUTION": 0,
                                    "SURFACE_OF_LINEAR_EXTRUSION": 0, "OFFSET_SURFACE": 0, "PLANE": 0, "CIRCLE": 0, "ELLIPSE": 0, "LINE": 0}}
@@ -776,13 +800,15 @@ class StepExporter:
                           f"REPRESENTATION_ITEM('') SURFACE())")
 
     # -- one body ----------------------------------------------------------
-    def body(self, obj):
-        """Write one NURBS object; returns the representation item (solid / shell model)."""
+    def body(self, obj, M=None):
+        """Write one NURBS object, its geometry taken through M (default: its
+        world matrix); returns (kind, representation item). The ADVANCED_FACE
+        ids by kernel face index are left in self.face_ids (for face colours)."""
         from .kernel import load
         from .square import _edge_curve
         ext = load().blender_ext
         brep = store.get_brep(obj)
-        M = np.array(geom.world_matrix(obj), dtype=float)
+        M = np.array(geom.world_matrix(obj) if M is None else M, dtype=float)
         A, t = M[:3, :3] * self.scale, M[:3, 3] * self.scale
         X = lambda p: A @ np.asarray(p, float) + t
         size = float(np.linalg.norm(np.ptp(np.array(brep.bounding_box(), float), axis=0))) or 1.0
@@ -912,6 +938,7 @@ class StepExporter:
             return ec
 
         faces = []
+        self.face_ids = {}
         for fi, f in enumerate(all_f):
             surf = f.surface()
             from .surfeval import Surf
@@ -993,6 +1020,7 @@ class StepExporter:
                 is_outer = {edge_key(e) for e, _ in loop} == outer_ids
                 bounds.append(self.w.add(f"{'FACE_OUTER_BOUND' if is_outer else 'FACE_BOUND'}('',{lp},{bound_sense})"))
             faces.append(self.w.add(f"ADVANCED_FACE('',({','.join(bounds)}),{srf},{sense})"))
+            self.face_ids[fi] = faces[-1]
             self.stats["faces"] += 1
         self.stats["bodies"] += 1
         name = _str(obj.name)
@@ -1050,10 +1078,11 @@ class StepExporter:
                 return trim(basis, a0, a1, at(a0), at(a1))
         return None
 
-    def curve_object(self, obj):
-        """Write the splines of a Blender curve object; returns the
-        GEOMETRIC_CURVE_SET (None when it has no usable spline)."""
-        M = np.array(geom.world_matrix(obj), dtype=float)
+    def curve_object(self, obj, M=None):
+        """Write the splines of a Blender curve object, taken through M
+        (default: its world matrix); returns the GEOMETRIC_CURVE_SET (None
+        when it has no usable spline)."""
+        M = np.array(geom.world_matrix(obj) if M is None else M, dtype=float)
         A, t = M[:3, :3] * self.scale, M[:3, 3] * self.scale
         X = lambda p: A @ np.asarray(p, float)[:3] + t
         items = []
@@ -1083,53 +1112,249 @@ class StepExporter:
         self.stats["curves"] += len(items)
         return self.w.add(f"GEOMETRIC_CURVE_SET({_str(obj.name)},({','.join(items)}))")
 
+    # -- colours -------------------------------------------------------------
+    def _colour(self, rgb):
+        key = tuple(round(float(c), 4) for c in rgb[:3])
+        hit = self._colour_cache.get(key)
+        if hit is None:
+            hit = self._colour_cache[key] = self.w.add(f"COLOUR_RGB('',{','.join(_f(c) for c in key)})")
+        return hit
+
+    def _style(self, rgb, wire=False):
+        """PRESENTATION_STYLE_ASSIGNMENT of a colour: a curve style for
+        wireframes, a surface style (both sides) for faces and bodies."""
+        key = (wire,) + tuple(round(float(c), 4) for c in rgb[:3])
+        hit = self._style_cache.get(key)
+        if hit is not None:
+            return hit
+        col = self._colour(rgb)
+        if wire:
+            font = self.w.add("DRAUGHTING_PRE_DEFINED_CURVE_FONT('continuous')")
+            st = self.w.add(f"CURVE_STYLE('',{font},POSITIVE_LENGTH_MEASURE(0.1),{col})")
+        else:
+            fac = self.w.add(f"FILL_AREA_STYLE_COLOUR('',{col})")
+            fas = self.w.add(f"FILL_AREA_STYLE('',({fac}))")
+            ssf = self.w.add(f"SURFACE_STYLE_FILL_AREA({fas})")
+            sss = self.w.add(f"SURFACE_SIDE_STYLE('',({ssf}))")
+            st = self.w.add(f"SURFACE_STYLE_USAGE(.BOTH.,{sss})")
+        hit = self._style_cache[key] = self.w.add(f"PRESENTATION_STYLE_ASSIGNMENT(({st}))")
+        return hit
+
+    # -- products --------------------------------------------------------------
+    def _product(self, name):
+        """PRODUCT ... PRODUCT_DEFINITION_SHAPE of one part or assembly: (pd, pds)."""
+        w = self.w
+        prod = w.add(f"PRODUCT({_str(name)},{_str(name)},'',({self._pctx}))")
+        w.add(f"PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,({prod}))")
+        pdf = w.add(f"PRODUCT_DEFINITION_FORMATION('','',{prod})")
+        pd = w.add(f"PRODUCT_DEFINITION('design','',{pdf},{self._pdc})")
+        return pd, w.add(f"PRODUCT_DEFINITION_SHAPE('','',{pd})")
+
+    def _axis(self, T):
+        """AXIS2_PLACEMENT_3D of a rigid 4x4 frame in file units."""
+        T = np.asarray(T, float)
+        return self.placement(T[:3, 3], T[:3, 2], T[:3, 0])
+
+    def _part(self, part):
+        """Write the product and shape representation of a part: (pd, rep)."""
+        w = self.w
+        pd, pds = self._product(part["name"])
+        kind, item = part["kind"], part["item"]
+        rtype = {"solid": "ADVANCED_BREP_SHAPE_REPRESENTATION",
+                 "wire": "GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION"}.get(
+            kind, "MANIFOLD_SURFACE_SHAPE_REPRESENTATION")
+        rep = w.add(f"{rtype}({_str(part['name'])},({item},{self._ax}),{self._ctx})")
+        w.add(f"SHAPE_DEFINITION_REPRESENTATION({pds},{rep})")
+        body_rgb, face_rgb = part["colour"]
+        styled = []
+        if body_rgb is not None:
+            styled.append(w.add(f"STYLED_ITEM('color',({self._style(body_rgb, kind == 'wire')}),{item})"))
+        for fid, rgb in face_rgb:
+            styled.append(w.add(f"STYLED_ITEM('color',({self._style(rgb)}),{fid})"))
+        if styled:
+            # the styles live beside the shape, not in it: readers that ignore
+            # colour still find the bare solid in the shape representation
+            w.add(f"MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',({','.join(styled)}),{self._ctx})")
+            self.stats["coloured"] += 1
+        return pd, rep
+
+    def _assembly(self, node, done):
+        """Write an assembly node and everything under it: (pd, rep). Each
+        child is attached exactly once (one NEXT_ASSEMBLY_USAGE_OCCURRENCE
+        with its placement), so readers find every object once; a part
+        placed several times is written once."""
+        w = self.w
+        kids = []
+        for child, T, occ in node["children"]:
+            if child["type"] == "part":
+                if id(child) not in done:
+                    done[id(child)] = self._part(child)
+                kids.append((occ, done[id(child)], T))
+            else:
+                if id(child) not in done:        # an instanced collection: written once
+                    done[id(child)] = self._assembly(child, done)
+                kids.append((occ, done[id(child)], T))
+        pd, pds = self._product(node["name"])
+        axes = [self._axis(T) for _, _, T in kids]
+        # the children's placements are items of the assembly's representation
+        rep = w.add(f"SHAPE_REPRESENTATION({_str(node['name'])},({','.join([self._ax] + axes)}),{self._ctx})")
+        w.add(f"SHAPE_DEFINITION_REPRESENTATION({pds},{rep})")
+        for (occ, (cpd, crep), _), ax in zip(kids, axes):
+            self._n_occ += 1
+            nauo = w.add(f"NEXT_ASSEMBLY_USAGE_OCCURRENCE('{self._n_occ}',{_str(occ)},'',{pd},{cpd},$)")
+            idt = w.add(f"ITEM_DEFINED_TRANSFORMATION('','',{self._ax},{ax})")
+            rr = w.add(f"(REPRESENTATION_RELATIONSHIP('','',{crep},{rep}) "
+                       f"REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION({idt}) SHAPE_REPRESENTATION_RELATIONSHIP())")
+            ops = w.add(f"PRODUCT_DEFINITION_SHAPE('Placement','Placement of an item',{nauo})")
+            w.add(f"CONTEXT_DEPENDENT_SHAPE_REPRESENTATION({rr},{ops})")
+        self.stats["assemblies"] += 1
+        return pd, rep
+
+    # -- parts and collection instances ------------------------------------
+    def _get_part(self, obj, R):
+        """The part of obj with its geometry through R (rest of its matrix):
+        written once per body, R and colour; None when it has nothing to write."""
+        col = object_colours(obj, self._colours)
+        key = (part_key(obj), tuple(np.round(R, 6).ravel() + 0.0), col)
+        part = self._by_key.get(key)
+        if part is None:
+            if obj.type == 'CURVE':
+                item, kind, fids = self.curve_object(obj, R), "wire", {}
+                if item is None:
+                    return None
+            else:
+                kind, item = self.body(obj, R)
+                fids = self.face_ids
+            body_rgb, face_rgb = col if col is not None else (None, ())
+            part = {"type": "part", "kind": kind, "item": item, "objs": [],
+                    "colour": (body_rgb, [(fids[k], rgb) for k, rgb in face_rgb if k in fids])}
+            self._by_key[key] = part
+            self._parts.append(part)
+        if obj not in part["objs"]:
+            part["objs"].append(obj)
+        return part
+
+    def _instance_node(self, coll, R, failed, depth=0):
+        """The sub-assembly of an instanced collection (Object Properties >
+        Instancing > Collection), its content seen from the instancing empty:
+        R (the rest of the empty's matrix, its scale) times the collection's
+        instance offset taken off. Written once per collection and R, placed
+        at every empty that instances it. Its own child collections are
+        sub-assemblies, instances in it nest. None when nothing in it exports."""
+        pre = np.asarray(R, float) @ _translation(-np.array(coll.instance_offset, float))
+        key = (coll.as_pointer(), tuple(np.round(pre, 6).ravel() + 0.0))
+        if key in self._inst:
+            return self._inst[key]
+        self._inst[key] = None                   # a collection instancing itself (Blender forbids it)
+        node = {"type": "asm", "name": coll.name, "children": []}
+        if depth < 16:
+            for o in coll.objects:
+                if o.hide_viewport:
+                    continue
+                try:
+                    if is_collection_instance(o):
+                        F, Ro = rigid_frame(pre @ np.array(geom.world_matrix(o), dtype=float))
+                        child = self._instance_node(o.instance_collection, Ro, failed, depth + 1)
+                    elif exportable(o, self.curves):
+                        F, Ro = rigid_frame(pre @ np.array(geom.world_matrix(o), dtype=float))
+                        child = self._get_part(o, Ro)
+                    else:
+                        continue
+                except Exception as exc:
+                    failed.append((o.name, str(exc)))
+                    continue
+                if child is not None:
+                    F[:3, 3] *= self.scale
+                    node["children"].append((child, F, o.name))
+            for sub in coll.children:
+                # a child collection is instanced with its parent's offset
+                cnode = self._instance_node(_with_offset(sub, coll), R, failed, depth + 1)
+                if cnode is not None:
+                    node["children"].append((cnode, np.eye(4), sub.name))
+        if not node["children"]:
+            return None
+        node["objs"] = []
+        self._inst[key] = node
+        return node
+
     # -- file --------------------------------------------------------------
-    def write(self, path, objects, product_name=None):
+    def write(self, path, objects, product_name=None, structure="COLLECTIONS", up="Z", colours="MATERIAL"):
+        """Write the objects. One exported object is a plain part, its geometry
+        where it is in the world (up axis applied). More are an assembly:
+        every object a part in its own frame (its origin and axes, scale
+        kept in the geometry) placed by a rigid transform, objects with the
+        same body, scale and colour one part placed several times, under a
+        root product named after the file, grouped by structure:
+        COLLECTIONS (the collection tree), PARENTS (the parent tree; an empty
+        is a sub-assembly) or FLAT."""
         w = self.w
         name = product_name or os.path.splitext(os.path.basename(path))[0]
         app = w.add("APPLICATION_CONTEXT('automotive design')")
         w.add(f"APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,{app})")
-        pctx = w.add(f"PRODUCT_CONTEXT('',{app},'mechanical')")
-        prod = w.add(f"PRODUCT({_str(name)},{_str(name)},'',({pctx}))")
-        w.add(f"PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,({prod}))")
-        pdf = w.add(f"PRODUCT_DEFINITION_FORMATION('','',{prod})")
-        pdc = w.add(f"PRODUCT_DEFINITION_CONTEXT('part definition',{app},'design')")
-        pd = w.add(f"PRODUCT_DEFINITION('design','',{pdf},{pdc})")
-        pds = w.add(f"PRODUCT_DEFINITION_SHAPE('','',{pd})")
+        self._pctx = w.add(f"PRODUCT_CONTEXT('',{app},'mechanical')")
+        self._pdc = w.add(f"PRODUCT_DEFINITION_CONTEXT('part definition',{app},'design')")
         prefix = f".{self.unit_prefix}." if self.unit_prefix else "$"
         lu = w.add(f"(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT({prefix},.METRE.))")
         au = w.add("(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.))")
         su = w.add("(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT())")
         unc = w.add(f"UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-06),{lu},'distance_accuracy_value',"
                     "'confusion accuracy')")
-        ctx = w.add(f"(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT(({unc})) "
-                    f"GLOBAL_UNIT_ASSIGNED_CONTEXT(({lu},{au},{su})) REPRESENTATION_CONTEXT('Context #1',"
-                    "'3D Context with UNIT and UNCERTAINTY'))")
-        ax = w.add(f"AXIS2_PLACEMENT_3D('',{self.point((0, 0, 0))},{self.direction((0, 0, 1))},"
-                   f"{self.direction((1, 0, 0))})")
-        bodies = []
+        self._ctx = w.add(f"(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT(({unc})) "
+                          f"GLOBAL_UNIT_ASSIGNED_CONTEXT(({lu},{au},{su})) REPRESENTATION_CONTEXT('Context #1',"
+                          "'3D Context with UNIT and UNCERTAINTY'))")
+        self._ax = w.add(f"AXIS2_PLACEMENT_3D('',{self.point((0, 0, 0))},{self.direction((0, 0, 1))},"
+                         f"{self.direction((1, 0, 0))})")
+        self._style_cache, self._colour_cache, self._n_occ = {}, {}, 0
+        C = UP_AXES[up]
+        objects = list(objects)
+        single = len(objects) == 1 and not is_collection_instance(objects[0])
         failed = []
+        self._parts, self._by_key, self._inst = [], {}, {}
+        self._colours = colours
+        occ = {}                                 # obj -> (part or instance node, rigid world frame, file units)
         for obj in objects:
             try:
-                if obj.type == 'CURVE':
-                    item = self.curve_object(obj)
-                    if item is not None:
-                        bodies.append((obj, "wire", item))
+                Mw = np.array(geom.world_matrix(obj), dtype=float)
+                if single:
+                    F, R = np.eye(4), C @ Mw
                 else:
-                    bodies.append((obj, *self.body(obj)))
+                    F, R = rigid_frame(Mw)
+                if is_collection_instance(obj):
+                    node = self._instance_node(obj.instance_collection, R, failed)
+                    if node is None:
+                        continue
+                    self.stats["collection_instances"] += 1
+                else:
+                    node = self._get_part(obj, R)
+                    if node is None:
+                        continue
+                Fs = F.copy()
+                Fs[:3, 3] *= self.scale
+                occ[obj] = (node, Fs)
             except Exception as exc:
                 failed.append((obj.name, str(exc)))
-        main = w.add(f"SHAPE_REPRESENTATION({_str(name)},({ax}),{ctx})")
-        w.add(f"SHAPE_DEFINITION_REPRESENTATION({pds},{main})")
-        for obj, kind, item in bodies:
-            if kind == "solid":
-                rep = w.add(f"ADVANCED_BREP_SHAPE_REPRESENTATION({_str(obj.name)},({item},{ax}),{ctx})")
-            elif kind == "wire":
-                rep = w.add(f"GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION({_str(obj.name)},"
-                            f"({item},{ax}),{ctx})")
-            else:
-                rep = w.add(f"MANIFOLD_SURFACE_SHAPE_REPRESENTATION({_str(obj.name)},({item},{ax}),{ctx})")
-            w.add(f"SHAPE_REPRESENTATION_RELATIONSHIP('','',{main},{rep})")
+        parts = self._parts
+        taken = set()
+        # unique names: SolidWorks saves each part and assembly as a file of its name
+        for node in parts + list(self._inst.values()):
+            if node is None:
+                continue
+            n = base = part_name(node["objs"]) if node["type"] == "part" else node["name"]
+            k = 1
+            while n in taken:
+                n, k = f"{base}.{k:03d}", k + 1
+            taken.add(n)
+            node["name"] = n
+        self.stats["parts"] = len(parts)
+        self.stats["instances"] = sum(len(p["objs"]) for p in parts) - len(parts)
+
+        if single and parts:
+            # a plain part file: one product, no assembly
+            parts[0]["name"] = parts[0]["objs"][0].name
+            self._part(parts[0])
+        elif parts:
+            root = assembly_tree(name, occ, structure, C, self.scale)
+            self._assembly(root, {})
         stamp = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
         header = ["ISO-10303-21;", "HEADER;",
                   "FILE_DESCRIPTION(('NURBS Prototype export'),'2;1');",
@@ -1140,6 +1365,255 @@ class StepExporter:
             fh.write("\n".join(header + w.lines + ["ENDSEC;", "END-ISO-10303-21;", ""]))
         self.stats["failed"] = failed
         return self.stats
+
+
+# --------------------------------------------------------------------------
+# Frames, parts, assembly tree, colours
+# --------------------------------------------------------------------------
+
+# Blender is Z up. STEP has no up axis, but Y-up programs (SolidWorks and
+# others) show +Y up: Y up turns the model -90 degrees about X (Blender's +Z
+# becomes +Y, its front, -Y, faces +Z)
+UP_AXES = {"Z": np.eye(4),
+           "Y": np.array([[1.0, 0, 0, 0], [0, 0, 1.0, 0], [0, -1.0, 0, 0], [0, 0, 0, 1.0]])}
+
+
+def rigid_frame(M):
+    """(F, R): the rigid frame of a 4x4 object matrix (its origin, its axes
+    made orthonormal by polar decomposition) and the rest, R = F^-1 M (scale,
+    shear, a mirror), which stays in the geometry: STEP placements are rigid."""
+    M = np.asarray(M, float)
+    L = M[:3, :3]
+    U, _, Vt = np.linalg.svd(L)
+    Q = U @ Vt
+    if np.linalg.det(Q) < 0:                 # a mirror: the frame keeps right-handed axes
+        U[:, -1] *= -1
+        Q = U @ Vt
+    F = np.eye(4)
+    F[:3, :3], F[:3, 3] = Q, M[:3, 3]
+    R = np.linalg.solve(F, M)
+    # Blender keeps rotations in single precision: an unscaled object's axes
+    # are orthonormal only to ~1e-7, a rest that is rounding, not scale
+    # (and would keep copies from being one part)
+    if np.abs(R - np.eye(4)).max() < 1e-6:
+        R = np.eye(4)
+    return F, R
+
+
+def _translation(v):
+    T = np.eye(4)
+    T[:3, 3] = v
+    return T
+
+
+class _with_offset:
+    """A child collection seen through its instanced parent: Blender instances
+    it with the parent's offset, not its own."""
+    def __init__(self, coll, parent):
+        self._c = coll
+        self.instance_offset = parent.instance_offset
+        self.objects, self.children, self.name = coll.objects, [_with_offset(c, parent) for c in coll.children], \
+            coll.name
+
+    def as_pointer(self):
+        return self._c.as_pointer()
+
+
+def is_collection_instance(o):
+    """An empty that instances a collection (Object Properties > Instancing)."""
+    return o.type == 'EMPTY' and o.instance_type == 'COLLECTION' and o.instance_collection is not None
+
+
+def instance_exports(coll, curves=True, depth=0):
+    """True when an instanced collection holds something to export."""
+    if depth > 16:
+        return False
+    for o in coll.all_objects:
+        if o.hide_viewport:
+            continue
+        if is_collection_instance(o):
+            if instance_exports(o.instance_collection, curves, depth + 1):
+                return True
+        elif exportable(o, curves):
+            return True
+    return False
+
+
+def part_key(obj):
+    """What makes two objects the same part (with the same scale and colour):
+    the same B-rep, or the same curve data."""
+    if obj.type == 'CURVE':
+        return ("curve", obj.data.as_pointer())
+    import hashlib
+    return ("brep", hashlib.sha1(str(obj[store.PROP_BREP]).encode()).hexdigest())
+
+
+def part_name(objs):
+    """A part's name: its object's, or for several the name they share
+    without Blender's .001 suffixes."""
+    if len(objs) == 1:
+        return objs[0].name
+    import re
+    bases = {re.sub(r"\.\d{3,}$", "", o.name) for o in objs}
+    return bases.pop() if len(bases) == 1 else objs[0].name
+
+
+def assembly_tree(name, occ, structure, C, scale):
+    """The root node {"type": "asm", "name", "children": [(node, 4x4 placement
+    in the parent in file units, occurrence name)]}; a part node is the part
+    itself, shared by its occurrences. Every exported object is placed
+    exactly once; the up axis C goes on the root's own children."""
+    import bpy
+    root = {"type": "asm", "name": name, "children": []}
+
+    def asm(n):
+        return {"type": "asm", "name": n, "children": []}
+
+    def add(node, o, T):
+        node["children"].append((occ[o][0], T, o.name))
+
+    if structure == "PARENTS":
+        def has_export(o):
+            return o in occ or any(has_export(c) for c in o.children)
+
+        def frame(o):
+            if o in occ:
+                return occ[o][1]
+            F, _ = rigid_frame(np.array(geom.world_matrix(o), dtype=float))
+            F[:3, 3] *= scale
+            return F
+
+        def place(o, Fp, node):
+            Fo = frame(o)
+            T = np.linalg.solve(Fp, Fo)
+            kids = sorted((c for c in o.children if has_export(c)), key=lambda c: c.name)
+            if not kids:
+                add(node, o, T)
+                return
+            sub = asm(o.name)                # a parent with exported children: a sub-assembly
+            node["children"].append((sub, T, o.name))
+            if o in occ:
+                add(sub, o, np.eye(4))       # ...holding its own part at its origin
+            for c in kids:
+                place(c, Fo, sub)
+
+        tops = []
+        for o in occ:
+            while o.parent is not None:
+                o = o.parent
+            if o not in tops:
+                tops.append(o)
+        for top in tops:
+            place(top, np.linalg.inv(C), root)
+        return root
+
+    if structure == "COLLECTIONS":
+        try:
+            scene_col = bpy.context.scene.collection
+        except Exception:
+            scene_col = None
+        seen = set()
+
+        def walk(col, node, Tc):
+            for o in col.objects:
+                if o in occ and o not in seen:   # an object in several collections: the first
+                    seen.add(o)
+                    node["children"].append((occ[o][0], Tc @ occ[o][1], o.name))
+            for child in col.children:
+                sub = asm(child.name)
+                walk(child, sub, np.eye(4))
+                if sub["children"]:          # collections with nothing exported are left out
+                    node["children"].append((sub, Tc, child.name))
+
+        if scene_col is not None:
+            walk(scene_col, root, C)
+        for o in occ:                       # not in the scene's collections (another scene)
+            if o not in seen:
+                root["children"].append((occ[o][0], C @ occ[o][1], o.name))
+        return root
+
+    for o in occ:                           # FLAT
+        root["children"].append((occ[o][0], C @ occ[o][1], o.name))
+    return root
+
+
+def _srgb(c):
+    """Blender's scene-linear colour component to the display (sRGB) value
+    CAD programs store."""
+    c = min(max(float(c), 0.0), 1.0)
+    return 12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055
+
+
+def _material_rgb(mat):
+    """A material's colour: its Principled BSDF's Base Color where set (and
+    not driven by a texture), else its viewport display colour."""
+    if mat is None:
+        return None
+    try:
+        nt = mat.node_tree
+        if nt is not None:
+            for n in nt.nodes:
+                if n.type == 'BSDF_PRINCIPLED':
+                    s = n.inputs.get("Base Color")
+                    if s is not None and not s.is_linked:
+                        c = tuple(s.default_value[:3])
+                        if any(abs(x - 0.8) > 1e-4 for x in c):
+                            return c
+                    break
+    except Exception:
+        pass
+    return tuple(mat.diffuse_color[:3])
+
+
+def object_colours(obj, mode):
+    """(body colour, ((face index, colour), ...)) in sRGB, or None for no
+    colour. MATERIAL: the materials (per B-rep face where faces have their
+    own, Assign Material to Faces), else a non-white object colour; OBJECT:
+    the object colour (Object Properties > Viewport Display)."""
+    if mode == "NONE":
+        return None
+    srgb = lambda c: tuple(round(_srgb(x), 4) for x in c[:3])
+    obj_rgb = tuple(obj.color[:3])
+    if mode == "OBJECT":
+        return srgb(obj_rgb), ()
+    mats = [s.material for s in obj.material_slots]
+    if any(m is not None for m in mats):
+        body = None
+        faces = ()
+        me = obj.data if obj.type == 'MESH' else None
+        att = me.attributes.get("brep_face") if me is not None else None
+        if att is not None and len(mats) > 1 and len(me.polygons):
+            L = np.zeros(len(me.polygons), np.int32)
+            att.data.foreach_get("value", L)
+            S = np.zeros(len(me.polygons), np.int32)
+            me.polygons.foreach_get("material_index", S)
+            S = np.clip(S, 0, len(mats) - 1)
+            nf = int(L.max()) + 1
+            slot = np.full(nf, -1)
+            for k in range(nf):
+                s = S[L == k]
+                if len(s):
+                    slot[k] = int(np.bincount(s).argmax())
+            used = slot[slot >= 0]
+            if len(used):
+                main = int(np.bincount(used).argmax())
+                rgb = _material_rgb(mats[main])
+                body = srgb(rgb) if rgb is not None else None
+                fl = []
+                for k in range(nf):
+                    if slot[k] >= 0 and slot[k] != main:
+                        c = _material_rgb(mats[slot[k]])
+                        if c is not None and srgb(c) != body:
+                            fl.append((k, srgb(c)))
+                faces = tuple(fl)
+        if body is None:
+            rgb = next((_material_rgb(m) for m in mats if m is not None), None)
+            body = srgb(rgb) if rgb is not None else None
+        if body is not None or faces:
+            return body, faces
+    if min(obj_rgb) < 0.999:
+        return srgb(obj_rgb), ()
+    return None
 
 
 def spline_nurbs(sp):
@@ -1179,9 +1653,16 @@ def exportable(o, curves=True):
     return store.is_nurbs(o) or (curves and o.type == 'CURVE' and len(o.data.splines) > 0)
 
 
-def export_step(path, objects, unit="MM", scale=1.0, analytic=True, curves=True):
+def export_step(path, objects, unit="MM", scale=1.0, analytic=True, curves=True, structure="COLLECTIONS",
+                up="Z", colours="MATERIAL"):
+    """Write the exportable objects to a STEP file; see StepExporter.write
+    for structure, up and colours. Returns the export statistics."""
     ex = StepExporter(scale=scale, unit=unit, analytic=analytic)
-    stats = ex.write(path, [o for o in objects if exportable(o, curves)])
+    ex.curves = curves
+    objects = [o for o in objects if exportable(o, curves)
+               or (is_collection_instance(o) and instance_exports(o.instance_collection, curves))]
+    stats = ex.write(path, objects, structure=structure, up=up,
+                     colours=colours)
     try:
         with open(path, encoding="utf-8") as fh:
             stats["open_loops"] = loop_problems(fh.read())
@@ -1232,7 +1713,8 @@ from bpy_extras.io_utils import ExportHelper  # noqa: E402
 class NPROTO_OT_export_step(bpy.types.Operator, ExportHelper):
     """Export NURBS objects as STEP (AP214): exact B-spline surfaces and curves
     (true cylinders, planes, revolutions, extrusions, offsets, circles, ellipses and lines as STEP's own) with full B-rep
-    topology; closed bodies as solids, curve objects as wireframe curves"""
+    topology; closed bodies as solids, curve objects as wireframe curves; several objects as an assembly
+    of named, coloured parts in their own frames"""
     bl_idname = "nproto.export_step"
     bl_label = "Export STEP"
     bl_options = {'PRESET'}
@@ -1250,11 +1732,33 @@ class NPROTO_OT_export_step(bpy.types.Operator, ExportHelper):
                                        "and fillets are then recognised); off: everything as B-splines")
     curves: BoolProperty(name="Curves", default=True,
                          description="Also write curve objects (sketches, guide curves) as exact wireframe curves")
+    structure: EnumProperty(
+        name="Structure", default="COLLECTIONS",
+        items=[("COLLECTIONS", "Collections", "An assembly from the collection tree: each collection a "
+                                              "sub-assembly, each object a part named after it"),
+               ("PARENTS", "Parents", "An assembly from the parent tree: a parent with children (an empty, "
+                                      "say) is a sub-assembly"),
+               ("FLAT", "Flat", "Every object a part directly under the file's root assembly")],
+        description="How several objects are grouped into a STEP assembly. Each part keeps its object's "
+                    "origin and axes, placed where the object is; objects with the same body are one part "
+                    "placed several times. One object alone is written as a plain part")
+    up_axis: EnumProperty(name="Up Axis", default="Z",
+                          items=[("Z", "Z Up", "As in Blender (FreeCAD, Rhino, Fusion with Z up)"),
+                                 ("Y", "Y Up", "Turned so Blender's Z is the file's Y (SolidWorks, Fusion "
+                                               "and others that show Y up)")],
+                          description="Which axis of the file points up")
+    colors: EnumProperty(name="Colors", default="MATERIAL",
+                         items=[("MATERIAL", "Material", "Each object's material colour (each face's with "
+                                                         "face materials), else a non-white object colour"),
+                                ("OBJECT", "Object", "The object colour (Object Properties > Viewport Display)"),
+                                ("NONE", "None", "No colours")],
+                         description="Colours written to the file (as other CAD programs show them)")
 
     def execute(self, context):
         sc = context.scene.unit_settings.scale_length or 1.0      # Blender units -> metres
         objs = context.selected_objects if self.use_selection else context.scene.objects
-        objs = [o for o in objs if exportable(o, self.curves) and o.visible_get()]
+        objs = [o for o in objs if o.visible_get() and (exportable(o, self.curves) or (
+            is_collection_instance(o) and instance_exports(o.instance_collection, self.curves)))]
         from . import history
         history.finish_now()                    # rebuilds put off during a live edit: export what they give
         if not objs:
@@ -1265,9 +1769,18 @@ class NPROTO_OT_export_step(bpy.types.Operator, ExportHelper):
             for o in context.objects_in_mode:
                 o.update_from_editmode()
         stats = export_step(self.filepath, objs, unit=self.unit, scale=self.global_scale * sc,
-                            analytic=self.analytic, curves=self.curves)
+                            analytic=self.analytic, curves=self.curves, structure=self.structure,
+                            up=self.up_axis, colours=self.colors)
         msg = (f"STEP: {stats['bodies']} bodies ({stats['solids']} solid, {stats['sheets']} sheet), "
                f"{stats['faces']} faces, {stats['edges']} edges")
+        if stats["assemblies"]:
+            msg += f"; {stats['parts']} parts in {stats['assemblies']} assemblies"
+            if stats["instances"]:
+                msg += f" ({stats['instances']} repeated placements)"
+        if stats["collection_instances"]:
+            msg += f"; {stats['collection_instances']} collection instances"
+        if stats["coloured"]:
+            msg += f"; {stats['coloured']} coloured"
         if stats["wires"]:
             msg += f", {stats['curves']} curves from {stats['wires']} curve objects"
         an = stats["analytic"]

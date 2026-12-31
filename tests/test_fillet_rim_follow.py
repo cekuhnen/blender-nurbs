@@ -135,6 +135,17 @@ b = store.brep_from_text(bases[H0])
 part = rim(b, H0)[:3]
 check("some edges of a rim are no whole rim", rimpick.rims_among(b, b.edges(), part) == [])
 
+# distances to an outline 16 points at a time: the same numbers, bit for bit, as point by point
+def dist_one_by_one(P, Q):
+    a, ab = Q, np.roll(Q, -1, axis=0) - Q
+    den = np.maximum((ab * ab).sum(axis=1), 1e-300)
+    return np.array([np.linalg.norm(a + np.clip(((p - a) * ab).sum(axis=1) / den, 0.0, 1.0)[:, None] * ab - p,
+                                    axis=1).min() for p in P])
+rng = np.random.default_rng(7)
+same = [np.array_equal(rimpick._dist(P, Q), dist_one_by_one(P, Q))
+        for P, Q in ((rng.normal(size=(n, 3)), rng.normal(size=(m, 3))) for n, m in ((96, 96), (5, 96), (37, 12), (96, 3)))]
+check("distances to an outline in chunks: the same as point by point", all(same), same)
+
 # corners: a box's top edges are picked one by one
 bpy.ops.nproto.add_primitive(kind="BOX", width=2.0, depth=1.0, height=1.0)
 b = store.get_brep(ctx.active_object)

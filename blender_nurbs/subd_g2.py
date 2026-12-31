@@ -16,7 +16,8 @@ with beta = 2 cos(theta / k) (1 - u)^2 on the half from a star point (it must
 vanish with its slope at the edge's middle, where the pieces only join C1:
 a linear beta makes G1 there force f_u = 0; k faces
 in its sector, theta = 2 pi around a smooth point, pi on a crease or border,
-the creases' angle at a corner) and 0 elsewhere; beta f_u then makes the edge
+the creases' angle at a corner; where only two edges meet, 2 cos(2 pi / 2) =
+-2: both faces' corners there fold flat, exactly) and 0 elsewhere; beta f_u then makes the edge
 on a star half one degree lower (4 in G1, 5 in G2). Lower degrees cost more
 than they save: bicubic pieces stay 4 % of the size off a jack's SubD,
 biquartic ones 0.7-0.9 %, degree 5 0.2 %. The conditions are polynomials along
@@ -289,6 +290,49 @@ def build(sb, conv, g2=True, kernel=None, opts=None):
                         Pc[cell] += n_ * (want - now) / scl
         return Pc
 
+    # smooth points where only two edges (and two faces) meet, as dissolving one edge at a cube's corner leaves:
+    # each face's corner there holds half a turn, which a quad corner can only do folded flat (f_v = -f_u, the
+    # edges leaving the point in opposite directions); so beta = 2 cos(2 pi / 2) = -2 and both corners fold flat.
+    # (The SubD itself is hardly smooth there: its subdominant eigenvalue, 1/4, is not dominant. The faces follow it
+    # within the usual distance, and their normal is the same from every direction into the point.)
+    on_crease = {x for e in conv.sharp for x in e}
+    flat2 = {x for x in irr if conv.ring[x] is None and int(conv.val[x]) == 2 and len(conv.vf[x]) == 2
+             and x not in on_crease and all(sext[f] and len(F[f]) == 4 for f in conv.vf[x])}
+    kinds = getattr(conv, "kind", None)
+
+    def flatten(Pa):
+        """The faces' corners at the flat2 points folded exactly flat: the two edges' second cells opposite each other
+        about the point (on the quad's own cells when the other face is an n-gon's piece: the T-junction ties carry it
+        over). The fit starts so (a start far from it can fold the faces), and the solve ends so: it leaves its
+        tolerance there, su x sv is then a tiny vector of any direction, and the kernel (meshes, Continuity Check)
+        takes that for the normal (up to 90 degrees off)."""
+        Pa = Pa.copy()
+        for x in flat2:
+            fs = conv.vf[x]
+            f = next((g for g in fs if kinds is None or kinds[g] == "q"), fs[0])
+            k = F[f].index(x)
+            Vw = half_view(f, x, F[f][(k + 1) % 4])
+            o, ca, cb = Vw[0][0], Vw[1][0], Vw[0][1]
+            A, B = Pa[ca] - Pa[o], Pa[cb] - Pa[o]
+            d = 0.5 * (A - B)
+            ln = 0.5 * (np.linalg.norm(A) + np.linalg.norm(B))
+            if np.linalg.norm(A - B) < ln:
+                # the fit's two edges leave the point (nearly) the same way, a cusp (the SubD fit near such a point can
+                # be): their mean would fold the corner to nothing, so the direction from the edge rows' far ends
+                D = Pa[Vw[R - 1][0]] - Pa[Vw[0][R - 1]]
+                d = ln * D / (np.linalg.norm(D) or 1.0)
+            if not fixed[ca] and not fixed[cb]:
+                Pa[ca], Pa[cb] = Pa[o] + d, Pa[o] - d
+            elif not fixed[cb]:
+                Pa[cb] = 2 * Pa[o] - Pa[ca]
+            elif not fixed[ca]:
+                Pa[ca] = 2 * Pa[o] - Pa[cb]
+        for vid, ids, w in lin:
+            Pa[vid] = w @ Pa[ids]
+        return Pa
+    if flat2:
+        P = flatten(P)
+
     # ---- a local re-solve (opts["prev"]: info["state"] of the last solve of this cage, the same faces and settings,
     # some vertices moved): only the faces whose SubD surface moved, and one layer of faces around them, are solved
     # again, from the last solve moved as their fit moved; every other face keeps its CVs, the joins stay exact
@@ -379,6 +423,8 @@ def build(sb, conv, g2=True, kernel=None, opts=None):
             return 0.0
         nsh = len(sharp_at.get(x, ()))
         if nsh == 0:
+            if x in flat2:
+                return -2.0                                        # 2 cos(2 pi / 2): both corners fold flat
             return 2 * math.cos(2 * math.pi / int(conv.val[x])) if conv.ring[x] is not None else None
         if nsh == 1:
             return 2 * math.cos(2 * math.pi / len(conv.vf[x]))
@@ -771,6 +817,8 @@ def build(sb, conv, g2=True, kernel=None, opts=None):
                 Pc, hist = Pc2, hist2
     if Pc is None:
         Pc, hist = newton(P.copy(), False)
+    if flat2:
+        Pc = flatten(Pc)
     info = {"newton": hist, "unknowns": 3 * n, "conditions": HE * S1 * 3 + n2 + len(c1) * 3 + len(LV) * 3,
             "t_junctions": len(tblocks) // 2,
             "max_move": float(np.abs(Pc - P).max() / size) if len(P) else 0.0,
