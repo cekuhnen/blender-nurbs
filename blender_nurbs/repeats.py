@@ -15,7 +15,6 @@ SAME = 1e-5          # of the body's size: so near is the same place (a fiftieth
 MOTIONS = 48         # tried at most for a pair of bodies (a cube has 24)
 SAMPLES = 24         # mesh points checked
 MAX_POINTS = 2000    # corners and circle centres of a body, at most
-WORTH = 0.003        # s: a mesh made quicker than this is not looked for (comparing takes about as long)
 
 
 def _circle_centre(P, tol):
@@ -153,8 +152,8 @@ def motions(A, B):
             yield R, B.c - R @ A.c
 
 
-def carries(A, B, R, t, pts):
-    """Whether the motion carries A's whole B-rep, and its mesh points pts, onto B. (Not by the faces' areas: the
+def carries(A, B, R, t):
+    """Whether the motion carries A's whole B-rep onto B. (Not by the faces' areas: the
     kernel takes a millisecond for each, longer than the mesh of a small part.)"""
     tol = SAME * A.size
     onto = _Finder(B, tol)
@@ -171,8 +170,7 @@ def carries(A, B, R, t, pts):
         if f.closest_point(tuple(map(float, R.T @ (q - t))))[1] > tol:
             return False
     back = _Finder(A, tol)
-    some = pts[np.unique(np.linspace(0, len(pts) - 1, SAMPLES).astype(int))]
-    return (all(onto(R @ p + t) is not None for p in A.on_edges) and all(onto(R @ p + t) is not None for p in some)
+    return (all(onto(R @ p + t) is not None for p in A.on_edges)
             and all(back(R.T @ (q - t)) is not None for q in B.on_edges))
 
 
@@ -193,44 +191,37 @@ class _Finder:
 
 
 class Repeats:
-    """The bodies meshed while this is open (`with Repeats() as r:`): store asks it for each body's mesh first."""
+    """The bodies of an import seen so far, one of each shape."""
 
     def __init__(self):
-        self.known = {}         # Outline.key -> [(Outline, mesh entry)]
-        self.disp = None        # store._display_data of the body being written
-        self.used = 0
-        self._now = None
+        self.known = {}         # Outline.key -> [(Outline, its number)]
+        self.found = {}         # number of a repeat -> its Outline
 
-    def __enter__(self):
-        from . import store
-        store.REPEATS[0] = self
-        return self
-
-    def __exit__(self, *exc):
-        from . import store
-        store.REPEATS[0] = None
-        self.known.clear()
-        self._now = None
-
-    def find(self, brep):
-        """The mesh of an earlier body this one repeats, carried here: (points, normals, triangles, corner normals
-        or None, s it took), or None."""
-        self._now = None                # (should reading this body fail, add must not take the last one for it)
-        B = self._now = Outline(brep, self.disp)
-        for A, entry in self.known.get(B.key, ()) if B.ok else ():
-            if not A.alike(B):
-                continue
-            pts, nrm, tris, loop_n, took = entry
-            for R, t in motions(A, B):
-                if carries(A, B, R, t, np.asarray(pts, float)):
-                    self.used += 1
-
-                    def turn(n):
-                        return None if n is None else (n @ R.T).astype(np.float32)
-                    return (pts @ R.T + t).astype(np.float32), turn(nrm), tris, turn(loop_n), took
+    def match(self, brep, disp, number):
+        """(number of the earlier body this one repeats, R, t: that one turned by R and moved by t is this one), or
+        None: a new shape. disp: store._display_data of the body."""
+        B = Outline(brep, disp)
+        if not B.ok:
+            return None
+        for A, i in self.known.get(B.key, ()):
+            if A.alike(B):
+                for R, t in motions(A, B):
+                    if carries(A, B, R, t):
+                        self.found[number] = B
+                        return i, R, t
+        self.known.setdefault(B.key, []).append((B, number))
         return None
 
-    def add(self, *entry):
-        """The mesh just made of the body find was asked about."""
-        if self._now is not None and self._now.ok and entry[4] > WORTH:
-            self.known.setdefault(self._now.key, []).append((self._now, entry))
+    def carried(self, number, entry, _, R, t):
+        """The mesh entry (store.kernel_mesh) of the body `number` repeats, brought to it; None if it doesn't lie on
+        it after all."""
+        pts, nrm, tris, loop_n, took = entry
+        B = self.found[number]
+        P = np.asarray(pts, float) @ R.T + t
+        onto = _Finder(B, SAME * B.size)
+        if any(onto(q) is None for q in P[np.unique(np.linspace(0, len(P) - 1, SAMPLES).astype(int))]):
+            return None
+
+        def turn(n):
+            return None if n is None else (n @ R.T).astype(np.float32)
+        return P.astype(np.float32), turn(nrm), tris, turn(loop_n), took
