@@ -1146,6 +1146,7 @@ Measured on a residual-limb scan (38 cm, 92k triangles), 10 rings × 12: the NUR
   * The file's units (mm, inch, m…) are converted, with an optional extra **Scale**.
   * Faces are built in millimetres and scaled at the end, because the kernel's tolerances suit part-sized numbers.
   * Assembly placements (transforms between representations, and mapped items) become object transforms, and a part used several times is imported once per placement.
+* **Mesh Detail** (how finely the parts are meshed for display; the exact surfaces are the same either way): *Whole Model* (default) gives the small parts of a large model fewer triangles, so a boat's bolts don't cost as much as its hull. The angle between facets goes up to twice the Display setting, up to five times along edges, and long edges stay unsplit; Display Quality still counts. A part gets its full detail back when you edit it, or select it and use **Rebuild / Re-tessellate**. *Each Part* meshes every part as finely as its own size asks. A part that occurs several times is meshed once and its mesh turned and moved to the other places (mirrored parts get their own). Each part stays an object of its own with its own exact B-rep.
 * **Not read:** colours and layers, PMI, mesh and faceted bodies, loose points.
 * **Faces that can't be built** are skipped and listed in the import report.
 
