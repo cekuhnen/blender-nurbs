@@ -605,6 +605,8 @@ def header_analyze(self, context):
     self.layout.popover("VIEW3D_PT_nproto_analyze", text=" · ".join(on) if on else "", icon='MOD_WAVE')
     from . import measurepin
     measurepin.header(self.layout, context)             # the ruler: pinned measurements on / off
+    from . import sketchui
+    sketchui.header(self.layout, context)               # a constrained sketch: its freedoms still open
 
 
 class _SidePanel:

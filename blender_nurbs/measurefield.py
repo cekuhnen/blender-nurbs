@@ -15,10 +15,13 @@ a length field the name is the pin's length, in an angle field its angle:
 
 A stale pin has no value (its things are gone). Names are not case sensitive.
 
+A variable's name (variables.py: W = 120mm, n = 4, half = W/2) works the
+same way: =W, =W/2 - M1.
+
 Number fields. Right-click any number field (a panel's, an object's, the
 Adjust Last Operation panel's): Use Measurement lists the pins that have a
-value of the field's kind (length, angle, area, volume, mass) and what the
-selection measures (its length, area, volume, mass), and puts the one you
+value of the field's kind (length, angle, area, volume, mass), the
+variables, and what the selection measures (its length, area, volume, mass), and puts the one you
 choose into the field. In the Adjust Last Operation panel the tool runs
 again with it, as when the value is typed there.
 """
@@ -110,9 +113,11 @@ def expand(context, text, kind="LENGTH"):
     next to it in the first unit it finds, so =M1+5 is 5 more of the scene's
     unit. A leading = is dropped. Raises ValueError for a pin with no value
     of this kind."""
+    from . import variables
     t = text.strip()
     if t.startswith("="):
         t = t[1:].strip()
+    t = variables.expand(context.scene, t)              # a variable: its value's text, in brackets
     names = _by_name(context.scene)
     if not names:
         return t
@@ -135,9 +140,10 @@ def expand(context, text, kind="LENGTH"):
 
 
 def has_names(context, text):
-    """Does the typed text name a pin?"""
+    """Does the typed text name a pin or a variable?"""
+    from . import variables
     names = _by_name(context.scene)
-    return any(w.lower() in names for w in _NAME.findall(text))
+    return any(w.lower() in names for w in _NAME.findall(text)) or variables.has_names(context.scene, text)
 
 
 # --------------------------------------------------------------------------
@@ -203,6 +209,14 @@ def choices(context, kind):
             v = pin_value(p, kind)
             if v is not None and (kind == "ANGLE" or abs(v) > 0.0):      # (two faces meeting: no length)
                 out.append((p.label, f"{p.label}   {_fmt(context, kind if kind != 'NONE' else 'LENGTH', v)}", v))
+        from . import drawtools, variables
+        for r in variables.table(context.scene):                         # variables: read as the field reads them
+            try:
+                v = drawtools.parse_length(context, "=" + r["name"]) if kind == "LENGTH" \
+                    else drawtools.parse_number(context, "=" + r["name"], kind)
+            except Exception:
+                continue
+            out.append((r["name"], f"{r['name']}   {_fmt(context, kind if kind != 'NONE' else 'LENGTH', v) if kind != 'NONE' else format(v, '.6g')}", float(v)))
     for name, v in selection_values(context, kind):
         k = kind if kind != "NONE" else {"Selection area": "AREA", "Selection volume": "VOLUME",
                                          "Selection mass": "MASS"}.get(name, "LENGTH")
