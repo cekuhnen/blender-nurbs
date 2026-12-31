@@ -39,24 +39,38 @@ def run(limit=60.0):
     return True
 
 
-def close(a, b):
-    return (len(a["solids"]) == len(b["solids"]) and np.allclose([s[:2] for s in a["solids"]], [s[:2] for s in b["solids"]], rtol=2e-6)
-            and np.allclose([s[2] for s in a["solids"]], [s[2] for s in b["solids"]], atol=1e-6)
-            and np.allclose(a["sheets"], b["sheets"], rtol=2e-6))
+def apart(a, b):
+    """The largest relative difference of two bodies' measures (centroids: against the size)."""
+    if a["solid"] != b["solid"]:
+        return 1.0
+    d = [abs(a[k] - b[k]) / abs(b[k]) for k in ("area", "volume") if k in b]
+    if a["solid"]:
+        d.append(float(np.abs(np.subtract(a["centroid"], b["centroid"])).max()) / b["area"] ** 0.5)
+    return max(d)
 
 
 want = mi.gather(ctx)
+here = [mb.known(o) for o in objs]                                       # measured in Blender, on its own B-reps
 mi._cache.clear()
 mb.flush()
 check("nothing is known at first", all(mb.known(o) is None for o in objs))
 mb.want(objs)
 check("the workers finish and end", run() and not mb.busy() and mb._run["dir"] is None)
 check("every body is measured", all(mb.known(o) is not None and "error" not in mb.known(o) for o in objs))
+# the kernel's numbers depend a little on what was done with a B-rep before (up to some 1e-6 of them, more on Linux
+# and Windows): the workers' are those of a B-rep just read, and Blender's within that accuracy
+fresh_ = [mi.measures(store.brep_from_text(o[store.PROP_BREP]), mi.ACC) for o in objs]
+d = [apart(mb.known(o), f) for o, f in zip(objs, fresh_)]
+check("the same numbers as in Blender on a B-rep just read", max(d) < 1e-9, max(d))
+d = [apart(mb.known(o), h) for o, h in zip(objs, here)]
+check("... and on the one in use, within the kernel's accuracy", max(d) < 2e-5, max(d))
 calls = []
 orig = mi.measures
 mi.measures = lambda *a: calls.append(1) or orig(*a)
 got = mi.gather(ctx)
-check("the readout takes their numbers, the kernel isn't asked again", not calls and close(want, got), len(calls))
+check("the readout takes their numbers, the kernel isn't asked again", not calls
+      and len(got["solids"]) == len(want["solids"]) and len(got["sheets"]) == len(want["sheets"])
+      and np.allclose(sum(s[0] for s in got["solids"]), sum(mb.known(o).get("volume", 0.0) for o in objs), rtol=1e-12), len(calls))
 objs[0].location.x += 2.0
 ctx.view_layer.update()
 moved = mi.gather(ctx)
