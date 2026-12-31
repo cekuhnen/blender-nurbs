@@ -110,6 +110,20 @@ check("the workers end with the import", all(s.proc.poll() is not None for s in 
 check("no files are left", not [d for d in os.listdir(__import__("tempfile").gettempdir()) if d.startswith("nproto_mesh_")
                                 and os.listdir(os.path.join(__import__("tempfile").gettempdir(), d))])
 
+import json
+D = [json.loads(o[store.PROP_DISP]) for o in here], [json.loads(o[store.PROP_DISP]) for o in there]
+check("nor do the overlay's edges and nets", all(
+    [len(e) for e in a["edges"]] == [len(e) for e in b["edges"]] and a["shared"] == b["shared"]
+    and all(np.allclose(x, y, atol=1e-12) for x, y in zip(a["edges"], b["edges"]))
+    and all(np.allclose(x["p"], y["p"], atol=1e-12) for x, y in zip(a["nets"], b["nets"])) for a, b in zip(*D)))
+b = bodies[1]
+E = [[list(e.point_at(t)) for t in store.edge_params(e)] for q in bodies for e in q.edges()]
+S = [p for q in bodies for p in store._display_data(q)["edges"]]
+check("edge points as the kernel gives them", all(len(x) == len(y) and np.allclose(x, y, atol=1e-12) for x, y in zip(E, S)))
+objs, rep = place(importmesh.MESH_REPEATS)
+check("many workers mesh the repeat too", rep["repeats"] == 0 and calls[0] == 0
+      and all(same(want[i], arrays(o)) for i, o in enumerate(objs[:-1])) and len(objs[-1].data.polygons), rep["repeats"])
+
 # -- a worker dies ---------------------------------------------------------------------------
 _ask = jobs._Server.ask
 killed = []

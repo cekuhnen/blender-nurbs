@@ -2,8 +2,8 @@
 
 Meshing is most of an import, and the kernel uses one core and holds Python's lock (threads gain nothing). So the
 bodies that need a mesh of their own go to a few workers (kernel/worker.py, op "mesh", which runs store's own
-meshing: the same mesh to the last bit) while Blender sets up the objects; repeated parts get the mesh of the
-first one, turned and moved (repeats.py). A small import is meshed right here: starting the workers would take
+meshing: the same mesh to the last bit) while Blender sets up the objects; they find the overlay's edges and nets
+too. With few workers or none, repeated parts get the mesh of the first one, turned and moved (repeats.py). A small import is meshed right here: starting the workers would take
 longer. A part the kernel crashes on takes a worker down, not Blender; it stays without a mesh and is counted."""
 
 import json
@@ -20,6 +20,7 @@ from .repeats import Repeats
 
 MAX_WORKERS = 8
 FACES_EACH = 150        # a worker more per so many faces (about 0.3 s of meshing, what one takes to start)
+MESH_REPEATS = 4        # so many workers: repeated parts are meshed like the others
 TIMEOUT = 300.0         # s for one body
 
 
@@ -61,7 +62,8 @@ class _Pool:
         with open(path + ".sm", "w", newline="\n") as f:
             f.write(text)
         with open(path + ".json", "w") as f:
-            json.dump({"op": "mesh", "brep": path + ".sm", "settings": settings, "mesh": path + ".npz"}, f)
+            json.dump({"op": "mesh", "brep": path + ".sm", "settings": settings, "mesh": path + ".npz",
+                       "disp": path + ".disp"}, f)
         line = None
         for _ in range(2):
             if self.closed:
@@ -84,10 +86,13 @@ class _Pool:
         if not res.get("ok"):
             raise RuntimeError(res.get("error", "kernel error"))
         with np.load(path + ".npz") as z:
+            shape = bytes.fromhex(res["result"]["rest"]), z["nums"]
             entry = z["pts"], z["nrm"], z["tris"], z["loop_n"] if "loop_n" in z.files else None, res["result"]["took"]
-        for end in (".sm", ".json", ".npz"):
+        with open(path + ".disp") as f:
+            disp = f.read()
+        for end in (".sm", ".json", ".npz", ".disp"):
             os.remove(path + end)
-        return entry, res["result"]["said"]
+        return entry, disp, shape, res["result"]["said"]
 
     def close(self):
         self.closed = True
@@ -105,8 +110,8 @@ class Mesher:
 
     def __init__(self, context, bodies, faces):
         self.context = context
-        self.repeats = Repeats()
-        self.parts = []             # (object, B-rep, settings, future or None, (part it repeats, R, t) or None)
+        self.parts = []             # _Part of each body
+        self.sent = {}              # (B-rep text, settings) -> future: the instances of a part share it
         self.repeated = 0           # bodies that took another's mesh
         self.crashed = []           # names of the objects left without a mesh
         self.pool = None
@@ -116,6 +121,8 @@ class Mesher:
                 self.pool = _Pool(n)
             except OSError as exc:
                 print("NURBS import: no worker processes, meshing here:", exc)
+        # many workers mesh a repeated part sooner than it is recognised here, one body after the other
+        self.repeats = Repeats() if n < MESH_REPEATS or self.pool is None else None
 
     def __enter__(self):
         return self
@@ -124,51 +131,71 @@ class Mesher:
         if self.pool is not None:
             self.pool.close()
 
-    def add(self, obj, brep, disp):
-        """A body whose geometry is set (store.set_geometry_text, mesh=False; disp: what that returned)."""
-        settings = store.body_settings(obj, self.context)
-        job = like = None
-        if store.remembered_mesh(obj, brep, settings) is None:
-            try:
-                like = self.repeats.match(brep, disp, len(self.parts))
-            except Exception as exc:
-                print("NURBS repeated parts:", exc)
-            if like is None and self.pool is not None:
-                job = self.pool.submit(obj[store.PROP_BREP], settings)
-        self.parts.append((obj, brep, settings, job, like))
+    def add(self, obj, brep):
+        """A body whose geometry is set (store.set_imported)."""
+        p = _Part(obj, brep, store.body_settings(obj, self.context))
+        if self.repeats is not None:
+            p.disp = store._display_data(brep)
+            p.key = store.mesh_key(obj, brep, p.settings)
+            if store.remembered_mesh(p.key) is None:
+                try:
+                    p.like = self.repeats.match(brep, p.disp, len(self.parts))
+                except Exception as exc:
+                    print("NURBS repeated parts:", exc)
+        if self.pool is not None and p.like is None and (p.key is None or store.remembered_mesh(p.key) is None):
+            text = obj[store.PROP_BREP]
+            same = text, tuple(p.settings)
+            p.job = self.sent.get(same)
+            if p.job is None:
+                p.job = self.sent[same] = self.pool.submit(text, p.settings)
+        self.parts.append(p)
 
     def finish(self, progress=None):
-        """Every body's mesh, in the order added."""
+        """Every body's mesh and overlay data, in the order added."""
         made = {}                   # part -> its mesh, for the ones that repeat it
-        wanted = {like[0] for *_, like in self.parts if like is not None}
-        for i, (obj, brep, settings, job, like) in enumerate(self.parts):
+        wanted = {p.like[0] for p in self.parts if p.like is not None}
+        for i, p in enumerate(self.parts):
             if progress is not None:
                 progress(i, len(self.parts))
-            entry = store.remembered_mesh(obj, brep, settings)
-            if entry is None and like is not None and like[0] in made:
-                entry = self.repeats.carried(i, made[like[0]], *like)
-                self.repeated += entry is not None
-            if entry is None and job is not None:
+            obj, entry, disp, crashed = p.obj, None, None, False
+            if p.job is not None:
                 try:
-                    entry, said = job.result()
+                    entry, disp, shape, said = p.job.result()
+                    p.key = p.key or store.mesh_key(obj, p.brep, p.settings, shape)
                     if said:
                         print(said, end="")
                 except Crashed as exc:
                     print(f"NURBS import: {obj.name}: {exc}")
                     self.crashed.append(obj.name)
-                    continue
+                    crashed = True
                 except Exception as exc:
                     print(f"NURBS import: {obj.name} is meshed in Blender:", exc)
+            obj[store.PROP_DISP] = disp or json.dumps(p.disp or store._display_data(p.brep))
+            if crashed:
+                continue
+            p.key = p.key or store.mesh_key(obj, p.brep, p.settings)
+            if entry is None:
+                entry = store.remembered_mesh(p.key)
+            if entry is None and p.like is not None and p.like[0] in made:
+                entry = self.repeats.carried(i, made[p.like[0]], *p.like)
+                self.repeated += entry is not None
             if entry is None:
                 try:
                     # (a fresh copy, as a worker has it: looking for repeats made the kernel store things in this
                     # one that put its triangles in another order)
-                    entry = store.kernel_mesh(store.brep_from_text(obj[store.PROP_BREP]), settings)
+                    entry = store.kernel_mesh(store.brep_from_text(obj[store.PROP_BREP]), p.settings)
                 except Exception as exc:
                     print(f"NURBS import: {obj.name}:", exc)
             if entry is None:       # (not all triangles, or an error to be told as always)
-                store.write_mesh(obj, brep, self.context, exact=True)
+                store.write_mesh(obj, p.brep, self.context, exact=True)
                 continue
-            store.put_mesh(obj, brep, settings, entry)
+            store.put_mesh(obj, p.brep, p.key, entry)
             if i in wanted:
                 made[i] = entry
+
+
+class _Part:
+    def __init__(self, obj, brep, settings):
+        self.obj, self.brep, self.settings = obj, brep, settings
+        self.key = self.disp = self.job = None      # store.mesh_key, store._display_data, the workers' future
+        self.like = None                            # (part it repeats, R, t)

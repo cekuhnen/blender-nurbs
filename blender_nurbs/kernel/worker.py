@@ -10198,27 +10198,40 @@ def _store():
 
 
 def job_mesh(job):
-    """The display mesh of a B-rep (importmesh), its arrays saved to job["mesh"]."""
+    """What importmesh needs of a B-rep: the overlay's data as JSON (saved to job["disp"]), the display mesh and
+    what it is remembered by (arrays, saved to job["mesh"])."""
     import contextlib
     import io
     np = _np()
     said = io.StringIO()
     try:
         with contextlib.redirect_stdout(said):
-            entry = _store().kernel_mesh(load(job["brep"]), job["settings"])
+            store = _store()
+            brep = load(job["brep"])
+            with open(job["disp"], "w") as f:
+                json.dump(store._display_data(brep), f)
+            with open(job["brep"]) as f:
+                rest, nums = store._shape(f.read())
+            entry = store.kernel_mesh(brep, job["settings"])
     except _NeedsBlender as exc:
         raise RuntimeError(f"needs Blender ({exc})")
     if entry is None:
         raise RuntimeError("the mesh is not all triangles")
     pts, nrm, tris, loop_n, took = entry
-    arrays = {"pts": pts, "nrm": nrm, "tris": tris}
+    arrays = {"nums": nums, "pts": pts, "nrm": nrm, "tris": tris}
     if loop_n is not None:
         arrays["loop_n"] = loop_n
     np.savez(job["mesh"], **arrays)
-    return {"took": took, "said": said.getvalue()}
+    return {"took": took, "rest": rest.hex(), "said": said.getvalue()}
 
 
-JOBS = {"mesh": job_mesh, "subd_solve": job_subd_solve, "retarget": job_retarget, "edge_fillet": job_edge_fillet, "trim": job_trim, "untrim_region": job_untrim_region, "untrim_preview": job_untrim_preview, "fillet": job_fillet, "split": job_split, "join": job_join, "unjoin": job_unjoin, "boolean": job_boolean, "push_pull": job_push_pull, "rotate_face": job_rotate_face, "move_face": job_move_face, "replace_face": job_replace_face, "extrude_face": job_extrude_face,
+def job_measure(job):
+    """What a body measures (measurebg)."""
+    from massprops import measures
+    return measures(load(job["brep"]), 1e-6)
+
+
+JOBS = {"mesh": job_mesh, "measure": job_measure, "subd_solve": job_subd_solve, "retarget": job_retarget, "edge_fillet": job_edge_fillet, "trim": job_trim, "untrim_region": job_untrim_region, "untrim_preview": job_untrim_preview, "fillet": job_fillet, "split": job_split, "join": job_join, "unjoin": job_unjoin, "boolean": job_boolean, "push_pull": job_push_pull, "rotate_face": job_rotate_face, "move_face": job_move_face, "replace_face": job_replace_face, "extrude_face": job_extrude_face,
         "flip": job_flip, "cap_solid": job_cap_solid, "boundary_fill": job_boundary_fill, "offset": job_offset, "thicken": job_thicken, "shell": job_shell, "remove_fillets": job_remove_fillets, "merge_faces": job_merge_faces, "remove_faces": job_remove_faces,
         "mesh_to_brep": job_mesh_to_brep, "face_cvs": job_face_cvs, "imprint": job_imprint}
 

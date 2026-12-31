@@ -166,10 +166,17 @@ def _infer_natural(obj):
         return False
 
 
-def set_geometry_text(obj, text, context=None, keep_untrimmed=True, detail=1.0, mesh=True):
+def set_imported(obj, text, detail):
+    """The geometry of a new object, its mesh and the overlay's data to follow (importmesh). detail: PROP_DETAIL. The B-rep itself is read back when something first asks for it (get_brep)."""
+    obj[PROP_BREP] = text
+    obj[PROP_NATURAL] = 0
+    obj[PROP_REV] = _new_rev(obj)
+    set_detail(obj, detail)
+
+
+def set_geometry_text(obj, text, context=None, keep_untrimmed=True, detail=1.0):
     """Replace an object's B-rep with kernel ASCII (e.g. a worker result). detail: see PROP_DETAIL (any other change
-    of the geometry gives the body its own full detail back). mesh False: the caller sees to the mesh. -> the
-    overlay's edges and nets (display)."""
+    of the geometry gives the body its own full detail back)."""
     if keep_untrimmed and PROP_UNTRIM not in obj and PROP_BREP in obj:
         obj[PROP_UNTRIM] = obj[PROP_BREP]
         obj[PROP_UNTRIM + "_natural"] = obj.get(PROP_NATURAL, 0)
@@ -177,13 +184,10 @@ def set_geometry_text(obj, text, context=None, keep_untrimmed=True, detail=1.0, 
     obj[PROP_BREP] = text
     obj[PROP_NATURAL] = 0
     obj[PROP_REV] = _new_rev(obj)
-    disp = _display_data(brep)
-    obj[PROP_DISP] = json.dumps(disp)
+    obj[PROP_DISP] = json.dumps(_display_data(brep))
     _cache[obj.session_uid] = (obj[PROP_REV], brep)
     set_detail(obj, detail)
-    if mesh:
-        write_mesh(obj, brep, context)
-    return disp
+    write_mesh(obj, brep, context)
 
 
 # --------------------------------------------------------------------------
@@ -1163,6 +1167,23 @@ def edge_params(e, n=40):
     return ts
 
 
+def _edge_line(e, n):
+    """edge_params' points of a B-rep edge, for drawing. A straight edge (two CVs, most of a machine part's) is
+    interpolated here: a kernel call per point was most of the work."""
+    _, ext = _k()
+    c = e.curve()
+    d = ext.curve_cvs(c)
+    if int(d["degree"]) != 1 or len(d["points"]) != 2:
+        return [list(e.point_at(t)) for t in edge_params(e, n)]
+    t0, t1 = e.parameter_range()
+    a, b = c.parameter_range()
+    if not b > a:
+        return [list(e.point_at(t)) for t in edge_params(e, n)]
+    A, B = np.array(d["points"], float)
+    s = (t0 + (t1 - t0) * np.arange(n) / (n - 1) - a) / (b - a)
+    return (A * (1.0 - s)[:, None] + B * s[:, None]).tolist()
+
+
 def _display_data(brep):
     """Edge polylines and CV nets in local space, for the overlay."""
     _, ext = _k()
@@ -1171,7 +1192,7 @@ def _display_data(brep):
     for e in brep.edges():
         poly = []
         try:
-            poly = [list(e.point_at(t)) for t in edge_params(e, n)]
+            poly = _edge_line(e, n)
         except Exception:
             try:  # some edges (e.g. fillet rails) only evaluate through their curve
                 c = e.curve()
@@ -1289,13 +1310,13 @@ def _shape(text):
     return _last_shape[1:]
 
 
-def _mesh_key(obj, brep, *settings):
+def _mesh_key(obj, brep, *settings, shape=None):
     """The key obj's mesh is remembered by: that of one of the same shape if there is one. None: not remembered (a
     textured body needs the kernel's triangles; one surface is meshed as quickly as it is compared)."""
     text = obj.get(PROP_BREP)
     if not isinstance(text, str) or "nproto_tex" in obj.keys() or brep.face_count() < 2:
         return None
-    rest, nums = _shape(text)
+    rest, nums = _shape(text) if shape is None else shape
     head = (rest, is_natural(obj)) + settings
     for key in reversed(_meshes):
         if key[:-1] == head:
@@ -1306,21 +1327,26 @@ def _mesh_key(obj, brep, *settings):
 
 
 def _remember_mesh(key, *entry):
-    def size(m):
-        return sum(a.nbytes for a in m if isinstance(a, np.ndarray))
     _meshes.pop(key, None)
-    _meshes[key] = entry
-    total = sum(map(size, _meshes.values()))
+    _meshes[key] = entry + (sum(a.nbytes for a in entry if isinstance(a, np.ndarray)),)
+    total = sum(m[-1] for m in _meshes.values())
     while total > MESH_MEMORY:
-        total -= size(_meshes.popitem(last=False)[1])
+        total -= _meshes.popitem(last=False)[1][-1]
 
 
 # -- meshes made elsewhere (importmesh) ---------------------------------------
 # An entry is what _meshes holds first: (points, normals, triangles, corner normals or None, s it took).
 
-def remembered_mesh(obj, brep, settings):
-    """The entry of a mesh made of the same shape before, or None. settings: body_settings."""
-    hit = _meshes.get(_mesh_key(obj, brep, *settings, False))
+def mesh_key(obj, brep, settings, shape=None):
+    """(the key obj's exact mesh is remembered by or None, its B-rep's numbers). settings: body_settings. shape:
+    _shape of its text, if known."""
+    key = _mesh_key(obj, brep, *settings, False, shape=shape)
+    return key, None if key is None else (shape or _shape(obj[PROP_BREP]))[1]
+
+
+def remembered_mesh(key):
+    """The entry of a mesh made of the same shape before, or None. key: mesh_key's."""
+    hit = _meshes.get(key[0])
     return None if hit is None else hit[:5]
 
 
@@ -1341,14 +1367,13 @@ def kernel_mesh(brep, settings):
             time.perf_counter() - t0)
 
 
-def put_mesh(obj, brep, settings, entry):
-    """Give obj the mesh of an entry, and remember it."""
+def put_mesh(obj, brep, key, entry):
+    """Give obj the mesh of an entry, and remember it. key: mesh_key's."""
     set_waits(obj, W_PREVIEW | W_DRAFT, False)
     _write_remembered(obj, *entry[:4])
     _exact_cost[obj.session_uid] = (brep.face_count(), entry[4])
-    key = _mesh_key(obj, brep, *settings, False)
-    if key is not None:
-        _remember_mesh(key, *entry, _shape(obj[PROP_BREP])[1])
+    if key[0] is not None:
+        _remember_mesh(key[0], *entry, key[1])
 
 
 def write_mesh(obj, brep, context=None, exact=False):

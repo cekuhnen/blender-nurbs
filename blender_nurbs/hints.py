@@ -147,6 +147,16 @@ def _area_key(area):
         return id(area)
 
 
+def _readout_switched(prefs, context):
+    from . import measurebg
+    if not prefs.selection_readout:
+        measurebg.halt()
+    for w in context.window_manager.windows:
+        for a in w.screen.areas:
+            if a.type == 'VIEW_3D':
+                a.tag_redraw()
+
+
 def _prefs():
     try:
         a = bpy.context.preferences.addons.get(__package__)
@@ -346,9 +356,8 @@ class NPROTO_AP_preferences(bpy.types.AddonPreferences):
         name="Selection Readout", default=True,
         description="Show what the selection measures at the bottom right of the 3D view: the length of picked "
                     "edges and curves, the area of picked faces, a solid's volume, area and centroid (the "
-                    "Analyze panel shows it too, with Copy)",
-        update=lambda s, c: [a.tag_redraw() for w in c.window_manager.windows for a in w.screen.areas
-                             if a.type == 'VIEW_3D'])
+                    "Analyze panel shows it too, with Copy). Off: nothing is measured by itself",
+        update=lambda s, c: _readout_switched(s, c))
     selection_centroid: BoolProperty(
         name="Mark Centroid", default=False,
         description="Mark a selected solid's centroid in the 3D view, with the Centroid Marker picked beside "

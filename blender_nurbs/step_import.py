@@ -1525,7 +1525,7 @@ def _build_scene(context, path, res, rep, placement, origin, detail, progress):
     (context.collection or context.scene.collection).children.link(coll)
     objs = []
     ratio = _size_ratios(res) if detail == 'MODEL' else {}
-    texts = {}
+    made = {}
     centred = {}
     from .importmesh import Mesher
     with Mesher(context, len(res), sum(b.face_count() for _, b, _, _ in res)) as mesher:
@@ -1548,21 +1548,18 @@ def _build_scene(context, path, res, rep, placement, origin, detail, progress):
             elif placement == 'ORIGINAL' and np.abs(M - np.eye(4)).max() > 1e-12:
                 # origin at the world origin, the body stays where the assembly puts it:
                 # the placement goes into the geometry
-                if key not in texts:
-                    geo = store.moved_copy(brep, M)
-                    texts[key] = store.brep_to_text(geo)
-                geo, M = None, np.eye(4)
+                geo, M = store.moved_copy(brep, M) if key not in made else None, np.eye(4)
             else:
                 geo, M = brep, np.eye(4) if placement == 'WORLD' else M
-            if key not in texts:
-                texts[key] = store.brep_to_text(geo)
+            if key not in made:                    # (what the instances of one part share)
+                made[key] = geo, store.brep_to_text(geo)
+            geo, text = made[key]
             me = bpy.data.meshes.new(name)
             obj = bpy.data.objects.new(name, me)
             coll.objects.link(obj)
             obj.matrix_world = Matrix([list(r) for r in M])
-            disp = store.set_geometry_text(obj, texts[key], context, keep_untrimmed=False,
-                                           detail=ratio.get(id(brep), 1.0), mesh=False)
-            mesher.add(obj, store.get_brep(obj), disp)
+            store.set_imported(obj, text, ratio.get(id(brep), 1.0))
+            mesher.add(obj, geo)
             obj["nproto_step_source"] = os.path.basename(path)
             objs.append(obj)
         mesher.finish(progress)

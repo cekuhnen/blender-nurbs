@@ -257,6 +257,9 @@ jobs:
           "$BLENDER" -b --factory-startup --python tests/test_step_workers.py 2>&1 | tee stepworkers.log
           grep -E "^FAIL" stepworkers.log || true
           grep -q "^ALL OK" stepworkers.log
+          "$BLENDER" -b --factory-startup --python tests/test_measure_background.py 2>&1 | tee measurebg.log
+          grep -E "^FAIL" measurebg.log || true
+          grep -q "^ALL OK" measurebg.log
           "$BLENDER" -b --factory-startup --python tests/test_loft_rebuild.py 2>&1 | tee loftrebuild.log
           grep -E "^FAIL" loftrebuild.log || true
           grep -q "^ALL OK" loftrebuild.log
