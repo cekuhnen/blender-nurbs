@@ -245,6 +245,21 @@ jobs:
           "$BLENDER" -b --factory-startup --python tests/test_shell.py 2>&1 | tee shell.log
           grep -E "^FAIL" shell.log || true
           grep -q "^ALL OK" shell.log
+          "$BLENDER" -b --factory-startup --python tests/test_thicken.py 2>&1 | tee thicken.log
+          grep -E "^FAIL" thicken.log || true
+          grep -q "^ALL OK" thicken.log
+          "$BLENDER" -b --factory-startup --python tests/test_step_repeats.py 2>&1 | tee steprepeats.log
+          grep -E "^FAIL" steprepeats.log || true
+          grep -q "^ALL OK" steprepeats.log
+          "$BLENDER" -b --factory-startup --python tests/test_step_reader.py 2>&1 | tee stepreader.log
+          grep -E "^FAIL" stepreader.log || true
+          grep -q "^ALL OK" stepreader.log
+          "$BLENDER" -b --factory-startup --python tests/test_step_workers.py 2>&1 | tee stepworkers.log
+          grep -E "^FAIL" stepworkers.log || true
+          grep -q "^ALL OK" stepworkers.log
+          "$BLENDER" -b --factory-startup --python tests/test_measure_background.py 2>&1 | tee measurebg.log
+          grep -E "^FAIL" measurebg.log || true
+          grep -q "^ALL OK" measurebg.log
           "$BLENDER" -b --factory-startup --python tests/test_loft_rebuild.py 2>&1 | tee loftrebuild.log
           grep -E "^FAIL" loftrebuild.log || true
           grep -q "^ALL OK" loftrebuild.log
@@ -311,6 +326,12 @@ jobs:
           "$BLENDER" -b --factory-startup --python tests/test_extend_options.py 2>&1 | tee extendopt.log
           grep -E "^FAIL" extendopt.log || true
           grep -q "^ALL OK" extendopt.log
+          "$BLENDER" -b --factory-startup --python tests/test_sketchsolve.py 2>&1 | tee sketchsolve.log
+          grep -E "^FAIL" sketchsolve.log || true
+          grep -q "^ALL OK" sketchsolve.log
+          "$BLENDER" -b --factory-startup --python tests/test_sketchui.py 2>&1 | tee sketchui.log
+          grep -E "^FAIL" sketchui.log || true
+          grep -q "^ALL OK" sketchui.log
 
   # After the tests, so the Linux test job has put Blender in the cache.
   package:

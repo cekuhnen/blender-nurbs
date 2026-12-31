@@ -134,6 +134,40 @@ def spline_el(obj, ref):
     return curve_el(features.input_curve(obj, ref), key=("S", obj.name, ref), what="curve")
 
 
+def piece_ranges(kc):
+    """[(t0, t1)] of the pieces a kernel curve is made of -- cut where it may
+    kink, at its inner knots of full multiplicity (a polyline's corners, the
+    joints of a chain of lines and arcs) -- or [] when it is one piece."""
+    _, ext = store._k()
+    d = ext.curve_cvs(kc)
+    deg, U = int(d["degree"]), [float(u) for u in d["knots"]]
+    lo, hi = U[deg], U[len(U) - deg - 1]
+    tol = 1e-12 * max(1.0, abs(hi - lo))
+    brk = [u for u in sorted({u for u in U if lo + tol < u < hi - tol}) if sum(1 for x in U if abs(x - u) <= tol) >= deg]
+    if not brk:
+        return []
+    e = [lo] + brk + [hi]
+    return list(zip(e[:-1], e[1:]))
+
+
+def piece_el(obj, ref, P):
+    """The element of the one piece of a curve spline nearest the world point
+    P (a segment of a polyline, a line or arc of a chain; "piece": its
+    number), or None when the curve is one piece."""
+    from . import features, linesolve
+    if obj is None or obj.type != 'CURVE':
+        return None
+    kc = features.input_curve(obj, ref)
+    rng = piece_ranges(kc)
+    if not rng:
+        return None
+    t = linesolve.nearest_t(linesolve.kernel_curve(kc, store._k()[0]), np.asarray(P, float))
+    k = min(range(len(rng)), key=lambda i: max(rng[i][0] - t, t - rng[i][1], 0.0))
+    el = curve_el(features._sub_curve(kc, *rng[k]), key=("S", obj.name, ref), what="curve")
+    el["piece"] = k
+    return el
+
+
 def _lines_point(S, N):
     """The point nearest all the lines (S_i along N_i), least squares, and the rank."""
     A = np.zeros((3, 3))

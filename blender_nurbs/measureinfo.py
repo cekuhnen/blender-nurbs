@@ -23,7 +23,9 @@ scale (and a mirror) is applied to the local values (lengths x s, areas x s²,
 volumes x s³), so moving or turning a body costs nothing; a non-uniform scale
 measures a moved copy, a shear is refused. Readings are cached per object
 (its geometry revision, transform and picks) and only recomputed when one of
-those changes. Nothing in the scene changes.
+those changes. More than eight bodies not measured yet (an assembly after its
+import) are measured in worker processes; the panel counts them meanwhile. More than fifty bodies wait for the
+Measure button in the Analyze panel. Switched off, nothing is measured. Nothing in the scene changes.
 """
 
 import math
@@ -33,16 +35,20 @@ import numpy as np
 
 import bpy
 
-from . import store
+from . import measurebg, store
+from .kernel.massprops import measures
 
 ACC = 1e-6                  # relative accuracy of the kernel's area / volume / length
 FAST = 0.015                # s: a body measured faster than this is measured live
+MANY = 8                    # more bodies than this to measure for one readout: in worker processes (measurebg)
+ASK = 50                    # more selected bodies than this are measured only on request (the Measure button)
 SETTLE = 0.25               # s: a slower one once it has stayed unchanged this long
 _GL = np.polynomial.legendre.leggauss(12)
 _cache = {}                 # object name -> (key, reading)
 _errors = set()             # (object name, message) already printed
 _cost = {}                  # object name -> seconds its last reading took
 _seen = {}                  # object name -> (key, time first seen) of a change not yet measured
+_asked = set()              # session_uids of the bodies the Measure button was pressed for
 _pairs = {}                 # what two picked things measure against each other: key -> reading
 
 
@@ -248,11 +254,12 @@ def body_reading(obj, faces=(), edges=()):
     M = np.array(geom.world_matrix(obj), float)
     s, sim = _scale(obj, M)
     if sim:
-        b, f_len, f_area, f_vol = store.get_brep(obj), s, s * s, s ** 3
+        b, f_len, f_area, f_vol = None, s, s * s, s ** 3
     else:
         b, f_len, f_area, f_vol = _world_brep(obj, M), 1.0, 1.0, 1.0
     out = {"object": obj.name}
     if faces or edges:
+        b = b if b is not None else store.get_brep(obj)
         F, E = b.faces(), b.edges()
         faces = [i for i in faces if 0 <= i < len(F)]
         edges = [i for i in edges if 0 <= i < len(E)]
@@ -261,19 +268,26 @@ def body_reading(obj, faces=(), edges=()):
         out["face_radii"] = [_scaled_r(_safe(face_radius, F[i]), f_len) for i in faces]
         out["edge_arcs"] = [_scaled_r(_safe(edge_arc, E[i]), f_len) for i in edges]
         return out
-    solid = bool(b.is_manifold_solid())
+    mp = measurebg.known(obj) if sim else None        # (its own space: a moved body isn't measured again)
+    if mp is None:
+        mp = measures(b if b is not None else store.get_brep(obj), ACC)
+        if sim:
+            measurebg.keep(obj, mp)
+    if "error" in mp:
+        raise RuntimeError(mp["error"])
+    solid = mp["solid"]
     out["solid"] = solid
     if solid:
-        mp = b.mass_properties(ACC)
         c = np.array(mp["centroid"], float)
         out["volume"] = abs(float(mp["volume"])) * f_vol
         out["area"] = float(mp["area"]) * f_area
         out["centroid"] = (M[:3, :3] @ c + M[:3, 3]) if sim else c
         out["inertia"] = _inertia(mp, M, s, sim)
     else:
-        out["area"] = float(b.area(ACC)) * f_area
-        F = b.faces()
-        if len(F) <= SHEET_FACES:                 # a fillet surface on its own: its radius
+        out["area"] = mp["area"] * f_area
+        b = b if b is not None else store.get_brep(obj)
+        if b.face_count() <= SHEET_FACES:         # a fillet surface on its own: its radius
+            F = b.faces()
             out["face_radii"] = [_scaled_r(_safe(face_radius, f), f_len) for f in F]
     return out
 
@@ -328,7 +342,7 @@ def curve_reading(obj):
 def _key(obj):
     """What a reading depends on: the geometry, the transform, the picks."""
     from . import geom, subsel
-    M = tuple(round(x, 12) for row in geom.world_matrix(obj) for x in row)
+    M = geom.world_matrix(obj).freeze()
     if store.is_nurbs(obj):
         return ("N", obj.get(store.PROP_REV, 0), M, obj.get(subsel.PROP), obj.select_get())
     pts = []
@@ -399,17 +413,56 @@ def measurable(obj):
     return obj is not None and (store.is_nurbs(obj) or (obj.type == 'CURVE' and len(obj.data.splines) > 0))
 
 
+def _unmeasured(obj):
+    """Whether a reading of the whole body obj would have to ask the kernel."""
+    from . import geom, subsel
+    if not store.is_nurbs(obj) or measurebg.known(obj) is not None or obj.get(subsel.PROP):
+        return False
+    return _similarity(np.array(geom.world_matrix(obj), float))[1]
+
+
+def _new(obj):
+    """Whether the whole body obj has no reading yet, and nobody asked for one."""
+    from . import geom
+    if obj.session_uid in _asked:
+        return False
+    if measurebg.known(obj) is not None and _similarity(np.array(geom.world_matrix(obj), float))[1]:
+        return False
+    hit = _cache.get(obj.name)                 # (one stretched unevenly is measured as it stands: only here)
+    return hit is None or hit[0] != _key(obj)
+
+
+def _whole(objs):
+    """The bodies of objs with nothing picked on them."""
+    from . import subsel
+    return [o for o in objs if store.is_nurbs(o) and not o.get(subsel.PROP)]
+
+
 def gather(context, settle=False):
     """The selection's totals:
     {"edges": [..], "faces": [..], "curves": [..], "solids": [(volume, area, centroid)],
      "sheets": [area], "errors": [(name, msg)], "stale": bool}, or None when
     nothing measurable is selected. settle: slow bodies wait until they stop
-    changing (see _reading); "stale" says some value is an old one."""
+    changing (see _reading); "stale" says some value is an old one; more than ASK
+    bodies wait for the Measure button ("ask": how many)."""
     objs = [o for o in context.selected_objects if measurable(o)]
     if not objs:
         return None
     info = {"edges": [], "faces": [], "curves": [], "solids": [], "sheets": [], "errors": [], "stale": False,
             "edge_arcs": [], "face_radii": [], "curve_arcs": [], "sheet_radii": [], "bodies": []}
+    if settle and len(objs) > ASK:
+        whole = _whole(objs)
+        if len(whole) > ASK and any(_new(o) for o in whole):
+            measurebg.halt()                   # (what an earlier selection still had to measure)
+            info["stale"], info["ask"] = True, len(whole)
+            return info
+    if settle and (len(objs) > MANY or measurebg.busy()) and not bpy.app.background:      # (a background Blender runs no timers)
+        todo = [o for o in objs if _unmeasured(o)]
+        if len(todo) > MANY or todo and measurebg.busy():
+            measurebg.want(todo)
+            info["stale"] = True
+            info["measuring"] = len(objs) - len(todo), len(objs)
+            return info
     for o in sorted(objs, key=lambda o: o.name):
         r = _reading(o, settle)
         info["stale"] |= bool(r.get("stale"))
@@ -740,6 +793,10 @@ def rows(context, info, detail=False):
     panel, Copy): the moments of inertia too."""
     if not info:
         return []
+    if info.get("ask"):
+        return [(f"{info['ask']} bodies", "Not measured: Analyze > Selection > Measure")]
+    if info.get("measuring"):
+        return [("Measuring", "{} of {}".format(*info["measuring"]))]
     out = []
     if info["edges"]:
         n = len(info["edges"])
@@ -825,7 +882,9 @@ def enabled(context=None):
 
 def current(context):
     """The selection's info for the view and the panel (cached per object;
-    slow bodies settle first)."""
+    slow bodies settle first); None when the readout is switched off."""
+    if not enabled(context):
+        return None
     try:
         return gather(context, settle=True)
     except Exception as exc:
@@ -998,6 +1057,7 @@ def _cross(region, rv3d, P, r):
 def draw_panel(col, context):
     """The readout in the Analyze panel, with Copy and the on-screen switch."""
     from . import hints
+    on = enabled(context)
     info = current(context)
     lines = rows(context, info, detail=True)
     box = col.box()
@@ -1008,12 +1068,25 @@ def draw_panel(col, context):
         head.prop(p, "selection_readout", text="", icon='HIDE_OFF' if p.selection_readout else 'HIDE_ON',
                   emboss=False)
     sub = head.row(align=True)
-    sub.enabled = bool(lines)
-    if info and info.get("pair") is not None:
+    sub.enabled = bool(lines) or not on
+    objs = [] if on else [o for o in context.selected_objects if measurable(o)]
+    if info and info.get("pair") is not None or not on and pair_refs(context):
         sub.operator("nproto.measure_pin_selection", text="", icon='PINNED', emboss=False)
-    if info and (info["edges"] or info["curves"]):
+    if info and (info["edges"] or info["curves"]) or any(not store.is_nurbs(o) or _picked(o)[1] for o in objs):
         sub.operator("nproto.measure_pin_comb", text="", icon='IPO_ELASTIC', emboss=False)
-    sub.operator("nproto.measure_copy", text="", icon='COPYDOWN', emboss=False)
+    r = sub.row(align=True)
+    r.enabled = on and not (info and (info.get("ask") or info.get("measuring")))
+    r.operator("nproto.measure_copy", text="", icon='COPYDOWN', emboss=False)
+    if not on or info and info.get("ask"):      # nothing measured: the material can be set all the same
+        if on:
+            box.label(text=f"{info['ask']} bodies")
+            box.operator("nproto.measure_selection", icon='DRIVER_DISTANCE')
+        else:
+            box.label(text="Off: nothing is measured")
+        ob = context.active_object
+        if ob is not None and ob.select_get() and _whole([ob]) and _closed(ob):
+            _material_rows(box, ob, len(_whole(context.selected_objects)))
+        return
     if not lines:
         box.label(text="Select curves, bodies, or pick faces / edges")
         return
@@ -1046,6 +1119,14 @@ def draw_panel(col, context):
         _material_rows(box, ob, len(info["bodies"]))
 
 
+def _closed(ob):
+    from .ops import _is_solid
+    try:
+        return bool(_is_solid(ob))
+    except Exception:
+        return False
+
+
 def _material_rows(box, ob, n):
     """The solid's material and density (several solids: the active one's;
     Alt sets them all)."""
@@ -1057,6 +1138,26 @@ def _material_rows(box, ob, n):
     r.prop(ob, "nproto_density", text="kg/m³")
 
 
+class NPROTO_OT_measure_selection(bpy.types.Operator):
+    """Measure all selected bodies (volume, area, centroid, mass). With more than fifty selected it takes some
+    seconds, in the background, so it isn't done by itself"""
+    bl_idname = "nproto.measure_selection"
+    bl_label = "Measure"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        if not enabled(context):
+            self.report({'WARNING'}, "The selection readout is switched off")
+            return {'CANCELLED'}
+        uids = {o.session_uid for o in _whole(context.selected_objects)}
+        if not uids:
+            self.report({'WARNING'}, "No bodies selected")
+            return {'CANCELLED'}
+        _asked.update(uids)
+        _settled()                             # (redraws: the readout starts it)
+        return {'FINISHED'}
+
+
 class NPROTO_OT_measure_copy(bpy.types.Operator):
     """Copy what the selection measures (lengths, areas, volume, centroid) to
     the clipboard, one reading a line, and write it to the Info log"""
@@ -1065,6 +1166,13 @@ class NPROTO_OT_measure_copy(bpy.types.Operator):
     bl_options = {'REGISTER'}
 
     def execute(self, context):
+        if not enabled(context):
+            self.report({'WARNING'}, "The selection readout is switched off")
+            return {'CANCELLED'}
+        info = current(context)
+        if info and (info.get("ask") or info.get("measuring")):
+            self.report({'WARNING'}, "Still measuring" if info.get("measuring") else "Not measured yet: press Measure")
+            return {'CANCELLED'}
         txt = text(context)
         if not txt:
             self.report({'WARNING'}, "Nothing measurable selected")
@@ -1074,7 +1182,7 @@ class NPROTO_OT_measure_copy(bpy.types.Operator):
         return {'FINISHED'}
 
 
-classes = (NPROTO_OT_measure_copy,)
+classes = (NPROTO_OT_measure_selection, NPROTO_OT_measure_copy)
 
 
 def register():
