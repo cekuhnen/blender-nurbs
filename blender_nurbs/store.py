@@ -166,8 +166,17 @@ def _infer_natural(obj):
         return False
 
 
-def set_geometry_text(obj, text, context=None, keep_untrimmed=True):
-    """Replace an object's B-rep with kernel ASCII (e.g. a worker result)."""
+def set_imported(obj, text, detail):
+    """The geometry of a new object, its mesh and the overlay's data to follow (importmesh). detail: PROP_DETAIL. The B-rep itself is read back when something first asks for it (get_brep)."""
+    obj[PROP_BREP] = text
+    obj[PROP_NATURAL] = 0
+    obj[PROP_REV] = _new_rev(obj)
+    set_detail(obj, detail)
+
+
+def set_geometry_text(obj, text, context=None, keep_untrimmed=True, detail=1.0):
+    """Replace an object's B-rep with kernel ASCII (e.g. a worker result). detail: see PROP_DETAIL (any other change
+    of the geometry gives the body its own full detail back)."""
     if keep_untrimmed and PROP_UNTRIM not in obj and PROP_BREP in obj:
         obj[PROP_UNTRIM] = obj[PROP_BREP]
         obj[PROP_UNTRIM + "_natural"] = obj.get(PROP_NATURAL, 0)
@@ -177,6 +186,7 @@ def set_geometry_text(obj, text, context=None, keep_untrimmed=True):
     obj[PROP_REV] = _new_rev(obj)
     obj[PROP_DISP] = json.dumps(_display_data(brep))
     _cache[obj.session_uid] = (obj[PROP_REV], brep)
+    set_detail(obj, detail)
     write_mesh(obj, brep, context)
 
 
@@ -375,6 +385,35 @@ def _crease_pieces(surf, angle_deg, v_rows=None):
             pieces.append(ext.surface_from_cvs(du, dv, [tuple(map(float, x)) for x in Pq.reshape(-1, 3)], Ur, Uc,
                                                [float(w) for w in Wq.ravel()] if rational else None))
     return pieces
+
+
+PROP_DETAIL = "nproto_detail"   # how many times larger the model a body came in with is than the body: its mesh is
+                                # as fine as the model asks, not as its own size does. None: the body's own size
+
+
+def set_detail(obj, ratio):
+    if ratio > 1.0:
+        obj[PROP_DETAIL] = float(ratio)
+    elif PROP_DETAIL in obj:
+        del obj[PROP_DETAIL]
+
+
+def body_settings(obj, context=None):
+    """(chord, angle, edge angle, max edge) obj is meshed with: the scene's settings, wider for a small part of a
+    large model (PROP_DETAIL). Relative to its own size, every bolt of a boat would get as many triangles as the
+    hull. The edge length is kept relative to the model; the angles grow with the square root of the ratio, which
+    keeps the height of the arcs over their chords the same (so do the slits between neighbours), within limits that
+    leave a small part looking round from near. The chord height stays relative to the body: more of it took the
+    roundness off thin bent tubes, long next to their radius (their mesh 16 % off in volume)."""
+    chord, angle = tess_settings(context)
+    edge_angle, max_edge = edge_angle_setting(context), max_edge_setting(context)
+    r = float(obj.get(PROP_DETAIL, 1.0))
+    if r > 1.0:
+        k = r ** 0.5
+        angle = max(angle, min(angle * min(k, 2.0), 15.0))
+        edge_angle = max(edge_angle, min(edge_angle * min(k, 5.0), 15.0))
+        max_edge = max_edge and max(max_edge, min(max_edge * r, 1.0))
+    return chord, angle, edge_angle, max_edge
 
 
 LAST_RAW = [0]     # triangles the kernel gave the last _tessellate (facetex: which face each one is on)
@@ -1128,6 +1167,23 @@ def edge_params(e, n=40):
     return ts
 
 
+def _edge_line(e, n):
+    """edge_params' points of a B-rep edge, for drawing. A straight edge (two CVs, most of a machine part's) is
+    interpolated here: a kernel call per point was most of the work."""
+    _, ext = _k()
+    c = e.curve()
+    d = ext.curve_cvs(c)
+    if int(d["degree"]) != 1 or len(d["points"]) != 2:
+        return [list(e.point_at(t)) for t in edge_params(e, n)]
+    t0, t1 = e.parameter_range()
+    a, b = c.parameter_range()
+    if not b > a:
+        return [list(e.point_at(t)) for t in edge_params(e, n)]
+    A, B = np.array(d["points"], float)
+    s = (t0 + (t1 - t0) * np.arange(n) / (n - 1) - a) / (b - a)
+    return (A * (1.0 - s)[:, None] + B * s[:, None]).tolist()
+
+
 def _display_data(brep):
     """Edge polylines and CV nets in local space, for the overlay."""
     _, ext = _k()
@@ -1136,7 +1192,7 @@ def _display_data(brep):
     for e in brep.edges():
         poly = []
         try:
-            poly = [list(e.point_at(t)) for t in edge_params(e, n)]
+            poly = _edge_line(e, n)
         except Exception:
             try:  # some edges (e.g. fillet rails) only evaluate through their curve
                 c = e.curve()
@@ -1254,13 +1310,13 @@ def _shape(text):
     return _last_shape[1:]
 
 
-def _mesh_key(obj, brep, *settings):
+def _mesh_key(obj, brep, *settings, shape=None):
     """The key obj's mesh is remembered by: that of one of the same shape if there is one. None: not remembered (a
     textured body needs the kernel's triangles; one surface is meshed as quickly as it is compared)."""
     text = obj.get(PROP_BREP)
     if not isinstance(text, str) or "nproto_tex" in obj.keys() or brep.face_count() < 2:
         return None
-    rest, nums = _shape(text)
+    rest, nums = _shape(text) if shape is None else shape
     head = (rest, is_natural(obj)) + settings
     for key in reversed(_meshes):
         if key[:-1] == head:
@@ -1271,20 +1327,59 @@ def _mesh_key(obj, brep, *settings):
 
 
 def _remember_mesh(key, *entry):
-    def size(m):
-        return sum(a.nbytes for a in m if isinstance(a, np.ndarray))
     _meshes.pop(key, None)
-    _meshes[key] = entry
-    total = sum(map(size, _meshes.values()))
+    _meshes[key] = entry + (sum(a.nbytes for a in entry if isinstance(a, np.ndarray)),)
+    total = sum(m[-1] for m in _meshes.values())
     while total > MESH_MEMORY:
-        total -= size(_meshes.popitem(last=False)[1])
+        total -= _meshes.popitem(last=False)[1][-1]
+
+
+# -- meshes made elsewhere (importmesh) ---------------------------------------
+# An entry is what _meshes holds first: (points, normals, triangles, corner normals or None, s it took).
+
+def mesh_key(obj, brep, settings, shape=None):
+    """(the key obj's exact mesh is remembered by or None, its B-rep's numbers). settings: body_settings. shape:
+    _shape of its text, if known."""
+    key = _mesh_key(obj, brep, *settings, False, shape=shape)
+    return key, None if key is None else (shape or _shape(obj[PROP_BREP]))[1]
+
+
+def remembered_mesh(key):
+    """The entry of a mesh made of the same shape before, or None. key: mesh_key's."""
+    hit = _meshes.get(key[0])
+    return None if hit is None else hit[:5]
+
+
+def kernel_mesh(brep, settings):
+    """The exact mesh of a B-rep as an entry, as _write_kernel_mesh makes it; None: not all triangles. Also run by
+    the worker, in a Python without Blender."""
+    t0 = time.perf_counter()
+    pts, nrm, tris = _tessellate(brep, *settings)
+    if not (isinstance(tris, np.ndarray) and tris.ndim == 2 and tris.shape[1] == 3):
+        return None
+    good = (tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 2] != tris[:, 0])
+    n_own = int(good[:LAST_RAW[0]].sum())
+    tris = tris[good]
+    loop_n = _corner_normals(brep, pts, nrm, tris.tolist(), n_own)
+    if loop_n is not None:
+        loop_n = np.array(loop_n, np.float32).reshape(-1, 3)
+    return (np.array(pts, np.float32), np.array(nrm, np.float32), tris.astype(np.int32), loop_n,
+            time.perf_counter() - t0)
+
+
+def put_mesh(obj, brep, key, entry):
+    """Give obj the mesh of an entry, and remember it. key: mesh_key's."""
+    set_waits(obj, W_PREVIEW | W_DRAFT, False)
+    _write_remembered(obj, *entry[:4])
+    _exact_cost[obj.session_uid] = (brep.face_count(), entry[4])
+    if key[0] is not None:
+        _remember_mesh(key[0], *entry, key[1])
 
 
 def write_mesh(obj, brep, context=None, exact=False):
     """obj's mesh from its B-rep. exact: at once, whatever it takes (see _coarse_first)."""
     set_waits(obj, W_PREVIEW | W_DRAFT, False)
-    chord, angle = tess_settings(context)
-    edge_angle, max_edge = edge_angle_setting(context), max_edge_setting(context)
+    chord, angle, edge_angle, max_edge = body_settings(obj, context)
     if "nproto_tex" not in obj.keys():          # (a textured body needs the kernel's triangles, one run per face)
         for src in MESH_SOURCES:
             try:
@@ -1571,7 +1666,6 @@ def _corner_normals(brep, pts, nrm, tris, n_raw=None, draft=False):
     crease |= _shallow_crease_vertices(P, bends)
     if not crease.any():
         return None
-    from .square import _foot
     sm, _ = _k()
     faces = brep.faces()
     # which face a triangle lies on: the nearest of the faces whose box holds
@@ -1625,7 +1719,7 @@ def _corner_normals(brep, pts, nrm, tris, n_raw=None, draft=False):
                         w = sm.surface_closest_point(s, tuple(map(float, P[v])))[1][0]
                         uv = (float(w.x), float(w.y)) if hasattr(w, "x") else (float(w[0]), float(w[1]))
                     except Exception:
-                        uv = _foot(s, P[v], None)
+                        uv = _square_foot(s, P[v], None)
                     n = np.array(f.outward_normal_at_uv(*uv), float)
                 n /= np.linalg.norm(n) or 1.0
                 if n @ tri_n[k] < 0:
@@ -1701,14 +1795,9 @@ def _shallow_crease_vertices(P, bends):
              and hi > SHARP_DEG and lo < CREASE_DEG + 5.0]
     if not edges or not len(P):
         return out
-    from mathutils import kdtree
     P = np.asarray(P, float)
     lo_, hi_ = P.min(axis=0), P.max(axis=0)
     eps = 1e-6 * (float(np.linalg.norm(hi_ - lo_)) or 1.0)
-    tree = kdtree.KDTree(len(P))
-    for i, p in enumerate(P):
-        tree.insert(p, i)
-    tree.balance()
     for pts in edges:
         a, b = pts[:-1], pts[1:]
         d = b - a
@@ -1720,15 +1809,17 @@ def _shallow_crease_vertices(P, bends):
         t_[1:-1] = np.linalg.norm(pts[2:] - 2.0 * pts[1:-1] + pts[:-2], axis=1)
         t_[0], t_[-1] = t_[1], t_[-2]
         sag = 0.25 * np.maximum(t_[:-1], t_[1:]) + eps
-        for k in range(len(a)):
-            if L2[k] <= 0.0:
-                continue
-            c, r = 0.5 * (a[k] + b[k]), 0.5 * math.sqrt(L2[k]) + sag[k]
-            for _co, i, _dist in tree.find_range(c, r):
-                q = P[i] - a[k]
-                t = min(1.0, max(0.0, float(q @ d[k]) / L2[k]))
-                if np.linalg.norm(q - t * d[k]) <= sag[k]:
-                    out[i] = True
+        real = L2 > 0.0
+        a, d, L2, sag = a[real], d[real], L2[real], sag[real]
+        if not len(a):
+            continue
+        pad = 1.001 * float(sag.max())              # only the vertices in the edge's own box, against all its chords
+        near = np.nonzero(np.all((P >= pts.min(axis=0) - pad) & (P <= pts.max(axis=0) + pad), axis=1) & ~out)[0]
+        for ids in np.array_split(near, len(near) // 1024 + 1):
+            q = P[ids][:, None] - a
+            t = np.clip(np.einsum("ijk,jk->ij", q, d) / L2, 0.0, 1.0)
+            q -= t[..., None] * d
+            out[ids[(np.einsum("ijk,ijk->ij", q, q) <= sag * sag).any(axis=1)]] = True
     return out
 
 
@@ -1773,9 +1864,13 @@ def _true_creases(brep, P, crease, band=0.01, m=7, bends=None):
     return out
 
 
+def _square_foot(*args):
+    from .square import _foot           # (here, not above: the worker has no Blender for it)
+    return _foot(*args)
+
+
 def _crease_normal(sm, faces, fi, surf_cache, flat_n, p, tri_n):
     """The exact normal of face fi at point p (on a crease), turned like the triangle's."""
-    from .square import _foot
     f = faces[fi]
     s = surf_cache.setdefault(fi, f.surface())
     try:
@@ -1791,7 +1886,7 @@ def _crease_normal(sm, faces, fi, surf_cache, flat_n, p, tri_n):
                 w = sm.surface_closest_point(s, tuple(map(float, p)))[1][0]
                 uv = (float(w.x), float(w.y)) if hasattr(w, "x") else (float(w[0]), float(w[1]))
             except Exception:
-                uv = _foot(s, p, None)
+                uv = _square_foot(s, p, None)
             n = np.array(f.outward_normal_at_uv(*uv), float)
         n /= np.linalg.norm(n) or 1.0
         return -n if n @ tri_n < 0 else n
@@ -1807,6 +1902,7 @@ def set_geometry(obj, geom, context=None):
     obj[PROP_REV] = _new_rev(obj)
     obj[PROP_DISP] = json.dumps(_display_data(brep))
     _cache[obj.session_uid] = (obj[PROP_REV], brep)
+    set_detail(obj, 1.0)
     write_mesh(obj, brep, context)
 
 

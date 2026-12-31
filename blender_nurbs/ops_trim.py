@@ -2117,6 +2117,64 @@ class NPROTO_OT_delete_faces(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def duplicate_faces(context, obj, idx, separate=False):
+    """Copies of obj's faces idx as new objects; obj itself is left alone.
+    Together, the faces stay one object, stitched where they meet; separate,
+    one object per face. Returns the new objects."""
+    n = store.get_brep(obj).face_count()
+    idx = sorted(set(int(i) for i in idx if 0 <= int(i) < n))
+    if not idx:
+        return []
+    M = geom.world_matrix(obj)
+    groups = [[i] for i in idx] if separate else [idx]
+    made = []
+    for g in groups:
+        name = f"{obj.name}_face{g[0]}" if len(g) == 1 else f"{obj.name}_faces"
+        o = store.new_object_text(context, name, keep_faces(obj, g), M)
+        for m in obj.data.materials:
+            o.data.materials.append(m)
+        made.append(o)
+    return made
+
+
+class NPROTO_OT_duplicate_faces(bpy.types.Operator):
+    """Copy the picked faces (Face mode) into a new object; the body they come
+    from stays as it is. Faces that meet stay stitched together in the copy.
+    Shift+D in Face mode does this and starts a move"""
+    bl_idname = "nproto.duplicate_faces"
+    bl_label = "Duplicate Faces"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    separate: BoolProperty(name="One Object per Face", default=False,
+                           description="Each picked face becomes an object of its own, instead of "
+                                       "one object with the picked faces stitched together")
+
+    def execute(self, context):
+        if not _kernel_ok(self):
+            return {'CANCELLED'}
+        from . import subsel
+        todo = [(o, subsel.picks(o, "FACE")) for o in context.selected_objects if store.is_nurbs(o)]
+        todo = [(o, f) for o, f in todo if f]
+        if not todo:
+            self.report({'WARNING'}, "Pick faces first (Face mode); Shift+D copies a whole body")
+            return {'CANCELLED'}
+        made, faces = [], 0
+        for obj, idx in todo:
+            try:
+                new = duplicate_faces(context, obj, idx, self.separate)
+            except Exception as exc:
+                self.report({'ERROR'}, f"{obj.name}: {exc}")
+                continue
+            faces += len(set(idx))
+            made += new
+            subsel.set_picks(obj, "FACE", [])
+        if not made:
+            return {'CANCELLED'}
+        _select_only(context, made)
+        self.report({'INFO'}, f"Duplicated {faces} face(s) into {len(made)} object(s)")
+        return {'FINISHED'}
+
+
 class NPROTO_OT_restore_inputs(bpy.types.Operator):
     """Undo the Join: delete the joined object and show the surfaces it was
     made from again. History steps on the joined object (e.g. edge fillets)
@@ -3341,5 +3399,5 @@ class NPROTO_OT_flip_normal(bpy.types.Operator):
 
 
 classes = (NPROTO_OT_trim, NPROTO_OT_untrim, NPROTO_OT_untrim_region, NPROTO_OT_fillet, NPROTO_OT_split, NPROTO_OT_join, NPROTO_OT_unjoin,
-           NPROTO_OT_delete_faces, NPROTO_OT_restore_inputs,
+           NPROTO_OT_delete_faces, NPROTO_OT_duplicate_faces, NPROTO_OT_restore_inputs,
            NPROTO_OT_edge_fillet, NPROTO_OT_boolean, NPROTO_OT_flip_normal, NPROTO_OT_boundary_fill)
