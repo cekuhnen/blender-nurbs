@@ -251,6 +251,9 @@ jobs:
           "$BLENDER" -b --factory-startup --python tests/test_step_repeats.py 2>&1 | tee steprepeats.log
           grep -E "^FAIL" steprepeats.log || true
           grep -q "^ALL OK" steprepeats.log
+          "$BLENDER" -b --factory-startup --python tests/test_step_reader.py 2>&1 | tee stepreader.log
+          grep -E "^FAIL" stepreader.log || true
+          grep -q "^ALL OK" stepreader.log
           "$BLENDER" -b --factory-startup --python tests/test_loft_rebuild.py 2>&1 | tee loftrebuild.log
           grep -E "^FAIL" loftrebuild.log || true
           grep -q "^ALL OK" loftrebuild.log
