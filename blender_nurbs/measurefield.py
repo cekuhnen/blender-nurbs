@@ -45,6 +45,9 @@ def pin_value(p, kind="LENGTH"):
     if kind == "NONE":
         kind = "LENGTH"
     d = measurepin._data(p)
+    if d.get("kind"):
+        from . import annotate
+        return annotate.pin_value(p, kind)
     if d.get("comb"):
         c = measurepin.comb(p)
         if c is None or kind != "LENGTH" or not math.isfinite(c["rmin"]):

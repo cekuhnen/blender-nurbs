@@ -2442,7 +2442,7 @@ class NPROTO_OT_offset(ValueDrag, AskValue, bpy.types.Operator):
         try:
             for o in [o for o in context.selected_objects if store.is_nurbs(o)]:
                 made.append(_make_result(context, o.name + "_offset", "offset", [(o, "U0")],
-                                         {"distance": self.distance}, geom.world_matrix(o)))
+                                         {"distance": self.distance, "by_normal": True}, geom.world_matrix(o)))
         except Exception as exc:
             self.report({'ERROR'}, f"Offset failed: {exc}")
             return {'CANCELLED'}
@@ -2540,7 +2540,7 @@ class NPROTO_OT_thicken(ValueDrag, AskValue, bpy.types.Operator):
         for o in [o for o in context.selected_objects if store.is_nurbs(o)]:
             try:
                 made.append(_make_result(context, o.name + "_thick", "thicken", [(o, "SURF")],
-                                         {"distance": self.distance, "symmetric": self.symmetric},
+                                         {"distance": self.distance, "symmetric": self.symmetric, "by_normal": True},
                                          geom.world_matrix(o)))
             except Exception as exc:
                 self.report({'ERROR'}, f"Thicken {o.name} failed: {exc}")
@@ -2647,7 +2647,7 @@ class NPROTO_OT_collect_inputs(bpy.types.Operator):
 
 
 class NPROTO_OT_rebuild(bpy.types.Operator):
-    """Rebuild selected NURBS objects from history, or re-tessellate them"""
+    """Rebuild selected NURBS objects from history, or mesh them again. A small part imported with a large model gets its own full mesh detail"""
     bl_idname = "nproto.rebuild"
     bl_label = "Rebuild / Re-tessellate"
     bl_options = {'REGISTER', 'UNDO'}
@@ -2658,6 +2658,7 @@ class NPROTO_OT_rebuild(bpy.types.Operator):
         for o in context.selected_objects:
             if store.is_nurbs(o):
                 try:
+                    store.set_detail(o, 1.0)
                     if not features.rebuild(o, context, force=True):
                         store.retessellate(o, context)
                 except Exception as exc:
