@@ -174,9 +174,10 @@ def set_imported(obj, text, detail):
     set_detail(obj, detail)
 
 
-def set_geometry_text(obj, text, context=None, keep_untrimmed=True, detail=1.0):
+def set_geometry_text(obj, text, context=None, keep_untrimmed=True, detail=1.0, size=None):
     """Replace an object's B-rep with kernel ASCII (e.g. a worker result). detail: see PROP_DETAIL (any other change
-    of the geometry gives the body its own full detail back)."""
+    of the geometry gives the body its own full detail back). size: what the mesh tolerances are relative to, when not
+    the B-rep's own size (mesh_detail)."""
     if keep_untrimmed and PROP_UNTRIM not in obj and PROP_BREP in obj:
         obj[PROP_UNTRIM] = obj[PROP_BREP]
         obj[PROP_UNTRIM + "_natural"] = obj.get(PROP_NATURAL, 0)
@@ -186,7 +187,8 @@ def set_geometry_text(obj, text, context=None, keep_untrimmed=True, detail=1.0):
     obj[PROP_REV] = _new_rev(obj)
     obj[PROP_DISP] = json.dumps(_display_data(brep))
     _cache[obj.session_uid] = (obj[PROP_REV], brep)
-    set_detail(obj, detail)
+    own = _diag(brep) if size else 0.0
+    set_detail(obj, detail, size / own if own > 0.0 else None)
     write_mesh(obj, brep, context)
 
 
@@ -391,11 +393,32 @@ PROP_DETAIL = "nproto_detail"   # how many times larger the model a body came in
                                 # as fine as the model asks, not as its own size does. None: the body's own size
 
 
-def set_detail(obj, ratio):
-    if ratio > 1.0:
-        obj[PROP_DETAIL] = float(ratio)
-    elif PROP_DETAIL in obj:
-        del obj[PROP_DETAIL]
+PROP_PIECE = "nproto_piece"     # how many times larger the body a piece was split from (Unjoin) is than the piece: it
+                                # is meshed as it was in the body (chord, edge length, no _refine_single). None: no piece
+
+
+def set_detail(obj, ratio, piece=None):
+    for prop, r in ((PROP_DETAIL, ratio if ratio > 1.0 else None), (PROP_PIECE, piece)):
+        if r is not None:
+            obj[prop] = float(r)
+        elif prop in obj:
+            del obj[prop]
+
+
+def _diag(brep):
+    lo, hi = (np.array(v, float) for v in brep.bounding_box())
+    return float(np.linalg.norm(hi - lo))
+
+
+def chord_scale(obj):
+    """How many times the scene's chord tolerance obj's mesh has (relative to obj's size)."""
+    return float(obj.get(PROP_PIECE, 1.0))
+
+
+def mesh_detail(obj):
+    """What obj's mesh tolerances come from, for the pieces it is split into: their set_geometry_text's detail and
+    size."""
+    return {"detail": float(obj.get(PROP_DETAIL, 1.0)), "size": _diag(get_brep(obj)) * chord_scale(obj)}
 
 
 def body_settings(obj, context=None):
@@ -404,7 +427,8 @@ def body_settings(obj, context=None):
     hull. The edge length is kept relative to the model; the angles grow with the square root of the ratio, which
     keeps the height of the arcs over their chords the same (so do the slits between neighbours), within limits that
     leave a small part looking round from near. The chord height stays relative to the body: more of it took the
-    roundness off thin bent tubes, long next to their radius (their mesh 16 % off in volume)."""
+    roundness off thin bent tubes, long next to their radius (their mesh 16 % off in volume). A piece split from a
+    body (PROP_PIECE) keeps all of the body's tolerances: it was meshed with them before."""
     chord, angle = tess_settings(context)
     edge_angle, max_edge = edge_angle_setting(context), max_edge_setting(context)
     r = float(obj.get(PROP_DETAIL, 1.0))
@@ -413,14 +437,15 @@ def body_settings(obj, context=None):
         angle = max(angle, min(angle * min(k, 2.0), 15.0))
         edge_angle = max(edge_angle, min(edge_angle * min(k, 5.0), 15.0))
         max_edge = max_edge and max(max_edge, min(max_edge * r, 1.0))
-    return chord, angle, edge_angle, max_edge
+    k = chord_scale(obj)
+    return chord * k, angle, edge_angle, max_edge and max_edge * k
 
 
 LAST_RAW = [0]     # triangles the kernel gave the last _tessellate (facetex: which face each one is on)
 
 
 def _tessellate(brep, chord, angle, edge_angle=None, max_edge_rel=1.0 / 30.0, natural=False, diag=None,
-                grid=False):
+                grid=False, refine=True):
     """edge_angle: separate (finer) angle tolerance for the edges. Neighbouring
     objects are tessellated independently; along a shared curved edge each
     mesh's chords cut inside the curve, leaving slits between the meshes. Fine
@@ -430,7 +455,8 @@ def _tessellate(brep, chord, angle, edge_angle=None, max_edge_rel=1.0 / 30.0, na
     tolerances refer to (default: the brep's own). grid: a natural brep may
     be meshed from its control points instead of by the kernel, several
     times quicker (anamesh.display_mesh; its triangles are the surface's
-    grid cells, the same tolerances hold)."""
+    grid cells, the same tolerances hold). refine: split the long triangles
+    of a single face (_refine_single); a face in a body never gets that."""
     if diag is None:
         bb = brep.bounding_box()
         try:
@@ -493,7 +519,7 @@ def _tessellate(brep, chord, angle, edge_angle=None, max_edge_rel=1.0 / 30.0, na
         print("NURBS: mesh repair skipped:", exc)
     if max_edge_rel:
         try:
-            if brep.face_count() == 1:
+            if refine and brep.face_count() == 1:
                 pts, nrm, tris = _refine_single(brep.faces()[0].surface(), pts, nrm, tris, max_edge_rel * diag,
                                                 max_angle=angle)
         except Exception as exc:
@@ -1425,7 +1451,7 @@ def _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, draft):
     elif draft:                     # half the triangles (27 -> 15 ms)
         chord, angle, edge_angle, max_edge = 2.0 * chord, 1.5 * angle, 1.5 * edge_angle, 2.0 * max_edge
     pts, nrm, tris = _tessellate(brep, chord, angle, edge_angle, max_edge, natural=is_natural(obj),
-                                 grid="nproto_tex" not in obj.keys())
+                                 grid="nproto_tex" not in obj.keys(), refine=PROP_PIECE not in obj)
     me = obj.data
     me.clear_geometry()
     faces = tris.tolist() if isinstance(tris, np.ndarray) else [list(map(int, t)) for t in tris]
@@ -1936,8 +1962,8 @@ def _discard(obj):
         bpy.data.meshes.remove(me)
 
 
-def new_object_text(context, name, text, matrix=None):
-    """New NURBS object from kernel ASCII brep text (local space = matrix)."""
+def new_object_text(context, name, text, matrix=None, detail=1.0, size=None):
+    """New NURBS object from kernel ASCII brep text (local space = matrix). detail, size: see set_geometry_text."""
     _expect_jobs()
     me = bpy.data.meshes.new(name)
     obj = bpy.data.objects.new(name, me)
@@ -1946,7 +1972,7 @@ def new_object_text(context, name, text, matrix=None):
     if matrix is not None:
         obj.matrix_world = matrix
     try:
-        set_geometry_text(obj, text, context, keep_untrimmed=False)
+        set_geometry_text(obj, text, context, keep_untrimmed=False, detail=detail, size=size)
     except Exception:
         _discard(obj)
         raise

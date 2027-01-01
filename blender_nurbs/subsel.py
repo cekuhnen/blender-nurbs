@@ -121,7 +121,7 @@ def _locate(obj, kind, i, anchor, size):
     k = int(np.argmin(ds))
     # only the same face / edge, found again after a renumbering (its point on
     # it, up to the tessellation); never a neighbour that took its place
-    return k if ds[k] < max(2e-3, 4.0 * store.tess_settings()[0]) * size else None
+    return k if ds[k] < max(2e-3, 4.0 * store.tess_settings()[0] * store.chord_scale(obj)) * size else None
 
 
 KINDS = ("FACE", "EDGE")

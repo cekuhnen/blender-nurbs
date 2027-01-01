@@ -2007,11 +2007,12 @@ def split_faces(context, obj, idx, op):
     M = geom.world_matrix(obj)
     texts = [keep_faces(obj, [i]) for i in idx]
     rest_text = keep_faces(obj, rest)
+    fine = store.mesh_detail(obj)             # the pieces are meshed as they were in the body
     _frozen(obj, op)
-    store.set_geometry_text(obj, rest_text, context, keep_untrimmed=False)
+    store.set_geometry_text(obj, rest_text, context, keep_untrimmed=False, **fine)
     made = []
     for i, text in zip(idx, texts):
-        o = store.new_object_text(context, f"{obj.name}_face{i}", text, M)
+        o = store.new_object_text(context, f"{obj.name}_face{i}", text, M, **fine)
         for m in obj.data.materials:
             o.data.materials.append(m)
         made.append(o)
@@ -2069,12 +2070,13 @@ class NPROTO_OT_unjoin(bpy.types.Operator):
                 hidden = [src.name for src, _ in h["inputs"] if src.hide_get()]
                 if hidden:
                     self.report({'INFO'}, "The Join's original surfaces stay hidden in the scene: " + ", ".join(hidden))
+            fine = store.mesh_detail(obj)     # the pieces are meshed as they were in the body
             _frozen(obj, self)
             M = geom.world_matrix(obj)
-            store.set_geometry_text(obj, texts[0], context, keep_untrimmed=False)
+            store.set_geometry_text(obj, texts[0], context, keep_untrimmed=False, **fine)
             made.append(obj)
             for i, text in enumerate(texts[1:], 1):
-                o = store.new_object_text(context, f"{obj.name}_face{i}", text, M)
+                o = store.new_object_text(context, f"{obj.name}_face{i}", text, M, **fine)
                 for m in obj.data.materials:
                     o.data.materials.append(m)
                 made.append(o)
