@@ -17,7 +17,7 @@ import tempfile
 
 import numpy as np
 
-from . import jobs, store
+from . import jobs, meshdetail, store
 from .repeats import Repeats
 
 MAX_WORKERS = 8
@@ -161,7 +161,7 @@ class Mesher:
 
     def add(self, obj, brep):
         """A body whose geometry is set (store.set_imported)."""
-        p = _Part(obj, brep, store.body_settings(obj, self.context))
+        p = _Part(obj, brep, meshdetail.import_settings(obj, self.context))
         if self.repeats is not None:
             p.disp = store._display_data(brep)
             p.key = store.mesh_key(obj, brep, p.settings)
@@ -217,7 +217,8 @@ class Mesher:
             if entry is None:       # (not all triangles, or an error to be told as always)
                 store.write_mesh(obj, p.brep, self.context, exact=True)
                 continue
-            store.put_mesh(obj, p.brep, p.key, entry)
+            store.put_mesh(obj, p.brep, p.key, entry, p.settings,
+                           meshdetail.same(p.settings, store.body_settings(obj, self.context)))
             if i in wanted:
                 made[i] = entry
 

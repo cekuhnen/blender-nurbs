@@ -410,25 +410,62 @@ def _diag(brep):
     return float(np.linalg.norm(hi - lo))
 
 
-def chord_scale(obj):
-    """How many times the scene's chord tolerance obj's mesh has (relative to obj's size)."""
-    return float(obj.get(PROP_PIECE, 1.0))
-
-
 def mesh_detail(obj):
     """What obj's mesh tolerances come from, for the pieces it is split into: their set_geometry_text's detail and
     size."""
-    return {"detail": float(obj.get(PROP_DETAIL, 1.0)), "size": _diag(get_brep(obj)) * chord_scale(obj)}
+    return {"detail": float(obj.get(PROP_DETAIL, 1.0)), "size": _diag(get_brep(obj)) * float(obj.get(PROP_PIECE, 1.0))}
+
+
+def scene_settings(context=None):
+    """(chord, angle, edge angle, max edge) of the scene's Display Quality."""
+    return (*tess_settings(context), edge_angle_setting(context), max_edge_setting(context))
+
+
+def own_detail(obj):
+    """The tolerances set on obj itself (its Mesh Detail, meshdetail.py), None: the scene's."""
+    g = getattr(obj, "nproto_mesh", None)
+    return g.settings() if g is not None and g.detail != 'AUTO' else None
+
+
+def chord_scale(obj):
+    """How many times the scene's chord tolerance obj's mesh has (relative to obj's size)."""
+    own = own_detail(obj)
+    return float(obj.get(PROP_PIECE, 1.0)) if own is None else max(1.0, own[0] / max(tess_settings()[0], 1e-12))
+
+
+MESH_OF = "nproto_meshed"       # on the mesh itself (undo brings it back with the mesh it belongs to): the tolerances
+                                # it was made with. None: made before this was noted, by body_settings as they were
+
+
+def note_settings(obj, settings):
+    obj.data[MESH_OF] = [float(x) for x in settings]
+
+
+def made_with(obj):
+    """The tolerances obj's mesh was made with, or None (not known)."""
+    s = obj.data.get(MESH_OF)
+    return tuple(s) if s is not None else None
+
+
+def draft_settings(chord, angle, edge_angle, max_edge):
+    """A quarter of the time: most triangles come from the angles and the edge length limit. Not from the chord height,
+    and a coarser one lets the mesher cut across bends (1 % of the size off a bent sheet); without any length limit it
+    steps right over a fold inside a face (a turned profile with a corner)."""
+    return (chord, max(angle, min(2.0 * angle, 10.0)), max(edge_angle, min(2.5 * edge_angle, 5.0)),
+            max(max_edge, min(4.0 * max_edge, 0.25)))
 
 
 def body_settings(obj, context=None):
-    """(chord, angle, edge angle, max edge) obj is meshed with: the scene's settings, wider for a small part of a
-    large model (PROP_DETAIL). Relative to its own size, every bolt of a boat would get as many triangles as the
+    """(chord, angle, edge angle, max edge) of obj's full mesh: its own Mesh Detail, else the scene's settings,
+    wider for a small part of a large model (PROP_DETAIL). Relative to its own size, every bolt of a boat would get as many triangles as the
     hull. The edge length is kept relative to the model; the angles grow with the square root of the ratio, which
     keeps the height of the arcs over their chords the same (so do the slits between neighbours), within limits that
     leave a small part looking round from near. The chord height stays relative to the body: more of it took the
     roundness off thin bent tubes, long next to their radius (their mesh 16 % off in volume). A piece split from a
     body (PROP_PIECE) keeps all of the body's tolerances: it was meshed with them before."""
+    own = own_detail(obj)
+    if own is not None:
+        return own
     chord, angle = tess_settings(context)
     edge_angle, max_edge = edge_angle_setting(context), max_edge_setting(context)
     r = float(obj.get(PROP_DETAIL, 1.0))
@@ -1403,11 +1440,11 @@ def remembered_mesh(key):
     return None if hit is None else hit[:5]
 
 
-def kernel_mesh(brep, settings):
+def kernel_mesh(brep, settings, refine=True):
     """The exact mesh of a B-rep as an entry, as _write_kernel_mesh makes it; None: not all triangles. Also run by
     the worker, in a Python without Blender."""
     t0 = time.perf_counter()
-    pts, nrm, tris = _tessellate(brep, *settings)
+    pts, nrm, tris = _tessellate(brep, *settings, refine=refine)
     if not (isinstance(tris, np.ndarray) and tris.ndim == 2 and tris.shape[1] == 3):
         return None
     good = (tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 2] != tris[:, 0])
@@ -1420,31 +1457,62 @@ def kernel_mesh(brep, settings):
             time.perf_counter() - t0)
 
 
-def put_mesh(obj, brep, key, entry):
-    """Give obj the mesh of an entry, and remember it. key: mesh_key's."""
-    set_waits(obj, W_PREVIEW | W_DRAFT, False)
-    _write_remembered(obj, *entry[:4])
-    _exact_cost[obj.session_uid] = (brep.face_count(), entry[4])
+def put_mesh(obj, brep, key, entry, settings, full=True):
+    """Give obj the mesh of an entry made with settings, and remember it. key: mesh_key's. full: these are its
+    body_settings."""
+    swap_mesh(obj, entry, settings)
+    if full:
+        _exact_cost[obj.session_uid] = (brep.face_count(), entry[4])
     if key[0] is not None:
         _remember_mesh(key[0], *entry, key[1])
+
+
+def swap_mesh(obj, entry, settings):
+    """Show the mesh of an entry made with settings (the same B-rep, finer or coarser)."""
+    set_waits(obj, W_PREVIEW | W_DRAFT, False)
+    _write_remembered(obj, *entry[:4])
+    note_settings(obj, settings)
+
+
+VIEW_SETTINGS = [None]  # f(obj, full settings) -> coarser ones when obj is small on screen, else None (meshdetail.py)
+
+
+def _from_source(obj, brep, settings):
+    """obj's mesh from one of the MESH_SOURCES, if one has it."""
+    if "nproto_tex" in obj.keys():              # (a textured body needs the kernel's triangles, one run per face)
+        return False
+    for src in MESH_SOURCES:
+        try:
+            quick = src(obj, brep, settings[0], settings[1], settings[3])
+        except Exception as exc:
+            print("NURBS quick mesh:", exc)
+            quick = None
+        if quick is not None:
+            _write_quick_mesh(obj, *quick)
+            QUICK[obj.session_uid] = obj.get(PROP_REV)
+            note_settings(obj, settings)
+            return True
+    return False
+
+
+def write_at(obj, brep, settings):
+    """obj's mesh made here and now with the given tolerances. -> the seconds it takes."""
+    set_waits(obj, W_PREVIEW | W_DRAFT, False)
+    t0 = time.perf_counter()
+    if _from_source(obj, brep, settings):
+        return time.perf_counter() - t0
+    return _write_kernel_mesh(obj, brep, *settings, False)
 
 
 def write_mesh(obj, brep, context=None, exact=False):
     """obj's mesh from its B-rep. exact: at once, whatever it takes (see _coarse_first)."""
     set_waits(obj, W_PREVIEW | W_DRAFT, False)
-    chord, angle, edge_angle, max_edge = body_settings(obj, context)
-    if "nproto_tex" not in obj.keys():          # (a textured body needs the kernel's triangles, one run per face)
-        for src in MESH_SOURCES:
-            try:
-                quick = src(obj, brep, chord, angle, max_edge)
-            except Exception as exc:
-                print("NURBS quick mesh:", exc)
-                quick = None
-            if quick is not None:
-                _write_quick_mesh(obj, *quick)
-                QUICK[obj.session_uid] = obj.get(PROP_REV)
-                return
-    first = False if DRAFT[0] or exact else _coarse_first(obj, brep)
+    full = body_settings(obj, context)
+    small = None if exact or VIEW_SETTINGS[0] is None else VIEW_SETTINGS[0](obj, full)
+    chord, angle, edge_angle, max_edge = small or full
+    if _from_source(obj, brep, small or full):
+        return
+    first = False if DRAFT[0] or exact or small else _coarse_first(obj, brep)
     if first is not False and _mesh_key(obj, brep, chord, angle, edge_angle, max_edge, False) in _meshes:
         first = False                           # (the exact one is there already)
     if first is not False:
@@ -1455,7 +1523,7 @@ def write_mesh(obj, brep, context=None, exact=False):
             history.drafted(obj)
             return
     took = _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, DRAFT[0])
-    if not DRAFT[0]:
+    if not DRAFT[0] and not small:
         _exact_cost[obj.session_uid] = (brep.face_count(), took)
 
 
@@ -1463,20 +1531,17 @@ def _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, draft):
     """draft: a coarser mesh, for a live edit or until the exact one is written. -> the seconds it takes to make
     (also when it was remembered: the body's next shape has to be meshed)."""
     t0 = time.perf_counter()
+    if draft and brep.face_count() > 1:
+        chord, angle, edge_angle, max_edge = draft_settings(chord, angle, edge_angle, max_edge)
+    elif draft:                     # half the triangles (27 -> 15 ms)
+        chord, angle, edge_angle, max_edge = 2.0 * chord, 1.5 * angle, 1.5 * edge_angle, 2.0 * max_edge
+    note_settings(obj, (chord, angle, edge_angle, max_edge))
     key = _mesh_key(obj, brep, chord, angle, edge_angle, max_edge, bool(draft))
     hit = _meshes.get(key) if key is not None else None
     if hit is not None:
         _meshes.move_to_end(key)
         _write_remembered(obj, *hit[:4])
         return hit[4]
-    if draft and brep.face_count() > 1:
-        # a quarter of the time: most triangles come from the angles and the edge length limit. Not from the
-        # chord height, and a coarser one lets the mesher cut across bends (1 % of the size off a bent sheet);
-        # without any length limit it steps right over a fold inside a face (a turned profile with a corner)
-        angle, edge_angle, max_edge = (max(angle, min(2.0 * angle, 10.0)),
-                                       max(edge_angle, min(2.5 * edge_angle, 5.0)), 4.0 * max_edge)
-    elif draft:                     # half the triangles (27 -> 15 ms)
-        chord, angle, edge_angle, max_edge = 2.0 * chord, 1.5 * angle, 1.5 * edge_angle, 2.0 * max_edge
     pts, nrm, tris = _tessellate(brep, chord, angle, edge_angle, max_edge, natural=is_natural(obj),
                                  grid="nproto_tex" not in obj.keys(), refine=PROP_PIECE not in obj)
     me = obj.data

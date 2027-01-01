@@ -813,6 +813,8 @@ def _new_copy(context, src, F, index):
         if store.PROP_NATURAL not in obj:
             obj[store.PROP_NATURAL] = 1 if store.is_natural(src) else 0
         obj[store.PROP_REV] = store._new_rev(obj)
+        from . import meshdetail
+        meshdetail.copy_detail(src, obj)
         if store.waits(src, store.W_DRAFT):          # (src's exact mesh is still to come: the copy's too)
             from . import history
             history.drafted(obj)
