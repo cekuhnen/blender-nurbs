@@ -378,7 +378,7 @@ _ex_s.scale = (1.5, 1.5, 1.5); ctx.view_layer.update()
 _ex_dev = []
 for _edge in ("U0", "U1", "V0", "V1"):
     for _d in (0.4, -0.3):
-        _x = _plain(_OpEx, inputs=json.dumps([[_ex_s.name, _edge]]), distance=_d)
+        _x = _plain(_OpEx, extend_type="NATURAL", new_object=False, inputs=json.dumps([[_ex_s.name, _edge]]), distance=_d)
         _ok = _x.drag_setup(ctx, None)
         _rows, _path = _x._strip()
         _h = _x.drag_handles()[0]
@@ -1917,7 +1917,7 @@ check("extend trimmed: the trim edge is refused (why), the boundary piece taken"
       _ext.refusal(etr, f"E{_arc[0]}") == _ext.TRIM_EDGE and _ext.refusal(etr, _up) == ""
       and _ext.resolve(etr, _up)[0] == _xe, f"{_ext.refusal(etr, f'E{_arc[0]}')!r} {_ext.resolve(etr, _up)}")
 # the preview band spans only the picked piece (y 1..2) and lies on the result
-_x = _plain(_OpEx, inputs=json.dumps([[etr.name, _up]]), distance=1.0)
+_x = _plain(_OpEx, extend_type="NATURAL", new_object=False, inputs=json.dumps([[etr.name, _up]]), distance=1.0)
 _ok = _x.drag_setup(ctx, None)
 _rows, _path = _x._strip()
 _R = np.vstack(_rows)
@@ -5338,7 +5338,9 @@ for _op in set(_in_panels):
         getattr(bpy.ops.nproto, _op.split(".")[1]).get_rna_type()
     except Exception:
         _missing.append(_op)
-_not_tools = {"add_primitive", "cvs_cancel", "cvs_done", "click_continuity", "cycle_continuity", "loft_slide", "delete_history", "collect_inputs", "export_step", "export_iges", "import_iges",
+_not_tools = {"sketch_dim_drive", "sketch_dim_value", "sketch_remove_relation", "sketch_solve", "sketch_solve_together",   # the Constrained Sketch panel's own
+              "var_set", "var_remove", "sketch_reference",                                                              # the Variables panel's own
+              "add_primitive", "cvs_cancel", "cvs_done", "click_continuity", "cycle_continuity", "loft_slide", "delete_history", "collect_inputs", "export_step", "export_iges", "import_iges",
               "import_step", "open_step", "history_focus", "history_toggle_hide", "tree_step", "step_unfocus", "mute_step", "patch_add_guides",
               "patch_auto_corners", "patch_corner", "patch_remove_guide", "rebuild", "rebuild_waiting", "remove_step",
               "pipe_point_add", "pipe_point_remove",     # Pipe / Sweep points: Feature panel rows' buttons
@@ -5360,6 +5362,7 @@ _not_tools = {"add_primitive", "cvs_cancel", "cvs_done", "click_continuity", "cy
               "export_drawing",   # Export Drawing: File > Export and the Measurements header
               "delete_faces_key", "remove_edges_key", "remove_faces_key",   # X / Delete / Shift with picks (keymap)
               "duplicate_faces_key",   # Shift+D with faces picked (keymap); the panel has Duplicate Faces
+              "mesh_detail",   # Mesh Detail of the selected bodies: the Display panel, under the quality
               "square"}     # Square: merged into Patch (Quad Sided); kept for older files, off the menus
 _all_tools = {"nproto." + n for n in dir(bpy.ops.nproto)
               if n not in _not_tools and not n.startswith("workplane_")}   # the Work Planes panel's own
@@ -5478,9 +5481,9 @@ check("UI: Active Object panel shows for a NURBS object, hides with nothing acti
       _side_err is None and _shown and _hidden and store.is_nurbs(_act), f"{_side_err} active={_act and _act.name}")
 _tog = ["show_edges", "show_cvs", "show_spans", "show_cont_labels", "show_fine_grid"]
 check("UI: Settings split -- Display (the five toggles, then the quality preset and the four tessellation "
-      "values right under them, no sub-panel), History; the toggles also sit as icons in the 3D view header",
+      "values right under them, no sub-panel, then Detail by Zoom), History; the toggles also sit as icons in the 3D view header",
       _side_err is None and [e["prop"] for e in _rest[1] if "prop" in e] == _tog + [
-          "display_quality", "chord_tolerance", "angle_tolerance", "edge_angle_tolerance", "max_edge_rel"]
+          "display_quality", "chord_tolerance", "angle_tolerance", "edge_angle_tolerance", "max_edge_rel", "zoom_detail"]
       and "construction_history" in [e.get("prop") for e in _rest[2]]
       and [e["prop"] for e in _hrec if e.get("prop") in _tog] == _tog
       and not hasattr(_ui, "VIEW3D_PT_nproto_tessellation"), str(_hrec))

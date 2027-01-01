@@ -374,6 +374,12 @@ def anchor(ref):
     if ref.get("t") == "obj":
         obj = _obj(ref)
         return None if obj is None else (_centre(obj), None)
+    if ref.get("sk") is not None:
+        from . import sketchui
+        ref = sketchui.live_ref(ref)                 # on a constrained sketch: it follows the sketch's point / curve
+        X = sketchui.live_el(ref) if ref.get("seg") else None
+        if X is not None:                            # one line / arc of a chain: the sketch's own curve
+            return X
     r = measurepin.resolve(ref)
     if r is None:
         return None
@@ -975,6 +981,34 @@ def handle_point(ref):
     return measurepin._to_world(obj, q)
 
 
+def piece_of(tg):
+    """The element of the one piece (a polyline's segment, a chain's line or
+    arc) of the curve target tg = ("L", key, P) at P, or None: not a curve
+    object's spline, or a curve of one piece."""
+    from . import measurepair
+    if tg[0] != "L":
+        return None
+    obj = bpy.data.objects.get(tg[1][1])
+    if obj is None or obj.type != 'CURVE' or not str(tg[1][2]).startswith("S"):
+        return None
+    try:
+        return measurepair.piece_el(obj, tg[1][2], tg[2])
+    except Exception as exc:
+        print("Annotate: cannot read the curve's pieces", exc)
+        return None
+
+
+def one_piece(tg, choice=None):
+    """Does a Length picked on the curve target tg measure the one segment
+    under the mouse? choice: the tool's S key (True / False); None: a
+    constrained sketch's curves are measured one by one, others whole."""
+    if choice is not None:
+        return bool(choice)
+    from . import sketch
+    obj = bpy.data.objects.get(tg[1][1]) if tg[0] == "L" else None
+    return obj is not None and sketch.is_sketch(obj)
+
+
 def anchor_ref(d, slot, tg, el, obj):
     """(the ref anchor slot of annotation d takes from target tg, None) as a
     new pick of its kind would take it, or (None, why not). tg: ("point", P),
@@ -999,6 +1033,10 @@ def anchor_ref(d, slot, tg, el, obj):
     if k in ("linear", "ordinate") or (k == "angle" and d.get("c") is not None):
         return measurepin.point_ref(P, obj), None
     if k == "angle":
+        if tg[0] == "L" and el is not None and el["type"] != "line":
+            pe = piece_of(tg)                           # a straight segment of a polyline / chain
+            if pe is not None and pe["type"] == "line":
+                return dict(measurepin.element_ref(tg[1], at=tg[2]), seg=True), None
         if tg[0] != "L" or el is None or el["type"] != "line":
             return None, "Angle: a straight edge or line"
         return measurepin.element_ref(tg[1]), None
@@ -1009,7 +1047,10 @@ def anchor_ref(d, slot, tg, el, obj):
     if k == "length":
         if tg[0] != "L" or el is None:
             return None, "Length: a curve or an edge"
-        return measurepin.element_ref(tg[1], at=tg[2]), None
+        ref = measurepin.element_ref(tg[1], at=tg[2])
+        if (d.get(slot) or {}).get("seg") and piece_of(tg) is not None:
+            ref["seg"] = True                           # it measured one segment: it does on the new curve too
+        return ref, None
     if k == "area":
         if tg[0] != "F":
             return None, "Area: a face"
@@ -1092,6 +1133,9 @@ def draw_pin(ctx, region, rv3d, p, d, s):
             return
     st = style_of(ctx.scene, p.style)
     col = COL_STALE if stale else tuple(st["color"])
+    if not stale and d.get("drive"):
+        from . import sketchui
+        col = sketchui.pin_colour(d) or col              # a sketch's driving dimension
     tol = float(getattr(p, "tol", 0.0)) if d.get("kind") == "deviation" else 0.0
     if not stale and tol > 0.0 and ev.get("value") is not None and ev["value"] > tol:
         col = COL_OVER
@@ -1264,7 +1308,7 @@ KINDS = [("LINEAR", "Linear", "Horizontal or vertical distance between two point
          ("DIAMETER", "Diameter", "A circle's, arc's or cylinder's diameter", 'MESH_CIRCLE', 3),
          ("ANGLE", "Angle", "Between two straight edges or lines, or three points (corner first)",
           'DRIVER_ROTATIONAL_DIFFERENCE', 4),
-         ("LENGTH", "Length", "A curve's or edge's whole length", 'CURVE_PATH', 5),
+         ("LENGTH", "Length", "A curve's or edge's whole length (S: one segment of a polyline or chain)", 'CURVE_PATH', 5),
          ("AREA", "Area", "A face's area", 'FACESEL', 6),
          ("VOLUME", "Volume", "A solid's volume", 'MESH_CUBE', 7),
          ("DEVIATION", "Deviation", "How far a curve, edge, face or mesh (a scan) lies from another: needles, "
@@ -1274,7 +1318,7 @@ KINDS = [("LINEAR", "Linear", "Horizontal or vertical distance between two point
 ORDER = [k[0] for k in KINDS]
 NEEDS = {"LINEAR": "a point (or a straight edge)", "ALIGNED": "a point (or a straight edge)",
          "RADIUS": "a circle, arc, curve or face", "DIAMETER": "a circle, arc or cylinder face",
-         "ANGLE": "a straight edge or line (or the corner point)", "LENGTH": "a curve or edge", "AREA": "a face",
+         "ANGLE": "a straight edge, line or segment (or the corner point)", "LENGTH": "a curve or edge", "AREA": "a face",
          "VOLUME": "a solid", "NOTE": "what the note points at", "DOT": "where the name goes",
          "ORDINATE": "a point", "DEVIATION": "a curve, edge, face or mesh (scan)"}
 SINGLE = ("RADIUS", "DIAMETER", "LENGTH", "AREA", "VOLUME", "ORDINATE", "NOTE", "DOT")   # one pick, then place
@@ -1334,6 +1378,7 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
         self._curves, self._els = {}, {}
         self._picks = []                # [(ref, world point, measurepair element or None)]
         self._datum = None              # Ordinate: (ref, world point) of the 0 point, kept between dimensions
+        self._seg = None                # Length: one segment (True) / the whole curve (False); None: by the curve
         self._draft = None              # the data being placed
         self._stage = "pick"            # pick / place / text
         self._typed = ""
@@ -1393,6 +1438,9 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
         el = self._element(tg)
         obj = self._obj_of(tg)
         if k in ("LINEAR", "ALIGNED"):
+            if tg[0] == "L" and el is not None and el["type"] != "line" and not self._picks:
+                pe = piece_of(tg)                       # a straight segment of a polyline: its two ends
+                el = pe if pe is not None and pe["type"] == "line" else el
             if tg[0] == "L" and el is not None and el["type"] == "line" and not self._picks:
                 self._picks = [(measurepin.point_ref(el["A"], obj), el["A"], None),
                                (measurepin.point_ref(el["B"], obj), el["B"], None)]
@@ -1418,10 +1466,20 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
                 P = tg[1] if tg[0] == "point" else tg[2]
                 self._picks.append((measurepin.point_ref(P, obj), np.asarray(P, float), None))
                 return len(self._picks) >= 3
+            ref = measurepin.element_ref(tg[1])
+            if el is not None and el["type"] != "line":
+                pe = piece_of(tg)                       # a straight segment of a polyline / chain
+                if pe is not None and pe["type"] == "line":
+                    el, ref = pe, dict(measurepin.element_ref(tg[1], at=tg[2]), seg=True)
             if el is None or el["type"] != "line":
-                self.report({'WARNING'}, "Angle: click a straight edge or line, or a corner point")
+                self.report({'WARNING'}, "Angle: click a straight edge, line or segment, or a corner point")
                 return False
-            self._picks.append((measurepin.element_ref(tg[1]), el["P"], el))
+            if self._picks and self._picks[0][2] is not None and self._picks[0][0].get("obj") == ref.get("obj") \
+                    and self._picks[0][0].get("ref") == ref.get("ref") \
+                    and self._picks[0][2].get("piece") == el.get("piece"):
+                self.report({'WARNING'}, "Angle: click a second, different line")
+                return False
+            self._picks.append((ref, el["P"], el))
             return len(self._picks) >= 2
         if k in ("RADIUS", "DIAMETER"):
             if tg[0] == "point" or el is None or el["type"] in ("line",):
@@ -1433,7 +1491,11 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
             if tg[0] != "L" or el is None:
                 self.report({'WARNING'}, "Length: click a curve or an edge")
                 return False
-            self._picks = [(measurepin.element_ref(tg[1], at=tg[2]), np.asarray(tg[2], float), el)]
+            ref = measurepin.element_ref(tg[1], at=tg[2])
+            pe = piece_of(tg) if one_piece(tg, getattr(self, "_seg", None)) else None
+            if pe is not None:                          # one segment of a polyline / chain
+                ref["seg"], el = True, pe
+            self._picks = [(ref, np.asarray(tg[2], float), el)]
             return True
         if k == "AREA":
             if tg[0] != "F":
@@ -1621,8 +1683,10 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
             return
         p = add(context.scene, d, text if text is not None else self._template(d))
         txt, _ = pin_text(context, p)
+        from . import sketchui
+        how = sketchui.adopt(context, p)                # on a constrained sketch: it drives
         bpy.ops.ed.undo_push(message="Annotate")
-        self.report({'INFO'}, f"{p.label}: {txt}")
+        self.report({'INFO'}, f"{p.label}: {txt}" + (f" ({how})" if how else ""))
         self._made += 1
         self._reset()
 
@@ -1730,8 +1794,13 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
                                                 self._picks[0][2] is None else "the second edge or line")]
         else:
             state = [f"click {NEEDS[self.kind]}" + "; drag a label to move it"]
+        seg = getattr(self, "_seg", None)
         rows = [("Kind", [hints.key("M", f"next kind ({k})")] +
-                 ([hints.key("B", "a new datum")] if self.kind == "ORDINATE" and self._datum is not None else [])),
+                 ([hints.key("B", "a new datum")] if self.kind == "ORDINATE" and self._datum is not None else []) +
+                 ([hints.key("S", "one segment / whole curve (now: " + ("one segment" if seg else "the whole curve"
+                                                                        if seg is not None else
+                                                                        "a sketch's curves one by one, others whole") + ")")]
+                  if self.kind == "LENGTH" else [])),
                 ("Edit", [hints.key("LMB drag", "move a label"), hints.key("E", "edit its text"),
                           hints.key("X", "remove it (or the selected)"), hints.key("Backspace", "drop the last pick"),
                           hints.key("Esc", "done")]),
@@ -1895,6 +1964,8 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
                 name = p.label
                 context.scene.nproto_pins.remove(k)
                 HITS.pop(pid, None)
+                from . import sketchui
+                sketchui.prune(context.scene)           # a driving dimension: its relation goes with it
                 bpy.ops.ed.undo_push(message="Remove Annotation")
                 self.report({'INFO'}, f"Removed {name}")
             elif sel:                                  # over nothing, or over one of several selected
@@ -1910,6 +1981,10 @@ class NPROTO_OT_annotate(SketchMixin, TargetMixin, bpy.types.Operator):
                 self._picks.pop()
             elif self.kind == "ORDINATE" and self._datum is not None:
                 self._datum = None
+            self._update(context, event)
+        elif event.value == 'PRESS' and event.type == 'S' and self.kind == "LENGTH" and self._stage == "pick" \
+                and not (event.ctrl or event.alt or event.oskey):
+            self._seg = {None: True, True: False, False: None}[self._seg]     # one segment / the whole curve / by the curve
             self._update(context, event)
         elif event.value == 'PRESS' and event.type == 'B' and self.kind == "ORDINATE" and self._stage == "pick":
             self._datum = None

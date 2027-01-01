@@ -26,7 +26,7 @@ for o in list(bpy.data.objects):
 rng = np.random.default_rng(3)
 T = time.perf_counter
 
-# ---- nearest_rows: right, and no table past NEAREST_CELLS numbers
+# ---- nearest_rows: right, and no table past its cells limit
 flat = rng.random((400_000, 3))
 Q = rng.random((3000, 3))
 tracemalloc.start()

@@ -304,18 +304,19 @@ def sub_spans(spans, ta, tb):
     return out
 
 
-_T9, _T17 = np.linspace(0, 1, 9), np.linspace(0, 1, 17)
+_T9, _T17, _T129 = (np.linspace(0, 1, _n) for _n in (9, 17, 129))
 
 
-def closest_param(spans, P):
+def _sampled(spans, ts):
+    """(span, sample, xyz) points of [(span, t0, t1)] at ts of each span."""
     if len({len(s) for s, _, _ in spans}) == 1:             # all spans at once
-        H = curvejoin._bernstein(len(spans[0][0]) - 1, _T17.tobytes()) @ np.array([s for s, _, _ in spans])
-        Q = H[..., :3] / H[..., 3:]
-    else:
-        Q = np.array([curvejoin.eval_span(s, _T17) for s, _, _ in spans])
-    k, j = divmod(int(np.argmin(np.linalg.norm(Q - P, axis=2))), len(_T17))
-    s, t0, t1 = spans[k]
-    t = _T17[j]
+        H = curvejoin._bernstein(len(spans[0][0]) - 1, ts.tobytes()) @ np.array([s for s, _, _ in spans])
+        return H[..., :3] / H[..., 3:]
+    return np.array([curvejoin.eval_span(s, ts) for s, _, _ in spans])
+
+
+def _foot(s, t, P):
+    """(t, distance) of the point of span s nearest to P, by Newton steps from t."""
     for _ in range(30):
         C, dC = curvetrim.eval_d(s, t)
         h = 1e-6
@@ -330,6 +331,37 @@ def closest_param(spans, P):
             t = t2
             break
         t = t2
+    return t, float(np.linalg.norm(curvetrim.eval_d(s, t)[0] - P))
+
+
+def closest_param(spans, P):
+    """Parameter of the point of [(span, t0, t1)] nearest to P, which is meant to be on the curve.
+    The nearest sample can be on another pass of the curve (the two sides of a thin trailing edge, the
+    far end of a narrow U): when its foot is off P, the other passes near P are tried too."""
+    Q = _sampled(spans, _T17)
+    D = np.linalg.norm(Q - P, axis=2)
+    k, j = divmod(int(np.argmin(D)), len(_T17))
+    t, best = _foot(spans[k][0], _T17[j], P)
+    size = float(np.ptp(Q.reshape(-1, 3), axis=0).max())
+    for ts in (_T17, _T129):
+        if best <= 1e-7 * size:
+            break
+        if ts is _T129:
+            Q = _sampled(spans, ts)
+            D = np.linalg.norm(Q - P, axis=2)
+        d = D.ravel()
+        step = np.linalg.norm(np.diff(Q.reshape(-1, 3), axis=0), axis=1)
+        reach = np.maximum(np.r_[0.0, step], np.r_[step, 0.0])
+        low = (d <= np.r_[np.inf, d[:-1]]) & (d <= np.r_[d[1:], np.inf]) & (d - 2.0 * reach < best)
+        at = np.flatnonzero(low)
+        for i in at[np.argsort(d[at], kind="stable")]:
+            if d[i] - 2.0 * reach[i] >= best:
+                continue
+            k2, j2 = divmod(int(i), len(ts))
+            t2, r2 = _foot(spans[k2][0], ts[j2], P)
+            if r2 < 0.5 * best:             # (clearly nearer: a closed curve's two ends are equally near)
+                k, t, best = k2, t2, r2
+    _, t0, t1 = spans[k]
     return t0 + t * (t1 - t0)
 
 
@@ -1509,17 +1541,21 @@ def import_into_scene(context, path, stitch=True, extra_scale=1.0, placement='OR
     sc = (context.scene.unit_settings.scale_length or 1.0)
     wm = context.window_manager
     wm.progress_begin(0, 100)
+    from . import importmesh
+    pool = importmesh.ahead(path)
     try:
         res, rep = read_step(path, extra_scale / sc, stitch,
                              progress=lambda d, t: wm.progress_update(int(50 * d / max(t, 1))), curves=curves)
         return _build_scene(context, path, res, rep, placement, origin, detail,
-                            lambda d, t: wm.progress_update(50 + int(50 * d / max(t, 1))))
+                            lambda d, t: wm.progress_update(50 + int(50 * d / max(t, 1))), pool)
     finally:
+        if pool is not None:
+            pool.close()
         wm.progress_end()
 
 
-def _build_scene(context, path, res, rep, placement, origin, detail, progress):
-    """The objects of what read_step gave (see import_into_scene)."""
+def _build_scene(context, path, res, rep, placement, origin, detail, progress, pool=None):
+    """The objects of what read_step gave (see import_into_scene). pool: importmesh.ahead's."""
     stem = os.path.splitext(os.path.basename(path))[0]
     coll = bpy.data.collections.new(stem)
     (context.collection or context.scene.collection).children.link(coll)
@@ -1528,7 +1564,7 @@ def _build_scene(context, path, res, rep, placement, origin, detail, progress):
     made = {}
     centred = {}
     from .importmesh import Mesher
-    with Mesher(context, len(res), sum(b.face_count() for _, b, _, _ in res)) as mesher:
+    with Mesher(context, len(res), sum(b.face_count() for _, b, _, _ in res), pool) as mesher:
         for name, brep, M, info in res:
             M = np.array(M, float)
             key = (id(brep), M.tobytes(), origin, placement)
@@ -1616,6 +1652,7 @@ class NPROTO_OT_import_step(bpy.types.Operator, ImportHelper):
     def execute(self, context):
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
+        t_start = time.time()
         try:
             objs, rep = import_into_scene(context, self.filepath, self.stitch, self.extra_scale,
                                           self.placement, self.origin, self.curves, self.detail)
@@ -1629,7 +1666,7 @@ class NPROTO_OT_import_step(bpy.types.Operator, ImportHelper):
         if objs:
             context.view_layer.objects.active = objs[-1]
         msg = (f"Imported {rep['bodies']} bodies, {rep['faces']} faces ({rep['solids']} closed solids)"
-               + (f", {rep['curves']} curves" if rep.get("curves") else "") + f" in {rep['seconds']:.1f}s")
+               + (f", {rep['curves']} curves" if rep.get("curves") else "") + f" in {time.time() - t_start:.1f}s")
         bad_curves = sum(v for k, v in rep.get("reasons", {}).items() if k.startswith("curve: "))
         if bad_curves:
             msg += f" -- {bad_curves} curves could not be read"

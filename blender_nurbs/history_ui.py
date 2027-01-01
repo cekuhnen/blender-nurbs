@@ -24,7 +24,7 @@ STEP_FIELDS = {
                     "smoothing", "fill_corners", "class_a", "ca_tolerance", "ca_angle", "ca_degree", "ca_continuity"],
     "rebuild_surface": ["degree_u", "degree_v", "spans_u", "spans_v", "rebuild_smoothing",
                         "rebuild_cont_u0", "rebuild_cont_u1", "rebuild_cont_v0", "rebuild_cont_v1"],
-    "extend_surface": ["distance"],
+    "extend_surface": ["extend_type", "distance"],
     "push_pull": ["distance"],
     "shell": ["thickness", "shell_side"],
     "remove_fillets": ["max_radius", "keep_others"],
@@ -169,6 +169,8 @@ class NprotoStep(bpy.types.PropertyGroup):
     rebuild_cont_v0: EnumProperty(name="V start", items=_REBUILD_CONT, **_S())
     rebuild_cont_v1: EnumProperty(name="V end", items=_REBUILD_CONT, **_S())
     distance: FloatProperty(name="Distance", soft_min=-10.0, soft_max=10.0, unit='LENGTH', **_S())
+    extend_type: EnumProperty(name="Type", items=[("NATURAL", "Natural", "Continue the surface's own shape"),
+                                                  ("LINEAR", "Linear", "Straight on along its tangents (G1)")], **_S())
     angle: FloatProperty(name="Angle", min=-179.0, max=179.0, **_S())
     thickness: FloatProperty(name="Thickness", min=0.0, soft_max=10.0, unit='LENGTH', **_S())
     shell_side: EnumProperty(name="Side", items=[("INSIDE", "Inside", ""), ("OUTSIDE", "Outside", "")], **_S())
@@ -271,6 +273,8 @@ def sync_step(obj, k):
                     pg.imprint_scope = p.get("scope", "NEAREST")
                 elif name == "imprint_extend":
                     pg.imprint_extend = bool(p.get("extend", False))
+                elif name == "extend_type":                 # older Extend steps: Natural
+                    pg.extend_type = p.get("extend_type", "NATURAL")
                 elif name == "through":
                     pg.through = bool(p.get("through", False))
                 elif name == "class_a":
@@ -559,7 +563,7 @@ def draw_steps(box, obj, only=None, bare=False):
                         er.label(text=pg.bl_rna.properties[name].name)
                         er.prop(pg, name, expand=True)
                         continue
-                    if name in ("action", "continuity", "ca_continuity", "rail_type", "deform_kind"):
+                    if name in ("action", "continuity", "ca_continuity", "rail_type", "deform_kind", "extend_type"):
                         inner.row(align=True).prop(pg, name, expand=True)
                     else:
                         inner.prop(pg, name)

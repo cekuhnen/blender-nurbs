@@ -260,6 +260,9 @@ jobs:
           "$BLENDER" -b --factory-startup --python tests/test_measure_background.py 2>&1 | tee measurebg.log
           grep -E "^FAIL" measurebg.log || true
           grep -q "^ALL OK" measurebg.log
+          "$BLENDER" -b --factory-startup --python tests/test_mesh_detail.py 2>&1 | tee meshdetail.log
+          grep -E "^FAIL" meshdetail.log || true
+          grep -q "^ALL OK" meshdetail.log
           "$BLENDER" -b --factory-startup --python tests/test_loft_rebuild.py 2>&1 | tee loftrebuild.log
           grep -E "^FAIL" loftrebuild.log || true
           grep -q "^ALL OK" loftrebuild.log
@@ -323,6 +326,15 @@ jobs:
           "$BLENDER" -b --factory-startup --python tests/test_iges.py 2>&1 | tee iges.log
           grep -E "^FAIL" iges.log || true
           grep -q "^ALL OK" iges.log
+          "$BLENDER" -b --factory-startup --python tests/test_extend_options.py 2>&1 | tee extendopt.log
+          grep -E "^FAIL" extendopt.log || true
+          grep -q "^ALL OK" extendopt.log
+          "$BLENDER" -b --factory-startup --python tests/test_sketchsolve.py 2>&1 | tee sketchsolve.log
+          grep -E "^FAIL" sketchsolve.log || true
+          grep -q "^ALL OK" sketchsolve.log
+          "$BLENDER" -b --factory-startup --python tests/test_sketchui.py 2>&1 | tee sketchui.log
+          grep -E "^FAIL" sketchui.log || true
+          grep -q "^ALL OK" sketchui.log
 
   # After the tests, so the Linux test job has put Blender in the cache.
   package:
