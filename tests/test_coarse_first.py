@@ -11,7 +11,7 @@ from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 import blender_nurbs
 blender_nurbs.register()
-from blender_nurbs import features, geom, history, jobs, pattern, square, steps, store
+from blender_nurbs import features, geom, history, jobs, meshkeep, pattern, square, steps, store
 
 ctx = bpy.context
 P = bpy.ops.nproto
@@ -219,6 +219,7 @@ soon0, history._settle_soon = history._settle_soon, lambda first=None: started.a
 def anew(o):
     """o given its shape as one never meshed before (a remembered exact mesh would show at once)."""
     store._meshes.clear()
+    meshkeep._bodies.clear()
     store.set_geometry_text(o, out, ctx)
 
 
