@@ -3,12 +3,14 @@
 Meshing is most of an import, and the kernel uses one core and holds Python's lock (threads gain nothing). So the
 bodies that need a mesh of their own go to a few workers (kernel/worker.py, op "mesh", which runs store's own
 meshing: the same mesh to the last bit) while Blender sets up the objects; they find the overlay's edges and nets
-too. With few workers or none, repeated parts get the mesh of the first one, turned and moved (repeats.py). A small import is meshed right here: starting the workers would take
-longer. A part the kernel crashes on takes a worker down, not Blender; it stays without a mesh and is counted."""
+too. They start before the file is read and load meanwhile (ahead). With few workers or none, repeated parts get
+the mesh of the first one, turned and moved (repeats.py). A small import is meshed right here: starting the workers
+would take longer. A part the kernel crashes on takes a worker down, not Blender; it stays without a mesh and is counted."""
 
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import tempfile
@@ -19,7 +21,7 @@ from . import jobs, store
 from .repeats import Repeats
 
 MAX_WORKERS = 8
-FACES_EACH = 150        # a worker more per so many faces (about 0.3 s of meshing, what one takes to start)
+FACES_EACH = 60         # a worker more per so many faces (they load while the file is read, so little is waited for)
 MESH_REPEATS = 4        # so many workers: repeated parts are meshed like the others
 TIMEOUT = 300.0         # s for one body
 
@@ -34,6 +36,22 @@ def workers_for(bodies, faces):
     return n if n > 1 else 0
 
 
+_BODY = re.compile(r"=\s*(?:MANIFOLD_SOLID_BREP|BREP_WITH_VOIDS|SHELL_BASED_SURFACE_MODEL)\b")
+_FACE = re.compile(r"=\s*ADVANCED_FACE\b")
+
+
+def ahead(path):
+    """The workers the import of a STEP file will want, started (they load while it is read), or None. Instances
+    are not counted: a Mesher that wants more than these starts the rest."""
+    try:
+        with open(path, "r", errors="replace") as f:
+            text = f.read()
+        n = workers_for(len(_BODY.findall(text)), len(_FACE.findall(text)))
+        return _Pool(n) if n else None
+    except OSError:                 # (no file: read_step says so; no processes: meshed here)
+        return None
+
+
 class _Pool:
     """n workers, each kept busy by a thread of its own (which mostly waits for its answers)."""
 
@@ -41,13 +59,17 @@ class _Pool:
         from concurrent.futures import ThreadPoolExecutor
         self.dir = tempfile.mkdtemp(prefix="nproto_mesh_")
         self.free, self.all, self.count, self.closed = queue.Queue(), [], 0, False
+        self.threads = ThreadPoolExecutor(MAX_WORKERS)
         try:
-            for _ in range(n):
-                self.free.put(self._start())
+            self.grow(n)
         except OSError:
             self.close()
             raise
-        self.threads = ThreadPoolExecutor(n)
+
+    def grow(self, n):
+        """At least n workers."""
+        while len(self.all) < n:
+            self.free.put(self._start())
 
     def _start(self):
         s = jobs._Server()
@@ -98,27 +120,33 @@ class _Pool:
         self.closed = True
         for s in self.all:
             s.stop()
-        if hasattr(self, "threads"):
-            self.threads.shutdown(wait=True, cancel_futures=True)
-            for s in self.all:              # (one may have been started meanwhile)
-                s.stop()
+        self.threads.shutdown(wait=True, cancel_futures=True)
+        for s in self.all:                  # (one may have been started meanwhile)
+            s.stop()
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
 class Mesher:
     """with Mesher(context, bodies, faces) as m: m.add(...) each body, then m.finish()."""
 
-    def __init__(self, context, bodies, faces):
+    def __init__(self, context, bodies, faces, pool=None):
+        """pool: workers started ahead(), closed with this (also when they turn out not to be needed)."""
         self.context = context
         self.parts = []             # _Part of each body
         self.sent = {}              # (B-rep text, settings) -> future: the instances of a part share it
         self.repeated = 0           # bodies that took another's mesh
         self.crashed = []           # names of the objects left without a mesh
-        self.pool = None
+        self.pool = pool
         n = workers_for(bodies, faces)
+        if not n and pool is not None:
+            pool.close()
+            self.pool = None
         if n:
             try:
-                self.pool = _Pool(n)
+                if pool is None:
+                    self.pool = _Pool(n)
+                else:
+                    pool.grow(n)
             except OSError as exc:
                 print("NURBS import: no worker processes, meshing here:", exc)
         # many workers mesh a repeated part sooner than it is recognised here, one body after the other

@@ -618,17 +618,44 @@ def _mesh_topology(T, n):
     return boundary, start, pair % n
 
 
-def nearest_rows(flat, Q, batch=4096):
+def nearest_rows(flat, Q, batch=4096, cells=1 << 20):
     """Index of the row of flat nearest to each point of Q: |q|^2 - 2 q.f + |f|^2
     as one matrix product per batch (an (m, k, 3) difference array per batch
-    was most of the cost of finding thousands of (u, v) feet)."""
+    was most of the cost of finding thousands of (u, v) feet). cells: a batch
+    times the rows of flat is no more than this (8 MB; 4096 points against a
+    large body's edge samples took 2 GB, and longer for it)."""
     flat = np.asarray(flat, float)
     Q = np.asarray(Q, float).reshape(-1, 3)
     f2 = np.einsum("ij,ij->i", flat, flat)
     out = np.empty(len(Q), np.int64)
+    batch = min(batch, max(1, cells // max(1, len(flat))))
     for s0 in range(0, len(Q), batch):
         q = Q[s0:s0 + batch]
         out[s0:s0 + batch] = np.argmin(f2[None, :] - 2.0 * (q @ flat.T), axis=1)
+    return out
+
+
+def nearest_within(flat, Q, reach, batch=256):
+    """nearest_rows for the points of Q with a row of flat within reach; any row (0) for the others. Each batch
+    of points, neighbours along the longest axis, only looks at the rows beside it."""
+    flat = np.asarray(flat, float)
+    Q = np.asarray(Q, float).reshape(-1, 3)
+    out = np.zeros(len(Q), np.int64)
+    if not len(Q) or not len(flat):
+        return out
+    ax = int(np.argmax(np.ptp(flat, axis=0)))
+    along = np.argsort(flat[:, ax], kind="stable")
+    x = flat[along, ax]
+    order = np.argsort(Q[:, ax], kind="stable")
+    reach = float(reach) * (1.0 + 1e-9) + 1e-12 * float(np.abs(x).max())
+    for s0 in range(0, len(Q), batch):
+        o = order[s0:s0 + batch]
+        q = Q[o]
+        a, b = np.searchsorted(x, (q[0, ax] - reach, q[-1, ax] + reach))
+        if b <= a:
+            continue
+        rows = np.sort(along[a:b])          # (of equally near ones the first, as nearest_rows)
+        out[o] = rows[nearest_rows(flat[rows], q)]
     return out
 
 
@@ -1360,7 +1387,7 @@ def kernel_mesh(brep, settings):
     good = (tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 2] != tris[:, 0])
     n_own = int(good[:LAST_RAW[0]].sum())
     tris = tris[good]
-    loop_n = _corner_normals(brep, pts, nrm, tris.tolist(), n_own)
+    loop_n = _corner_normals(brep, pts, nrm, tris, n_own)
     if loop_n is not None:
         loop_n = np.array(loop_n, np.float32).reshape(-1, 3)
     return (np.array(pts, np.float32), np.array(nrm, np.float32), tris.astype(np.int32), loop_n,
@@ -1608,10 +1635,12 @@ def _corner_normals(brep, pts, nrm, tris, n_raw=None, draft=False):
     if brep.face_count() < 2 or not len(tris):
         return None
     P = np.asarray(pts, float)
-    T = [list(map(int, t)) for t in tris]
+    array = isinstance(tris, np.ndarray) and tris.ndim == 2 and tris.shape[1] == 3
+    T = tris if array else [list(map(int, t)) for t in tris]
+    array = array or all(len(t) == 3 for t in T)
     cos_c = np.cos(np.radians(CREASE_DEG))
     crease = np.zeros(len(P), bool)
-    if all(len(t) == 3 for t in T):
+    if array:
         A = np.array(T, int)
         tri_n = np.cross(P[A[:, 1]] - P[A[:, 0]], P[A[:, 2]] - P[A[:, 0]])
         ln = np.linalg.norm(tri_n, axis=1)
@@ -1678,7 +1707,7 @@ def _corner_normals(brep, pts, nrm, tris, n_raw=None, draft=False):
     lo_all, hi_all = np.array([b[0] for b in boxes]), np.array([b[1] for b in boxes])
     surf_cache, flat_n = {}, {}
     face_of = {}
-    if all(len(t) == 3 for t in T):                 # the smooth corners at once, the crease ones below
+    if array:                                       # the smooth corners at once, the crease ones below
         out = np.asarray(nrm, float)[np.array(T, int)].reshape(-1, 3)
         A = np.array(T, int)
         ks = np.nonzero(crease[A].any(1))[0]
@@ -1848,12 +1877,12 @@ def _true_creases(brep, P, crease, band=0.01, m=7, bends=None):
     S, B, sharp_rows = np.vstack(S), np.concatenate(B), np.concatenate(sharp_rows)
     cand = np.nonzero(crease)[0]
     Q = P[cand]
-    k = nearest_rows(S, Q)
+    k = nearest_within(S, Q, B.max())
     near_any = np.linalg.norm(Q - S[k], axis=1) <= B[k]
     near_sharp = np.zeros(len(cand), bool)
     if sharp_rows.any():
         Ss, Bs = S[sharp_rows], B[sharp_rows]
-        k = nearest_rows(Ss, Q)
+        k = nearest_within(Ss, Q, Bs.max())
         near_sharp = np.linalg.norm(Q - Ss[k], axis=1) <= Bs[k]
     keep = near_sharp.copy()
     inner = ~near_any
