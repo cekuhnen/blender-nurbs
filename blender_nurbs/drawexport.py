@@ -867,6 +867,8 @@ class NPROTO_OT_export_drawing(bpy.types.Operator, ExportHelper):
             return {'CANCELLED'}
         from . import history
         history.finish_now()
+        from . import meshdetail
+        meshdetail.make_full()                  # (the silhouettes come from the meshes)
         fmt = "DXF" if self.filepath.lower().endswith(".dxf") else self.format
         s = getattr(context.preferences.system, "ui_scale", 1.0) or 1.0
         dr = build(context, View.from_rv3d(region, rv3d), objects(context, self.selected_only),

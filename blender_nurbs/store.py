@@ -174,9 +174,19 @@ def set_imported(obj, text, detail):
     set_detail(obj, detail)
 
 
-def set_geometry_text(obj, text, context=None, keep_untrimmed=True, detail=1.0):
+def set_geometry_text(obj, text, context=None, keep_untrimmed=True, detail=1.0, size=None, like=(), mesh=None):
     """Replace an object's B-rep with kernel ASCII (e.g. a worker result). detail: see PROP_DETAIL (any other change
-    of the geometry gives the body its own full detail back)."""
+    of the geometry gives the body its own full detail back). size: what the mesh tolerances are relative to, when not
+    the B-rep's own size (mesh_detail). like: objects whose faces the new shape may hold unchanged, besides obj's own:
+    their mesh is kept (meshkeep). mesh: the meshkeep.Body it has, if known."""
+    from . import meshkeep
+    keeps = mesh is None and not DRAFT[0] and "nproto_tex" not in obj.keys()
+    srcs = []
+    if keeps:
+        try:
+            srcs = meshkeep.sources([o for o in (obj, *like) if PROP_BREP in o], obj.matrix_world)
+        except Exception as exc:
+            print("NURBS kept mesh:", exc)
     if keep_untrimmed and PROP_UNTRIM not in obj and PROP_BREP in obj:
         obj[PROP_UNTRIM] = obj[PROP_BREP]
         obj[PROP_UNTRIM + "_natural"] = obj.get(PROP_NATURAL, 0)
@@ -186,8 +196,17 @@ def set_geometry_text(obj, text, context=None, keep_untrimmed=True, detail=1.0):
     obj[PROP_REV] = _new_rev(obj)
     obj[PROP_DISP] = json.dumps(_display_data(brep))
     _cache[obj.session_uid] = (obj[PROP_REV], brep)
-    set_detail(obj, detail)
-    write_mesh(obj, brep, context)
+    own = _diag(brep) if size else 0.0
+    set_detail(obj, detail, size / own if own > 0.0 else None)
+    if srcs:
+        try:
+            mesh = meshkeep.reuse(brep, body_settings(obj, context), srcs)
+        except Exception as exc:
+            print("NURBS kept mesh:", exc)
+    if mesh is not None:
+        meshkeep.write(obj, mesh)
+    else:
+        write_mesh(obj, brep, context)
 
 
 # --------------------------------------------------------------------------
@@ -391,20 +410,79 @@ PROP_DETAIL = "nproto_detail"   # how many times larger the model a body came in
                                 # as fine as the model asks, not as its own size does. None: the body's own size
 
 
-def set_detail(obj, ratio):
-    if ratio > 1.0:
-        obj[PROP_DETAIL] = float(ratio)
-    elif PROP_DETAIL in obj:
-        del obj[PROP_DETAIL]
+PROP_PIECE = "nproto_piece"     # how many times larger the body a piece was split from (Unjoin) is than the piece: it
+                                # is meshed as it was in the body (chord, edge length, no _refine_single). None: no piece
+
+
+def set_detail(obj, ratio, piece=None):
+    for prop, r in ((PROP_DETAIL, ratio if ratio > 1.0 else None), (PROP_PIECE, piece)):
+        if r is not None:
+            obj[prop] = float(r)
+        elif prop in obj:
+            del obj[prop]
+
+
+def _diag(brep):
+    lo, hi = (np.array(v, float) for v in brep.bounding_box())
+    return float(np.linalg.norm(hi - lo))
+
+
+def mesh_detail(obj):
+    """What obj's mesh tolerances come from, for the pieces it is split into: their set_geometry_text's detail and
+    size."""
+    return {"detail": float(obj.get(PROP_DETAIL, 1.0)), "size": _diag(get_brep(obj)) * float(obj.get(PROP_PIECE, 1.0))}
+
+
+def scene_settings(context=None):
+    """(chord, angle, edge angle, max edge) of the scene's Display Quality."""
+    return (*tess_settings(context), edge_angle_setting(context), max_edge_setting(context))
+
+
+def own_detail(obj):
+    """The tolerances set on obj itself (its Mesh Detail, meshdetail.py), None: the scene's."""
+    g = getattr(obj, "nproto_mesh", None)
+    return g.settings() if g is not None and g.detail != 'AUTO' else None
+
+
+def chord_scale(obj):
+    """How many times the scene's chord tolerance obj's mesh has (relative to obj's size)."""
+    own = own_detail(obj)
+    return float(obj.get(PROP_PIECE, 1.0)) if own is None else max(1.0, own[0] / max(tess_settings()[0], 1e-12))
+
+
+MESH_OF = "nproto_meshed"       # on the mesh itself (undo brings it back with the mesh it belongs to): the tolerances
+                                # it was made with. None: made before this was noted, by body_settings as they were
+
+
+def note_settings(obj, settings):
+    obj.data[MESH_OF] = [float(x) for x in settings]
+
+
+def made_with(obj):
+    """The tolerances obj's mesh was made with, or None (not known)."""
+    s = obj.data.get(MESH_OF)
+    return tuple(s) if s is not None else None
+
+
+def draft_settings(chord, angle, edge_angle, max_edge):
+    """A quarter of the time: most triangles come from the angles and the edge length limit. Not from the chord height,
+    and a coarser one lets the mesher cut across bends (1 % of the size off a bent sheet); without any length limit it
+    steps right over a fold inside a face (a turned profile with a corner)."""
+    return (chord, max(angle, min(2.0 * angle, 10.0)), max(edge_angle, min(2.5 * edge_angle, 5.0)),
+            max(max_edge, min(4.0 * max_edge, 0.25)))
 
 
 def body_settings(obj, context=None):
-    """(chord, angle, edge angle, max edge) obj is meshed with: the scene's settings, wider for a small part of a
-    large model (PROP_DETAIL). Relative to its own size, every bolt of a boat would get as many triangles as the
+    """(chord, angle, edge angle, max edge) of obj's full mesh: its own Mesh Detail, else the scene's settings,
+    wider for a small part of a large model (PROP_DETAIL). Relative to its own size, every bolt of a boat would get as many triangles as the
     hull. The edge length is kept relative to the model; the angles grow with the square root of the ratio, which
     keeps the height of the arcs over their chords the same (so do the slits between neighbours), within limits that
     leave a small part looking round from near. The chord height stays relative to the body: more of it took the
-    roundness off thin bent tubes, long next to their radius (their mesh 16 % off in volume)."""
+    roundness off thin bent tubes, long next to their radius (their mesh 16 % off in volume). A piece split from a
+    body (PROP_PIECE) keeps all of the body's tolerances: it was meshed with them before."""
+    own = own_detail(obj)
+    if own is not None:
+        return own
     chord, angle = tess_settings(context)
     edge_angle, max_edge = edge_angle_setting(context), max_edge_setting(context)
     r = float(obj.get(PROP_DETAIL, 1.0))
@@ -413,14 +491,15 @@ def body_settings(obj, context=None):
         angle = max(angle, min(angle * min(k, 2.0), 15.0))
         edge_angle = max(edge_angle, min(edge_angle * min(k, 5.0), 15.0))
         max_edge = max_edge and max(max_edge, min(max_edge * r, 1.0))
-    return chord, angle, edge_angle, max_edge
+    k = chord_scale(obj)
+    return chord * k, angle, edge_angle, max_edge and max_edge * k
 
 
 LAST_RAW = [0]     # triangles the kernel gave the last _tessellate (facetex: which face each one is on)
 
 
 def _tessellate(brep, chord, angle, edge_angle=None, max_edge_rel=1.0 / 30.0, natural=False, diag=None,
-                grid=False):
+                grid=False, refine=True):
     """edge_angle: separate (finer) angle tolerance for the edges. Neighbouring
     objects are tessellated independently; along a shared curved edge each
     mesh's chords cut inside the curve, leaving slits between the meshes. Fine
@@ -430,7 +509,8 @@ def _tessellate(brep, chord, angle, edge_angle=None, max_edge_rel=1.0 / 30.0, na
     tolerances refer to (default: the brep's own). grid: a natural brep may
     be meshed from its control points instead of by the kernel, several
     times quicker (anamesh.display_mesh; its triangles are the surface's
-    grid cells, the same tolerances hold)."""
+    grid cells, the same tolerances hold). refine: split the long triangles
+    of a single face (_refine_single); a face in a body never gets that."""
     if diag is None:
         bb = brep.bounding_box()
         try:
@@ -493,9 +573,14 @@ def _tessellate(brep, chord, angle, edge_angle=None, max_edge_rel=1.0 / 30.0, na
         print("NURBS: mesh repair skipped:", exc)
     if max_edge_rel:
         try:
-            if brep.face_count() == 1:
-                pts, nrm, tris = _refine_single(brep.faces()[0].surface(), pts, nrm, tris, max_edge_rel * diag,
-                                                max_angle=angle)
+            if refine and brep.face_count() == 1:
+                surf = brep.faces()[0].surface()
+                fine = _refine_single(surf, pts, nrm, tris, max_edge_rel * diag, max_angle=angle)
+                # a strip thinner than its edges' chords bulge folds over when they are split: left as it was (a
+                # crease inside a surface looks like folds too, and is none)
+                if _fold_share(fine[0], fine[1], _unfold(*fine)) <= _fold_share(pts, nrm, tris) + FOLD_SHARE \
+                        or _may_fold(surf):
+                    pts, nrm, tris = fine
         except Exception as exc:
             print("NURBS: mesh refinement skipped:", exc)
     try:
@@ -542,12 +627,22 @@ def _folded(P, Nn, T, good=0.3):
     return np.nonzero((cos < good) & (ar > 1e-6 * (float(np.median(ar)) or 1.0)))[0]
 
 
+FOLD_SHARE = 1e-3       # of a mesh's area lying in folded triangles, at most, that refining may add
+
+
+def _fold_share(pts, nrm, tris):
+    P, T = np.asarray(pts, float), _tri_array(tris)
+    ar = np.linalg.norm(np.cross(P[T[:, 1]] - P[T[:, 0]], P[T[:, 2]] - P[T[:, 0]]), axis=1)
+    return float(ar[_folded(P, np.asarray(nrm, float), T)].sum() / (ar.sum() or 1.0))
+
+
 def _relax_folds(surf, pts, nrm, tris, rounds=4):
     """Last resort for folds the edge flips can't undo (a sliver strip along a
     crack in the kernel's mesh, its two sides crossing over): every inner
     vertex of a folded triangle moves to the surface point at the average
     (u, v) of its neighbours -- on the surface exactly, with its exact
-    normal -- until the triangles face along the surface again."""
+    normal -- until the triangles face along the surface again. Left as it
+    was when that gives no fewer folds."""
     if isinstance(tris, np.ndarray):
         T = _tri_array(tris)
     else:
@@ -558,10 +653,11 @@ def _relax_folds(surf, pts, nrm, tris, rounds=4):
     Nn = np.asarray(nrm, float).copy()
     Nn /= np.maximum(np.linalg.norm(Nn, axis=1), 1e-30)[:, None]
     bad = _folded(P, Nn, T)
-    if not len(bad):
+    before = len(bad)
+    if not before:
         return pts, nrm
     boundary, start, nbrs = _mesh_topology(T, len(P))
-    foot = _make_foot(surf)
+    foot = _make_foot(surf, on=True)
     (u0_, u1_), (v0_, v1_) = surf.u_domain(), surf.v_domain()
     pu_, pv_ = _periodic(surf)
     du_p, dv_p = (u1_ - u0_) if pu_ else 0.0, (v1_ - v0_) if pv_ else 0.0
@@ -597,6 +693,8 @@ def _relax_folds(surf, pts, nrm, tris, rounds=4):
         bad = _folded(P, Nn, T)
         if not len(bad):
             break
+    if len(bad) >= before:
+        return pts, nrm
     return np.asarray(P, np.float32), np.asarray(Nn, np.float32)
 
 
@@ -618,44 +716,112 @@ def _mesh_topology(T, n):
     return boundary, start, pair % n
 
 
-def nearest_rows(flat, Q, batch=4096):
+def nearest_rows(flat, Q, batch=4096, cells=1 << 20):
     """Index of the row of flat nearest to each point of Q: |q|^2 - 2 q.f + |f|^2
     as one matrix product per batch (an (m, k, 3) difference array per batch
-    was most of the cost of finding thousands of (u, v) feet)."""
+    was most of the cost of finding thousands of (u, v) feet). cells: a batch
+    times the rows of flat is no more than this (8 MB; 4096 points against a
+    large body's edge samples took 2 GB, and longer for it)."""
     flat = np.asarray(flat, float)
     Q = np.asarray(Q, float).reshape(-1, 3)
     f2 = np.einsum("ij,ij->i", flat, flat)
     out = np.empty(len(Q), np.int64)
+    batch = min(batch, max(1, cells // max(1, len(flat))))
     for s0 in range(0, len(Q), batch):
         q = Q[s0:s0 + batch]
         out[s0:s0 + batch] = np.argmin(f2[None, :] - 2.0 * (q @ flat.T), axis=1)
     return out
 
 
-def surface_feet(surf, Q, g=33):
-    """Closest (u, v) on surf of every point of Q: each from the nearest point
-    of a g x g grid, then Newton -- one matrix product for all the seeds."""
-    (u0, u1), (v0, v1) = surf.u_domain(), surf.v_domain()
-    gu, gv = np.linspace(u0, u1, g), np.linspace(v0, v1, g)
-    flat = np.array([[surf.evaluate(u, v) for v in gv] for u in gu]).reshape(-1, 3)
-    per, dom = _periodic(surf), ((u0, u1), (v0, v1))
+def nearest_within(flat, Q, reach, batch=256):
+    """nearest_rows for the points of Q with a row of flat within reach; any row (0) for the others. Each batch
+    of points, neighbours along the longest axis, only looks at the rows beside it."""
+    flat = np.asarray(flat, float)
     Q = np.asarray(Q, float).reshape(-1, 3)
-    return np.array([_newton_uv(surf, q, gu[k // g], gv[k % g], dom, per)
-                     for q, k in zip(Q, nearest_rows(flat, Q).tolist())], float).reshape(-1, 2)
+    out = np.zeros(len(Q), np.int64)
+    if not len(Q) or not len(flat):
+        return out
+    ax = int(np.argmax(np.ptp(flat, axis=0)))
+    along = np.argsort(flat[:, ax], kind="stable")
+    x = flat[along, ax]
+    order = np.argsort(Q[:, ax], kind="stable")
+    reach = float(reach) * (1.0 + 1e-9) + 1e-12 * float(np.abs(x).max())
+    for s0 in range(0, len(Q), batch):
+        o = order[s0:s0 + batch]
+        q = Q[o]
+        a, b = np.searchsorted(x, (q[0, ax] - reach, q[-1, ax] + reach))
+        if b <= a:
+            continue
+        rows = np.sort(along[a:b])          # (of equally near ones the first, as nearest_rows)
+        out[o] = rows[nearest_rows(flat[rows], q)]
+    return out
 
 
-def _make_foot(surf, g=33):
-    """Closest (u, v) on surf for a point: grid start, then Newton."""
-    (u0, u1), (v0, v1) = surf.u_domain(), surf.v_domain()
-    gu, gv = np.linspace(u0, u1, g), np.linspace(v0, v1, g)
-    flat = np.array([[surf.evaluate(u, v) for v in gv] for u in gu]).reshape(-1, 3)
+class _Feet:
+    """Closest (u, v) on a surface: Newton from the nearest point of a g x g grid. Across a thin fold (a leading or
+    trailing edge) that grid point can lie on the other side, where Newton stops millimetres off. on: the points are
+    known to lie on the surface, so a foot away from its point is searched again, from every place of a finer grid
+    that is nearer than the places round it."""
+    FINE, TRIES = 129, 8
 
-    per = _periodic(surf)
+    def __init__(self, surf, g=33, on=False):
+        self.surf, self.on, self.per = surf, on, _periodic(surf)
+        self.dom = surf.u_domain(), surf.v_domain()
+        self.coarse, self.fine = self._grid(g), None
+        F = self.coarse[2]
+        self.tol = 1e-6 * (float(np.linalg.norm(F.max(axis=0) - F.min(axis=0))) + float(np.abs(F).max()))
 
-    def foot(q):
-        k = int(nearest_rows(flat, q)[0])
-        return _newton_uv(surf, q, gu[k // g], gv[k % g], ((u0, u1), (v0, v1)), per)
-    return foot
+    def _grid(self, g):
+        (u0, u1), (v0, v1) = self.dom
+        gu, gv = np.linspace(u0, u1, g), np.linspace(v0, v1, g)
+        return gu, gv, np.array([[self.surf.evaluate(u, v) for v in gv] for u in gu], float).reshape(-1, 3)
+
+    def _off(self, q, uv):
+        return float(np.linalg.norm(np.asarray(self.surf.evaluate(*uv), float) - q))
+
+    def _again(self, q, uv, off):
+        if self.fine is None:
+            self.fine = self._grid(self.FINE)
+        gu, gv, F = self.fine
+        g = self.FINE
+        D = np.full((g + 2, g + 2), np.inf)
+        D[1:-1, 1:-1] = np.sum((F - q) ** 2, axis=1).reshape(g, g)
+        M = D[1:-1, 1:-1]
+        low = (M <= D[:-2, 1:-1]) & (M <= D[2:, 1:-1]) & (M <= D[1:-1, :-2]) & (M <= D[1:-1, 2:])
+        at = np.argwhere(low)
+        for i, j in at[np.argsort(M[low], kind="stable")][:self.TRIES].tolist():
+            new = _newton_uv(self.surf, q, gu[i], gv[j], self.dom, self.per)
+            d = self._off(q, new)
+            if d < off:
+                uv, off = new, d
+            if off <= self.tol:
+                break
+        return uv
+
+    def __call__(self, Q, on=True):
+        gu, gv, F = self.coarse
+        g = len(gv)
+        Q = np.asarray(Q, float).reshape(-1, 3)
+        out = np.empty((len(Q), 2))
+        for r, k in enumerate(nearest_rows(F, Q).tolist()):
+            uv = _newton_uv(self.surf, Q[r], gu[k // g], gv[k % g], self.dom, self.per)
+            if on and self.on:
+                off = self._off(Q[r], uv)
+                if off > self.tol:
+                    uv = self._again(Q[r], uv, off)
+            out[r] = uv
+        return out
+
+
+def surface_feet(surf, Q, g=33):
+    """Closest (u, v) on surf of every point of Q (_Feet)."""
+    return _Feet(surf, g)(Q)
+
+
+def _make_foot(surf, g=33, on=False):
+    """Closest (u, v) on surf for a point (_Feet)."""
+    feet = _Feet(surf, g, on)
+    return lambda q: tuple(feet(q)[0].tolist())
 
 
 def _zip(pts, nrm, tris, max_angle=25.0, edge_pts=None, tol=0.0):
@@ -1052,16 +1218,7 @@ def _refine_single(surf, pts, nrm, tris, lmax, max_tris=120000, passes=8, max_an
     if not len(split):
         return pts, nrm, tris
     dom = (u0, u1), (v0, v1) = surf.u_domain(), surf.v_domain()
-    per = _periodic(surf)
-    gu, gv = np.linspace(u0, u1, 33), np.linspace(v0, v1, 33)
-    flat = np.array([[surf.evaluate(u, v) for v in gv] for u in gu]).reshape(-1, 3)
-
-    def feet(Q):
-        """Closest (u, v) of every point: nearest grid point, then Newton."""
-        out = np.empty((len(Q), 2))
-        for r, kk in enumerate(nearest_rows(flat, Q).tolist()):
-            out[r] = _newton_uv(surf, Q[r], gu[kk // 33], gv[kk % 33], dom, per)
-        return out
+    feet = _Feet(surf, on=True)
 
     UV = np.full((len(P), 2), np.nan)            # (u, v) of the points found so far
     for it in range(passes):
@@ -1099,7 +1256,7 @@ def _refine_single(surf, pts, nrm, tris, lmax, max_tris=120000, passes=8, max_an
         muv = 0.5 * (ua + ub)
         seam = (np.abs(ua[:, 0] - ub[:, 0]) > 0.5 * (u1 - u0)) | (np.abs(ua[:, 1] - ub[:, 1]) > 0.5 * (v1 - v0))
         if seam.any():
-            muv[seam] = feet(0.5 * (P[ea[seam]] + P[eb[seam]]))
+            muv[seam] = feet(0.5 * (P[ea[seam]] + P[eb[seam]]), on=False)
         D = [surf.derivatives(u, v) for u, v in muv.tolist()]
         newP = np.array([d[0] for d in D], float).reshape(-1, 3)
         n = np.cross(np.array([d[1] for d in D], float).reshape(-1, 3), np.array([d[2] for d in D], float).reshape(-1, 3))
@@ -1350,48 +1507,83 @@ def remembered_mesh(key):
     return None if hit is None else hit[:5]
 
 
-def kernel_mesh(brep, settings):
+def kernel_mesh(brep, settings, refine=True):
     """The exact mesh of a B-rep as an entry, as _write_kernel_mesh makes it; None: not all triangles. Also run by
     the worker, in a Python without Blender."""
     t0 = time.perf_counter()
-    pts, nrm, tris = _tessellate(brep, *settings)
+    pts, nrm, tris = _tessellate(brep, *settings, refine=refine)
     if not (isinstance(tris, np.ndarray) and tris.ndim == 2 and tris.shape[1] == 3):
         return None
     good = (tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 2] != tris[:, 0])
     n_own = int(good[:LAST_RAW[0]].sum())
     tris = tris[good]
-    loop_n = _corner_normals(brep, pts, nrm, tris.tolist(), n_own)
+    loop_n = _corner_normals(brep, pts, nrm, tris, n_own)
     if loop_n is not None:
         loop_n = np.array(loop_n, np.float32).reshape(-1, 3)
     return (np.array(pts, np.float32), np.array(nrm, np.float32), tris.astype(np.int32), loop_n,
             time.perf_counter() - t0)
 
 
-def put_mesh(obj, brep, key, entry):
-    """Give obj the mesh of an entry, and remember it. key: mesh_key's."""
-    set_waits(obj, W_PREVIEW | W_DRAFT, False)
-    _write_remembered(obj, *entry[:4])
-    _exact_cost[obj.session_uid] = (brep.face_count(), entry[4])
+def put_mesh(obj, brep, key, entry, settings, full=True):
+    """Give obj the mesh of an entry made with settings, and remember it. key: mesh_key's. full: these are its
+    body_settings."""
+    swap_mesh(obj, entry, settings)
+    if full:
+        _exact_cost[obj.session_uid] = (brep.face_count(), entry[4])
     if key[0] is not None:
         _remember_mesh(key[0], *entry, key[1])
+
+
+def swap_mesh(obj, entry, settings):
+    """Show the mesh of an entry made with settings (the same B-rep, finer or coarser)."""
+    set_waits(obj, W_PREVIEW | W_DRAFT, False)
+    _write_remembered(obj, *entry[:4])
+    note_settings(obj, settings)
+    rev, brep = _cache.get(obj.session_uid, (None, None))
+    if brep is not None and rev == obj.get(PROP_REV):       # (not read for this alone: a large one takes long)
+        from . import meshkeep
+        meshkeep.note(obj, brep, settings, *entry[:5])
+
+
+VIEW_SETTINGS = [None]  # f(obj, full settings) -> coarser ones when obj is small on screen, else None (meshdetail.py)
+
+
+def _from_source(obj, brep, settings):
+    """obj's mesh from one of the MESH_SOURCES, if one has it."""
+    if "nproto_tex" in obj.keys():              # (a textured body needs the kernel's triangles, one run per face)
+        return False
+    for src in MESH_SOURCES:
+        try:
+            quick = src(obj, brep, settings[0], settings[1], settings[3])
+        except Exception as exc:
+            print("NURBS quick mesh:", exc)
+            quick = None
+        if quick is not None:
+            _write_quick_mesh(obj, *quick)
+            QUICK[obj.session_uid] = obj.get(PROP_REV)
+            note_settings(obj, settings)
+            return True
+    return False
+
+
+def write_at(obj, brep, settings):
+    """obj's mesh made here and now with the given tolerances. -> the seconds it takes."""
+    set_waits(obj, W_PREVIEW | W_DRAFT, False)
+    t0 = time.perf_counter()
+    if _from_source(obj, brep, settings):
+        return time.perf_counter() - t0
+    return _write_kernel_mesh(obj, brep, *settings, False)
 
 
 def write_mesh(obj, brep, context=None, exact=False):
     """obj's mesh from its B-rep. exact: at once, whatever it takes (see _coarse_first)."""
     set_waits(obj, W_PREVIEW | W_DRAFT, False)
-    chord, angle, edge_angle, max_edge = body_settings(obj, context)
-    if "nproto_tex" not in obj.keys():          # (a textured body needs the kernel's triangles, one run per face)
-        for src in MESH_SOURCES:
-            try:
-                quick = src(obj, brep, chord, angle, max_edge)
-            except Exception as exc:
-                print("NURBS quick mesh:", exc)
-                quick = None
-            if quick is not None:
-                _write_quick_mesh(obj, *quick)
-                QUICK[obj.session_uid] = obj.get(PROP_REV)
-                return
-    first = False if DRAFT[0] or exact else _coarse_first(obj, brep)
+    full = body_settings(obj, context)
+    small = None if exact or VIEW_SETTINGS[0] is None else VIEW_SETTINGS[0](obj, full)
+    chord, angle, edge_angle, max_edge = small or full
+    if _from_source(obj, brep, small or full):
+        return
+    first = False if DRAFT[0] or exact or small else _coarse_first(obj, brep)
     if first is not False and _mesh_key(obj, brep, chord, angle, edge_angle, max_edge, False) in _meshes:
         first = False                           # (the exact one is there already)
     if first is not False:
@@ -1402,30 +1594,31 @@ def write_mesh(obj, brep, context=None, exact=False):
             history.drafted(obj)
             return
     took = _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, DRAFT[0])
-    if not DRAFT[0]:
+    if not DRAFT[0] and not small:
         _exact_cost[obj.session_uid] = (brep.face_count(), took)
 
 
 def _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, draft):
     """draft: a coarser mesh, for a live edit or until the exact one is written. -> the seconds it takes to make
     (also when it was remembered: the body's next shape has to be meshed)."""
+    from . import meshkeep
     t0 = time.perf_counter()
-    key = _mesh_key(obj, brep, chord, angle, edge_angle, max_edge, bool(draft))
+    if draft and brep.face_count() > 1:
+        chord, angle, edge_angle, max_edge = draft_settings(chord, angle, edge_angle, max_edge)
+    elif draft:                     # half the triangles (27 -> 15 ms)
+        chord, angle, edge_angle, max_edge = 2.0 * chord, 1.5 * angle, 1.5 * edge_angle, 2.0 * max_edge
+    settings = chord, angle, edge_angle, max_edge
+    note_settings(obj, settings)
+    key = _mesh_key(obj, brep, *settings, bool(draft))
     hit = _meshes.get(key) if key is not None else None
     if hit is not None:
         _meshes.move_to_end(key)
         _write_remembered(obj, *hit[:4])
+        if not draft:
+            meshkeep.note(obj, brep, settings, *hit[:5])
         return hit[4]
-    if draft and brep.face_count() > 1:
-        # a quarter of the time: most triangles come from the angles and the edge length limit. Not from the
-        # chord height, and a coarser one lets the mesher cut across bends (1 % of the size off a bent sheet);
-        # without any length limit it steps right over a fold inside a face (a turned profile with a corner)
-        angle, edge_angle, max_edge = (max(angle, min(2.0 * angle, 10.0)),
-                                       max(edge_angle, min(2.5 * edge_angle, 5.0)), 4.0 * max_edge)
-    elif draft:                     # half the triangles (27 -> 15 ms)
-        chord, angle, edge_angle, max_edge = 2.0 * chord, 1.5 * angle, 1.5 * edge_angle, 2.0 * max_edge
     pts, nrm, tris = _tessellate(brep, chord, angle, edge_angle, max_edge, natural=is_natural(obj),
-                                 grid="nproto_tex" not in obj.keys())
+                                 grid="nproto_tex" not in obj.keys(), refine=PROP_PIECE not in obj)
     me = obj.data
     me.clear_geometry()
     faces = tris.tolist() if isinstance(tris, np.ndarray) else [list(map(int, t)) for t in tris]
@@ -1466,6 +1659,8 @@ def _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, draft):
             loop_n = np.array(loop_n, np.float32).reshape(-1, 3) if len(loop_n) == len(me.loops) else None
         _remember_mesh(key, np.array(pts, np.float32), np.array(nrm, np.float32), tris.astype(np.int32), loop_n, took,
                        _shape(obj[PROP_BREP])[1])
+    if not (draft or textured) and shaded and isinstance(tris, np.ndarray) and tris.ndim == 2 and tris.shape[1] == 3:
+        meshkeep.note(obj, brep, settings, pts, nrm, tris, loop_n, took)
     if textured:
         from . import facetex
         LAST_RAW[0] = n_raw
@@ -1608,10 +1803,12 @@ def _corner_normals(brep, pts, nrm, tris, n_raw=None, draft=False):
     if brep.face_count() < 2 or not len(tris):
         return None
     P = np.asarray(pts, float)
-    T = [list(map(int, t)) for t in tris]
+    array = isinstance(tris, np.ndarray) and tris.ndim == 2 and tris.shape[1] == 3
+    T = tris if array else [list(map(int, t)) for t in tris]
+    array = array or all(len(t) == 3 for t in T)
     cos_c = np.cos(np.radians(CREASE_DEG))
     crease = np.zeros(len(P), bool)
-    if all(len(t) == 3 for t in T):
+    if array:
         A = np.array(T, int)
         tri_n = np.cross(P[A[:, 1]] - P[A[:, 0]], P[A[:, 2]] - P[A[:, 0]])
         ln = np.linalg.norm(tri_n, axis=1)
@@ -1678,7 +1875,7 @@ def _corner_normals(brep, pts, nrm, tris, n_raw=None, draft=False):
     lo_all, hi_all = np.array([b[0] for b in boxes]), np.array([b[1] for b in boxes])
     surf_cache, flat_n = {}, {}
     face_of = {}
-    if all(len(t) == 3 for t in T):                 # the smooth corners at once, the crease ones below
+    if array:                                       # the smooth corners at once, the crease ones below
         out = np.asarray(nrm, float)[np.array(T, int)].reshape(-1, 3)
         A = np.array(T, int)
         ks = np.nonzero(crease[A].any(1))[0]
@@ -1746,12 +1943,29 @@ def _may_fold(surf):
     return False
 
 
+_bends = collections.OrderedDict()     # what decides an edge's bend (_edge_bends) -> (smallest, largest)
+BENDS = 20000                          # edges kept; the longest unused go first
+
+
+def _side(face):
+    """All of a face that the normal at a point of it depends on."""
+    _, ext = _k()
+    s = face.surface()
+    d = ext.surface_cvs(s)
+    (u0, u1), (v0, v1) = s.u_domain(), s.v_domain()
+    h = hashlib.sha1(repr((d["degree_u"], d["degree_v"], d["count_u"], d["count_v"])).encode())
+    for x in (d["points"], d["weights"] or (), d["knots_u"], d["knots_v"],
+              face.outward_normal_at_uv(0.5 * (u0 + u1), 0.5 * (v0 + v1))):
+        h.update(np.array(x, float).tobytes())
+    return h.digest()
+
+
 def _edge_bends(brep, m=7, n=120):
     """Per B-rep edge: (n points along it or None, how many faces it joins,
     the smallest and largest bend in degrees between its two faces' exact
     normals at m points along it -- None where they could not be found)."""
     sm, _ = _k()
-    out = []
+    out, sides = [], {}
     for e in brep.edges():
         try:
             t0, t1 = e.parameter_range()
@@ -1765,7 +1979,19 @@ def _edge_bends(brep, m=7, n=120):
                 pts = None
         fs = e.faces()
         lo = hi = None
+        key = None
         if len(fs) == 2 and pts is not None:
+            try:                            # (an edit leaves most edges alone: the very same numbers, the same bend)
+                for f in fs:
+                    if f not in sides:
+                        sides[f] = _side(f)
+                key = hashlib.sha1(pts.tobytes() + b"".join(sides[f] for f in fs)).digest(), m
+            except Exception:
+                key = None
+        if key is not None and key in _bends:
+            _bends.move_to_end(key)
+            lo, hi = _bends[key]
+        elif len(fs) == 2 and pts is not None:
             try:
                 ss = [f.surface() for f in fs]
                 bends = []
@@ -1778,6 +2004,10 @@ def _edge_bends(brep, m=7, n=120):
                         ns.append(nv / (np.linalg.norm(nv) or 1.0))
                     bends.append(math.degrees(math.acos(min(1.0, max(-1.0, float(ns[0] @ ns[1]))))))
                 lo, hi = min(bends), max(bends)
+                if key is not None:
+                    _bends[key] = lo, hi
+                    if len(_bends) > BENDS:
+                        _bends.popitem(last=False)
             except Exception:
                 lo = hi = None
         out.append((pts, len(fs), lo, hi))
@@ -1848,12 +2078,12 @@ def _true_creases(brep, P, crease, band=0.01, m=7, bends=None):
     S, B, sharp_rows = np.vstack(S), np.concatenate(B), np.concatenate(sharp_rows)
     cand = np.nonzero(crease)[0]
     Q = P[cand]
-    k = nearest_rows(S, Q)
+    k = nearest_within(S, Q, B.max())
     near_any = np.linalg.norm(Q - S[k], axis=1) <= B[k]
     near_sharp = np.zeros(len(cand), bool)
     if sharp_rows.any():
         Ss, Bs = S[sharp_rows], B[sharp_rows]
-        k = nearest_rows(Ss, Q)
+        k = nearest_within(Ss, Q, Bs.max())
         near_sharp = np.linalg.norm(Q - Ss[k], axis=1) <= Bs[k]
     keep = near_sharp.copy()
     inner = ~near_any
@@ -1936,8 +2166,9 @@ def _discard(obj):
         bpy.data.meshes.remove(me)
 
 
-def new_object_text(context, name, text, matrix=None):
-    """New NURBS object from kernel ASCII brep text (local space = matrix)."""
+def new_object_text(context, name, text, matrix=None, detail=1.0, size=None, like=(), mesh=None):
+    """New NURBS object from kernel ASCII brep text (local space = matrix). detail, size, like, mesh: see
+    set_geometry_text."""
     _expect_jobs()
     me = bpy.data.meshes.new(name)
     obj = bpy.data.objects.new(name, me)
@@ -1946,7 +2177,7 @@ def new_object_text(context, name, text, matrix=None):
     if matrix is not None:
         obj.matrix_world = matrix
     try:
-        set_geometry_text(obj, text, context, keep_untrimmed=False)
+        set_geometry_text(obj, text, context, keep_untrimmed=False, detail=detail, size=size, like=like, mesh=mesh)
     except Exception:
         _discard(obj)
         raise

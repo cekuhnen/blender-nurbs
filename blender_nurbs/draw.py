@@ -103,7 +103,7 @@ def _edge_bias(ctx, obj, chord):
     corners = [M @ Vector(c) for c in obj.bound_box]
     lo = Vector([min(c[i] for c in corners) for i in range(3)])
     hi = Vector([max(c[i] for c in corners) for i in range(3)])
-    amount = 1.5 * chord * ((hi - lo).length or 1.0) + 1e-5
+    amount = 1.5 * chord * store.chord_scale(obj) * ((hi - lo).length or 1.0) + 1e-5
     region = ctx.region
     h = max(region.height, 1) if region is not None else 1000
     # one pixel's world size: 2 / (winmat[1][1] * height), times the distance in perspective
@@ -232,7 +232,8 @@ def _group_points(d, M):
 
 def _edge_group(look, members, chord):
     """The batch of members [(object, display data, state)], made again only when one of them changed."""
-    key = [(o.session_uid, st[2]) for o, _, st in members], chord
+    scale = np.array([store.chord_scale(o) for o, _, _ in members])
+    key = [(o.session_uid, st[2]) for o, _, st in members], chord, scale.tolist()
     g = _edge_groups.get(look)
     if g is not None and g["key"] == key:
         return g
@@ -249,7 +250,7 @@ def _edge_group(look, members, chord):
     P = np.concatenate(pts)
     batch = batch_for_shader(gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR'), 'LINES', {"pos": P}) if len(P) else None
     g = _edge_groups[look] = {"key": key, "batch": batch, "lo": lo, "hi": hi,
-                              "amount": 1.5 * chord * np.where(size > 0.0, size, 1.0) + 1e-5}      # (as _edge_bias)
+                              "amount": 1.5 * chord * scale * np.where(size > 0.0, size, 1.0) + 1e-5}      # (as _edge_bias)
     return g
 
 

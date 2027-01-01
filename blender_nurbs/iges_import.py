@@ -1282,10 +1282,6 @@ def make_curve_object(coll, name, splines):
 def import_into_scene(context, path, join=True, curves=True, extra_scale=1.0, origin='KEEP'):
     """origin KEEP: every object's origin at the world origin; CENTRE: at the
     centre of its body's bounding box (the body stays where it is)."""
-    from mathutils import Matrix
-    from . import store
-    from .kernel import load
-    from .step_import import _body_centre
     sc = (context.scene.unit_settings.scale_length or 1.0)
     wm = context.window_manager
     wm.progress_begin(0, 100)
@@ -1298,6 +1294,22 @@ def import_into_scene(context, path, join=True, curves=True, extra_scale=1.0, or
     coll = bpy.data.collections.new(stem)
     (context.collection or context.scene.collection).children.link(coll)
     objs = []
+    from . import meshdetail
+    meshdetail.COARSE_START[0] = True           # (coarse at once, as fine as they are seen right after)
+    try:
+        _make_bodies(context, path, res, origin, coll, objs)
+    finally:
+        meshdetail.COARSE_START[0] = False
+    for name, splines in wires:
+        objs.append(make_curve_object(coll, name, splines))
+    return objs, rep
+
+
+def _make_bodies(context, path, res, origin, coll, objs):
+    from mathutils import Matrix
+    from . import store
+    from .kernel import load
+    from .step_import import _body_centre
     for name, brep, info in res:
         M = np.eye(4)
         if origin == 'CENTRE':
@@ -1312,9 +1324,6 @@ def import_into_scene(context, path, join=True, curves=True, extra_scale=1.0, or
         store.set_geometry_text(obj, store.brep_to_text(brep), context, keep_untrimmed=False)
         obj["nproto_iges_source"] = os.path.basename(path)
         objs.append(obj)
-    for name, splines in wires:
-        objs.append(make_curve_object(coll, name, splines))
-    return objs, rep
 
 
 class NPROTO_OT_import_iges(bpy.types.Operator, ImportHelper):
