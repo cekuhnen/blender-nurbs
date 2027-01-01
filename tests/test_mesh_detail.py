@@ -140,6 +140,27 @@ check("a piece of a body: a worker makes the same mesh", tris(c) == piece and md
 del c[store.PROP_PIECE]
 check("... without the note: its own size again", store.chord_scale(c) == 1.0)
 
+# -- faces taken off a body seen from far keep its coarse mesh, known as coarse: a save has the full one
+from blender_nurbs import meshkeep, ops_trim
+for lv in (md.FAR, md.CLOSE):
+    select(a)
+    bpy.ops.nproto.mesh_detail(detail='AUTO')
+    d = store.new_object_text(ctx, "cut", a[store.PROP_BREP])
+    lv_set = md.level_settings(lv, store.body_settings(d))
+    store.swap_mesh(d, store.kernel_mesh(store.brep_from_text(d[store.PROP_BREP]), lv_set), lv_set)
+    body = meshkeep.of(d)
+    rest = list(range(1, store.get_brep(d).face_count()))
+    text, fine = ops_trim.keep_faces(d, rest), store.mesh_detail(d)
+    store.set_geometry_text(d, text, ctx, keep_untrimmed=False, mesh=ops_trim.face_meshes(d, [rest])[0], **fine)
+    kept, want = tris(d), store.body_settings(d)
+    m = store.made_with(d)
+    right = md.coarser(m, want) if lv == md.FAR else md.coarser(want, m)
+    check(f"level {lv}: the rest keeps the mesh shown, noted as made so", body is not None and kept < len(body.T)
+          and right, (kept, m, want))
+    if lv == md.FAR:
+        md.make_full([d])
+        check("... and is made full for a save", md.same(store.made_with(d), want) and tris(d) > kept, (kept, tris(d)))
+
 a.data.uv_layers.new(name="mine")
 store.note_settings(a, L[0])
 check("a mesh with UVs made by hand is left alone", md.make_full([a]) == 0 and len(a.data.uv_layers) == 1)
