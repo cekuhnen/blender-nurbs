@@ -2005,22 +2005,39 @@ def _reach(f, n=17):
 
 
 def _fill_trims(b, faces):
-    """Have the kernel make the UV trim curves the faces lack (stitching drops them). Measuring a face does that, and
-    they are saved with the body. Which faces lack any is found on a copy: classify_uv makes them too, much faster, but
-    fits them a little otherwise."""
+    """Have the kernel make the UV trim curves the faces lack (stitching and booleans leave them out). Measuring a face
+    does that, and they are saved with the body. Which faces lack any is found on a copy: classify_uv makes them too,
+    much faster, but fits them a little otherwise."""
     left = ext.count_missing_uv_trims(b)
     if not left:
         return
     probe = b.copy()
-    of = list(b.faces())
-    for k, f in enumerate(probe.faces()):
-        f.classify_uv(0.5, 0.5)
+    rest = []
+    for f, p in zip(b.faces(), probe.faces()):
+        if not any(f == g for g in faces):
+            continue
+        try:                               # (nothing is made for a point outside the surface's range)
+            (u0, u1), (v0, v1) = p.surface().u_domain(), p.surface().v_domain()
+            p.classify_uv(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+        except Exception:
+            pass
         now = ext.count_missing_uv_trims(probe)
-        if now < left and any(of[k] == g for g in faces):
-            of[k].area(10.0)               # (the roughest measure: the trims are the same)
+        if now < left:
+            f.area(10.0)                   # (the roughest measure: the trims are the same)
+        else:
+            rest.append(f)
         left = now
         if not left:
-            break
+            return
+    def points(f):
+        d = ext.surface_cvs(f.surface())
+        return d["count_u"] * d["count_v"]
+
+    # some are still missing (flat faces' mostly): the faces they could be of, the simplest first, until none is
+    for f in sorted(rest, key=points):
+        if not ext.count_missing_uv_trims(b):
+            return
+        f.area(10.0)
 
 
 def _widest(b, faces=None):
@@ -6699,12 +6716,16 @@ def job_boolean(job):
                 raise RuntimeError(f"nothing left: {names.get(k, k)} encloses the whole body")
             raise RuntimeError(f"the boolean with {names.get(k, k)} gave an empty result")
         res = out
-    # worked out in any case, before the save: it also gives the result's edges the trim curves in their faces'
-    # (u, v) that the boolean left out. A rebuild does not show it (volume=False): the coarse one will do.
+    # the trim curves in the faces' (u, v) that the boolean left out of the result's edges, before the save. The
+    # volume makes them too, but takes up to ten times as long, and only the message without history shows it.
+    volume = 0.0
     try:
-        volume = abs(float(res.volume(REPORT_ACC if job.get("volume", True) else SIGN_ACC)))
+        if job.get("volume", True):
+            volume = abs(float(res.volume(REPORT_ACC)))
+        else:
+            _fill_trims(res, res.faces())
     except Exception:
-        volume = 0.0
+        pass
     save(to_local(res, job.get("xforms", {}).get(job.get("into"))), job["out"]["result"])
     return {"faces": res.face_count(), "volume": volume}
 
