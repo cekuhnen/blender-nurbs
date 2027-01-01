@@ -171,5 +171,36 @@ jobs._Server.__init__ = _init
 check("a small import starts none", importmesh.workers_for(3, 60) == 0 and importmesh.workers_for(1, 5000) == 0)
 n = importmesh.workers_for(500, 5000)
 check("a large one at most eight, and leaves the machine two cores", n <= 8 and n <= max((os.cpu_count() or 1) - 2, 0), n)
+
+# -- started before the file is read -----------------------------------------------------------
+import tempfile
+tmp = tempfile.mkdtemp()
+def step_file(name, nb, nf):
+    path = os.path.join(tmp, name)
+    with open(path, "w") as f:
+        f.write("ISO-10303-21;\nDATA;\n" + "".join(f"#{k + 1} = MANIFOLD_SOLID_BREP('',#9);\n" for k in range(nb))
+                + "".join(f"#{k + 1000} = ADVANCED_FACE('',(#1),#2,.T.);\n" for k in range(nf)) + "ENDSEC;\n")
+    return path
+started.clear()
+jobs._Server.__init__ = init
+check("no workers ahead for a small file, or none", importmesh.ahead(step_file("small.step", 2, 40)) is None
+      and importmesh.ahead(os.path.join(tmp, "none.step")) is None and not started)
+large = step_file("large.step", 3, 3 * importmesh.FACES_EACH)
+pool = importmesh.ahead(large)
+n = importmesh.workers_for(3, 3 * importmesh.FACES_EACH)
+check("a larger file gets its workers", len(started) == n and (pool is not None) == (n > 0), (len(started), n))
+if pool is not None:
+    with importmesh.Mesher(ctx, 3, 0, pool) as m:
+        check("not needed after all: they end", m.pool is None and all(s.proc.poll() is not None for s in started))
+started.clear()
+try:
+    si.import_into_scene(ctx, large)            # (its faces lead nowhere)
+    failed = False
+except Exception:
+    failed = True
+check("they end when the file can't be read", failed and len(started) == n and all(s.proc.poll() is not None for s in started),
+      (failed, len(started)))
+jobs._Server.__init__ = _init
+__import__("shutil").rmtree(tmp)
 print("ALL OK" if ok else "FAILURES")
 sys.exit(0 if ok else 1)

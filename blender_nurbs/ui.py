@@ -15,12 +15,14 @@ def _retess(self, context):
     if _applying_preset[0]:
         return
     scene = self.id_data if isinstance(getattr(self, "id_data", None), bpy.types.Scene) else context.scene
-    for o in scene.objects:
-        if store.is_nurbs(o):
-            try:
-                store.retessellate(o, context)
-            except Exception as exc:
-                print("NURBS retessellate:", o.name, exc)
+    from . import meshdetail
+    meshdetail.changed([o for o in scene.objects if store.own_detail(o) is None], context)
+
+
+def _rezoom(self, context):
+    from . import meshdetail
+    if not bpy.app.background:
+        meshdetail.changed(None, context)
 
 
 # Quality presets: Fast / Medium / Fine set several tolerances at once; the
@@ -220,6 +222,13 @@ class NprotoSettings(bpy.types.PropertyGroup):
         description="How finely surfaces are meshed for display -- sets the four tolerances below at once. "
                     "Fast rebuilds quickest after every edit; the analysis overlays (zebra, curvature) have "
                     "their own mesh and quality")
+
+
+    zoom_detail: BoolProperty(
+        name="Detail by Zoom", default=True, update=_rezoom,
+        description="Bodies seen small get a coarser display mesh, one that fills the view a finer one, a moment "
+                    "after the view stands still. Saving and rendering use the full mesh. Off: every body always has "
+                    "the quality above")
 
 
 class NprotoView(bpy.types.PropertyGroup):
@@ -605,6 +614,8 @@ def header_analyze(self, context):
     self.layout.popover("VIEW3D_PT_nproto_analyze", text=" · ".join(on) if on else "", icon='MOD_WAVE')
     from . import measurepin
     measurepin.header(self.layout, context)             # the ruler: pinned measurements on / off
+    from . import sketchui
+    sketchui.header(self.layout, context)               # a constrained sketch: its freedoms still open
 
 
 class _SidePanel:
@@ -842,6 +853,8 @@ class VIEW3D_PT_nproto_display(_SidePanel, bpy.types.Panel):
         col.prop(s, "angle_tolerance")
         col.prop(s, "edge_angle_tolerance")
         col.prop(s, "max_edge_rel")
+        from . import meshdetail
+        meshdetail.draw_panel(self.layout, context)
         draw_clip_warning(self.layout, context)
 
 

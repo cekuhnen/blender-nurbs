@@ -487,6 +487,20 @@ def _drop_history(op, obj):
         del obj["nproto_joints"]
 
 
+def curve_like(obj, name):
+    """A new, empty curve object with obj's curve settings, collections, parent and place."""
+    nc = bpy.data.curves.new(name, 'CURVE')
+    for attr in ("dimensions", "bevel_depth", "bevel_resolution", "resolution_u"):
+        setattr(nc, attr, getattr(obj.data, attr))
+    o = bpy.data.objects.new(name, nc)
+    for coll in obj.users_collection:
+        coll.objects.link(o)
+    o.parent = obj.parent
+    o.matrix_parent_inverse = obj.matrix_parent_inverse.copy()
+    o.matrix_basis = obj.matrix_basis.copy()
+    return o
+
+
 def put_back(obj, index, pieces_local, same_object=False):
     """Put the pieces of spline `index` back: the first replaces the spline in
     `obj` (the splines after it are re-added so their order is kept: Blender has
@@ -511,17 +525,8 @@ def put_back(obj, index, pieces_local, same_object=False):
         return []
     made = []
     for k, sp in enumerate(specs[1:], 1):
-        name = f"{obj.name}_part{k}"
-        nc = bpy.data.curves.new(name, 'CURVE')
-        for attr in ("dimensions", "bevel_depth", "bevel_resolution", "resolution_u"):
-            setattr(nc, attr, getattr(cu, attr))
-        o = bpy.data.objects.new(name, nc)
-        for coll in obj.users_collection:
-            coll.objects.link(o)
-        o.parent = obj.parent
-        o.matrix_parent_inverse = obj.matrix_parent_inverse.copy()
-        o.matrix_basis = obj.matrix_basis.copy()
-        _add_spline(nc, sp)
+        o = curve_like(obj, f"{obj.name}_part{k}")
+        _add_spline(o.data, sp)
         made.append(o)
     return made
 
