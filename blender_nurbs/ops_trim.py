@@ -1957,7 +1957,7 @@ class NPROTO_OT_join(bpy.types.Operator):
             except jobs.JobError as exc:
                 self.report({'ERROR'}, f"Join failed: {exc}")
                 return {'CANCELLED'}
-            joined = store.new_object_text(context, into.name + "_joined", g[1])
+            joined = store.new_object_text(context, into.name + "_joined", g[1], like=objs)
             features.record(joined, "join", [(o, "SURF") for o in objs], {"tolerance": self.tolerance})
             features.keep_inputs(context, objs)
             _select_only(context, [joined])
@@ -1973,7 +1973,7 @@ class NPROTO_OT_join(bpy.types.Operator):
             return {'CANCELLED'}
         for o in objs:
             _frozen(o, self)
-        store.set_geometry_text(into, breps["joined"], context, keep_untrimmed=False)
+        store.set_geometry_text(into, breps["joined"], context, keep_untrimmed=False, like=objs[:-1])
         if store.PROP_UNTRIM in into:
             del into[store.PROP_UNTRIM]
         for o in objs[:-1]:
@@ -1995,6 +1995,17 @@ def keep_faces(obj, idx):
     return store.brep_to_text(b)
 
 
+def face_meshes(obj, groups, known=False):
+    """For each group of obj's faces (ascending indices) the mesh obj has of them, or None. known: only when its
+    triangles are told apart by face already (the first time takes longer than meshing a face or two)."""
+    from . import meshkeep
+    body = meshkeep.of(obj)
+    if body is None or known and body.label is None:
+        return [None] * len(groups)
+    b = store.get_brep(obj)
+    return [body.part(b, g) for g in groups]
+
+
 def split_faces(context, obj, idx, op):
     """The faces idx of obj become objects of their own (one each); the rest
     stays obj. Returns the new objects."""
@@ -2007,12 +2018,14 @@ def split_faces(context, obj, idx, op):
     M = geom.world_matrix(obj)
     texts = [keep_faces(obj, [i]) for i in idx]
     rest_text = keep_faces(obj, rest)
+    meshes, rest_mesh = face_meshes(obj, [[i] for i in idx] + [rest]), None
+    meshes, rest_mesh = meshes[:-1], meshes[-1]
     fine = store.mesh_detail(obj)             # the pieces are meshed as they were in the body
     _frozen(obj, op)
-    store.set_geometry_text(obj, rest_text, context, keep_untrimmed=False, **fine)
+    store.set_geometry_text(obj, rest_text, context, keep_untrimmed=False, mesh=rest_mesh, **fine)
     made = []
-    for i, text in zip(idx, texts):
-        o = store.new_object_text(context, f"{obj.name}_face{i}", text, M, **fine)
+    for i, text, mesh in zip(idx, texts, meshes):
+        o = store.new_object_text(context, f"{obj.name}_face{i}", text, M, mesh=mesh, **fine)
         for m in obj.data.materials:
             o.data.materials.append(m)
         made.append(o)
@@ -2055,16 +2068,19 @@ class NPROTO_OT_unjoin(bpy.types.Operator):
             self.report({'INFO'}, f"Split off {len(made) - sum(1 for o in made if o.name in picked)} face(s)")
             return {'FINISHED'}
         made = []
+        from . import meshkeep
         for obj in objs:
             try:
-                info, breps = jobs.run("unjoin", {"target": obj}, [])
+                body = meshkeep.of(obj)
+                info, breps = jobs.run("unjoin", {"target": obj}, [], areas=body is None)
             except jobs.JobError as exc:
                 self.report({'ERROR'}, f"{obj.name}: {exc}")
                 continue
             parts = sorted(((int(k[4:]), t) for k, t in breps.items() if k.startswith("face")))
-            areas = info.get("areas", [])
+            areas = info.get("areas") or body.areas(store.get_brep(obj)).tolist()     # (the mesh's do to sort by)
             order = sorted(range(len(parts)), key=lambda i: -(areas[i] if i < len(areas) else 0))
             texts = [parts[i][1] for i in order]
+            meshes = face_meshes(obj, [[parts[i][0]] for i in order])
             h = features.history(obj)
             if h and h["op"] == "join":
                 hidden = [src.name for src, _ in h["inputs"] if src.hide_get()]
@@ -2073,10 +2089,10 @@ class NPROTO_OT_unjoin(bpy.types.Operator):
             fine = store.mesh_detail(obj)     # the pieces are meshed as they were in the body
             _frozen(obj, self)
             M = geom.world_matrix(obj)
-            store.set_geometry_text(obj, texts[0], context, keep_untrimmed=False, **fine)
+            store.set_geometry_text(obj, texts[0], context, keep_untrimmed=False, mesh=meshes[0], **fine)
             made.append(obj)
             for i, text in enumerate(texts[1:], 1):
-                o = store.new_object_text(context, f"{obj.name}_face{i}", text, M, **fine)
+                o = store.new_object_text(context, f"{obj.name}_face{i}", text, M, mesh=meshes[i], **fine)
                 for m in obj.data.materials:
                     o.data.materials.append(m)
                 made.append(o)
@@ -2111,9 +2127,11 @@ class NPROTO_OT_delete_faces(bpy.types.Operator):
                 gone.append(obj.name)
                 bpy.data.objects.remove(obj)
                 continue
-            text = keep_faces(obj, [k for k in range(n) if k not in set(idx)])
+            rest = [k for k in range(n) if k not in set(idx)]
+            text, fine = keep_faces(obj, rest), store.mesh_detail(obj)
+            mesh = face_meshes(obj, [rest])[0]
             _frozen(obj, self)
-            store.set_geometry_text(obj, text, context, keep_untrimmed=False)
+            store.set_geometry_text(obj, text, context, keep_untrimmed=False, mesh=mesh, **fine)
             subsel.set_picks(obj, "FACE", [])
         self.report({'INFO'}, f"Deleted {faces} face(s)" + (f"; removed {', '.join(gone)}" if gone else ""))
         return {'FINISHED'}
@@ -2129,10 +2147,11 @@ def duplicate_faces(context, obj, idx, separate=False):
         return []
     M = geom.world_matrix(obj)
     groups = [[i] for i in idx] if separate else [idx]
+    fine, meshes = store.mesh_detail(obj), face_meshes(obj, groups, known=True)   # (the copies look as the faces do in the body)
     made = []
-    for g in groups:
+    for g, mesh in zip(groups, meshes):
         name = f"{obj.name}_face{g[0]}" if len(g) == 1 else f"{obj.name}_faces"
-        o = store.new_object_text(context, name, keep_faces(obj, g), M)
+        o = store.new_object_text(context, name, keep_faces(obj, g), M, mesh=mesh, **fine)
         for m in obj.data.materials:
             o.data.materials.append(m)
         made.append(o)
@@ -3282,7 +3301,7 @@ def combine_solids(context, objs, operation, op, name=None, keep_tools=False):
     target = objs[0]
     if features.history_enabled(context):
         g = features.run("boolean", [(o, "SURF") for o in objs], {"bool_op": operation})
-        res = store.new_object_text(context, name or f"{target.name}_{BOOL_SUFFIX[operation]}", g[1])
+        res = store.new_object_text(context, name or f"{target.name}_{BOOL_SUFFIX[operation]}", g[1], like=objs)
         features.record(res, "boolean", [(o, "SURF") for o in objs], {"bool_op": operation})
         features.keep_inputs(context, objs[:1] if keep_tools else objs)
         features.mark_built(res)

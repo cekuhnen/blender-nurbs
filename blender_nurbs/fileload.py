@@ -16,7 +16,7 @@ import bpy
 from bpy.app.handlers import persistent
 
 from . import (anamesh, blendedit, brep_mesh, contlabels, cvnudge, cvs, curvejoin, curveoffset, curvetools, diagnostics, draw,
-               drawtools, extend, facetex, feature_ui, flow, pattern, features, hints, history, isocombs, isodetach, jobs, loft_rails, loftslide, merge, ops, patch, refit, repick,
+               drawtools, extend, facetex, feature_ui, flow, pattern, features, hints, history, isocombs, isodetach, jobs, loft_rails, loftslide, merge, meshkeep, ops, patch, refit, repick,
                scanfit, scanpatch, sections, smoothcv, snapframes, snapping, square, steps, store, subd_brep, subsel, surfoffset, flange, network, railrevolve, measure, measurebg, measureinfo, measurepair, measurepin, annotate, sweeps,
                symmetry, unroll, workplanes, sketch, sketchui)
 
@@ -40,7 +40,7 @@ def _emptied():
         history._deferred, history._cost, history._touched, history._results, features.REBUILT, history._lived, store.PREVIEWS, cvs._dirty, cvs._modes, cvs._finish,
         cvnudge.cvref.CURRENT, feature_ui._resyncing, workplanes._anims, subd_brep._LAST,
         # caches of the old file's objects
-        store._cache, store._disp_cache, store.QUICK, store._exact_cost, store._meshes, draw._label_cache, draw._topo_cache, draw._span_cache, draw._edge_batches, draw._edge_state, draw._edge_groups,
+        store._cache, store._disp_cache, store.QUICK, store._exact_cost, store._meshes, store._bends, meshkeep._bodies, draw._label_cache, draw._topo_cache, draw._span_cache, draw._edge_batches, draw._edge_state, draw._edge_groups,
         contlabels._cache, contlabels._marks, contlabels._base_cache, loftslide._cache, isocombs._cache,
         sections._cache, sections._breps, sections._kref_cache, anamesh._prep, patch._corner_cache,
         steps._split_cache, diagnostics._comb_cache, diagnostics._zebra_cache, diagnostics._curv_cache,

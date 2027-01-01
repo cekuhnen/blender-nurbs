@@ -52,7 +52,7 @@ def gui():
     sys.path.insert(0, ROOT)
     import blender_nurbs
     blender_nurbs.register()
-    from blender_nurbs import features, history, store
+    from blender_nurbs import features, history, meshkeep, store
 
     out = sys.argv[sys.argv.index("--coarse-gui") + 1]
     shots = os.path.dirname(out)
@@ -165,6 +165,7 @@ def gui():
         with over():
             bpy.ops.ed.undo_push(message="a")
             store._meshes.clear()               # (a remembered exact mesh would show at once)
+            meshkeep._bodies.clear()
             features.rebuild(obj("Box"), ctx, force=True)
             first = waits("Box")
             bpy.ops.ed.undo_push(message="rebuilt")
@@ -186,6 +187,7 @@ def gui():
         store._write_kernel_mesh = spy2
         for k in range(5):
             store._meshes.clear()
+            meshkeep._bodies.clear()
             with over():
                 features.rebuild(obj("Box"), ctx, force=True)
             yield 0.15

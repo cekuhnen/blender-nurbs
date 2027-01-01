@@ -1986,6 +1986,79 @@ def _largest(faces, *acc):
     return faces[0] if len(faces) == 1 else max(faces, key=lambda f: f.area(*acc))
 
 
+def _reach(f, n=17):
+    """At least a face's area, nearly always: that of its surface over a grid of points, as far as the grid's cells
+    reach into the face's box (the trims only take away)."""
+    np = _np()
+    srf = f.surface()
+    (u0, u1), (v0, v1) = srf.u_domain(), srf.v_domain()
+    P = np.array([[srf.evaluate(u, v) for v in np.linspace(v0, v1, n).tolist()]
+                  for u in np.linspace(u0, u1, n).tolist()], float).reshape(n, n, 3)
+    A, B, C, D = P[:-1, :-1], P[1:, :-1], P[1:, 1:], P[:-1, 1:]
+    area = np.linalg.norm(np.cross(B - A, C - A), axis=2) + np.linalg.norm(np.cross(C - A, D - A), axis=2)
+    Q = np.stack([A, B, C, D])
+    lo, hi = Q.min(axis=0), Q.max(axis=0)
+    pad = 0.1 * np.linalg.norm(hi - lo, axis=2)[..., None]              # (a cell bulges out of its corners' box)
+    a, b = (np.array(x, float) for x in f.bounding_box())
+    inside = np.all((lo - pad <= b) & (hi + pad >= a), axis=2)
+    return 0.55 * float(area[inside].sum())                             # (a half, and a tenth more for the bends)
+
+
+def _fill_trims(b, faces):
+    """Have the kernel make the UV trim curves the faces lack (stitching and booleans leave them out). Measuring a face
+    does that, and they are saved with the body. Which faces lack any is found on a copy: classify_uv makes them too,
+    much faster, but fits them a little otherwise."""
+    left = ext.count_missing_uv_trims(b)
+    if not left:
+        return
+    probe = b.copy()
+    rest = []
+    for f, p in zip(b.faces(), probe.faces()):
+        if not any(f == g for g in faces):
+            continue
+        try:                               # (nothing is made for a point outside the surface's range)
+            (u0, u1), (v0, v1) = p.surface().u_domain(), p.surface().v_domain()
+            p.classify_uv(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+        except Exception:
+            pass
+        now = ext.count_missing_uv_trims(probe)
+        if now < left:
+            f.area(10.0)                   # (the roughest measure: the trims are the same)
+        else:
+            rest.append(f)
+        left = now
+        if not left:
+            return
+    def points(f):
+        d = ext.surface_cvs(f.surface())
+        return d["count_u"] * d["count_v"]
+
+    # some are still missing (flat faces' mostly): the faces they could be of, the simplest first, until none is
+    for f in sorted(rest, key=points):
+        if not ext.count_missing_uv_trims(b):
+            return
+        f.area(10.0)
+
+
+def _widest(b, faces=None):
+    """max(faces, key=area()) of a B-rep, asking the kernel for few areas (several ms each on a free-form face): in
+    the order of what they could have at most, until none that is left could have more. faces: of b, all by default."""
+    faces = list(b.faces() if faces is None else faces)
+    try:
+        _fill_trims(b, faces)
+        reach = [_reach(f) for f in faces]
+    except Exception:
+        return max(faces, key=lambda f: f.area())
+    best = None                            # (area, first place): of equal ones the first, as max does
+    for i in sorted(range(len(faces)), key=lambda i: -reach[i]):
+        if best is not None and reach[i] < best[0]:
+            break
+        a = faces[i].area()
+        if best is None or a > best[0] or (a == best[0] and i < best[1]):
+            best = a, i
+    return faces[best[1]]
+
+
 def _areas_to_sort(parts):
     """The parts' areas, good enough to sort them by: rough, those near another's measured again properly."""
     rough = [p.area(ROUGH_ACC) for p in parts]
@@ -2153,7 +2226,7 @@ def job_join(job):
     # consistent face orientation (stitched sheets can come in flipped; the
     # fillet then cannot tell which side of an edge is outside)
     try:
-        start = max(b.faces(), key=lambda f: f.area())
+        start = _widest(b)
         sm.unify_normals(b, start, 100)
     except Exception:
         pass
@@ -6643,12 +6716,16 @@ def job_boolean(job):
                 raise RuntimeError(f"nothing left: {names.get(k, k)} encloses the whole body")
             raise RuntimeError(f"the boolean with {names.get(k, k)} gave an empty result")
         res = out
-    # worked out in any case, before the save: it also gives the result's edges the trim curves in their faces'
-    # (u, v) that the boolean left out. A rebuild does not show it (volume=False): the coarse one will do.
+    # the trim curves in the faces' (u, v) that the boolean left out of the result's edges, before the save. The
+    # volume makes them too, but takes up to ten times as long, and only the message without history shows it.
+    volume = 0.0
     try:
-        volume = abs(float(res.volume(REPORT_ACC if job.get("volume", True) else SIGN_ACC)))
+        if job.get("volume", True):
+            volume = abs(float(res.volume(REPORT_ACC)))
+        else:
+            _fill_trims(res, res.faces())
     except Exception:
-        volume = 0.0
+        pass
     save(to_local(res, job.get("xforms", {}).get(job.get("into"))), job["out"]["result"])
     return {"faces": res.face_count(), "volume": volume}
 
@@ -6778,7 +6855,7 @@ def job_boundary_fill(job):
                                "around the one you want")
         raise RuntimeError(f"the pieces do not close up ({n_open} open edges)")
     try:
-        sm.unify_normals(b, max(b.faces(), key=lambda f: f.area()), 100)
+        sm.unify_normals(b, _widest(b), 100)
     except Exception:
         pass
     volume = 0.0
@@ -6805,7 +6882,8 @@ def job_unjoin(job):
         pf = part.faces()
         ext.delete_faces(part, [f for j, f in enumerate(pf) if j != i])
         save(part, os.path.join(job["out_dir"], f"out_face{i}.sm"))
-        areas.append(part.area())
+        if job.get("areas", True):
+            areas.append(part.area())
     return {"faces": n, "areas": areas}
 
 
@@ -7096,7 +7174,7 @@ def _section_edge_fillet(b, sel, chord, shape, soft=None, setback=None):
         if _shared_edges(r) - before < 2 * len(fillets):
             raise RuntimeError("the chord fillet did not stitch to both faces")
         try:
-            sm.unify_normals(r, max(r.faces(), key=lambda fc: fc.area()), 100)
+            sm.unify_normals(r, _widest(r), 100)
         except Exception:
             pass
         r = _healed_if_rejected(r)
@@ -7989,7 +8067,7 @@ def _seam_chain_fillet(b, sel, r):
         if open1 != open0 + sum(1 for k, _ in kinds if k == "rim"):
             raise RuntimeError("the fillet did not stitch to the faces beside it")
         try:
-            sm.unify_normals(res, max(res.faces(), key=lambda fc: fc.area()), 100)
+            sm.unify_normals(res, _widest(res), 100)
         except Exception:
             pass
     finally:
@@ -8547,7 +8625,7 @@ def _fix_ring_faces(before, r):
             st = sm.stitch_advanced(out.copy(), tol, squeeze_small_edges=False, making_manifold_solid=False)[0]
             if _open_edge_count(st) <= before_open and st.face_count() == r.face_count():
                 try:
-                    sm.unify_normals(st, max(st.faces(), key=lambda f: f.area()), 100)
+                    sm.unify_normals(st, _widest(st), 100)
                 except Exception:
                     pass
                 return st
@@ -8615,7 +8693,7 @@ def _fix_coiled_faces(before, r):
             if st.face_count() == r.face_count() and _open_edge_count(st) <= open_before \
                     and (bool(st.is_manifold_solid()) or not solid):
                 try:
-                    sm.unify_normals(st, max(st.faces(), key=lambda fc: fc.area()), 100)
+                    sm.unify_normals(st, _widest(st), 100)
                 except Exception:
                     pass
                 return st
@@ -8838,7 +8916,7 @@ def _smooth_rings(before, r, xsect, radius):
             if _open_edge_count(st) <= open0 and st.face_count() == r.face_count():
                 try:      # agree with the original faces (the new one may face either way)
                     base = [f for f in st.faces() if on_input(f)] or st.faces()
-                    sm.unify_normals(st, max(base, key=lambda f: f.area()), 100)
+                    sm.unify_normals(st, _widest(st, base), 100)
                 except Exception:
                     pass
                 return st, [desc for _, _, desc in new]
@@ -10065,7 +10143,7 @@ def job_mesh_to_brep(job):
             if plain.is_manifold_solid() or _open_edges(plain) < _open_edges(body):
                 body = plain
         try:
-            sm.unify_normals(body, max(body.faces(), key=lambda f: f.area()), 100)
+            sm.unify_normals(body, _widest(body), 100)
         except Exception:
             pass
         if body.is_manifold_solid():
