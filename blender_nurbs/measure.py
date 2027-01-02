@@ -17,8 +17,9 @@ whatever is under the mouse.
   Click the first thing again to keep its own reading.
 * D: radius / diameter. Alt: a plain point (no edge or face). Ctrl+C copies
   the last reading. P pins the reading under the mouse (else the last kept):
-  it stays in the file and follows the model (measurepin). K pins a
-  curvature comb on the curve or edge under the mouse.
+  it stays in the file and follows the model (measurepin); two points become
+  an Aligned dimension, a circle's or arc's radius a Radius one (annotate).
+  K pins a curvature comb on the curve or edge under the mouse.
 
 A kept reading stays on screen while the tool runs and goes to the Info log;
 Backspace drops the first pick or the last reading, Esc / right click ends.
@@ -330,37 +331,11 @@ from .drawtools import REFRESH_KEYS, SNAP_PX, SketchMixin  # noqa: E402
 MOUSE = [("MOUSE_LMB", "Pick / keep"), ("MOUSE_RMB", "Done"), ("EVENT_ESC", "Done")]
 
 
-class NPROTO_OT_measure(SketchMixin, bpy.types.Operator):
-    """Measure what is under the mouse (a point, a curve or edge, a face:
-    coordinates, radius, length), or between two things you click: distance,
-    angle, centre to centre. D: radius / diameter; click keeps a reading on
-    screen and in the Info log; Esc ends. Nothing in the scene changes"""
-    bl_idname = "nproto.measure"
-    bl_label = "Measure"
-    bl_options = {'REGISTER'}
-
-    diameter: BoolProperty(name="Diameter", default=False,
-                           description="Read diameters instead of radii (D switches while measuring)")
-
-    def invoke(self, context, event):
-        if context.area is None or context.area.type != 'VIEW_3D':
-            self.report({'WARNING'}, "Measure: run it in a 3D View")
-            return {'CANCELLED'}
-        if context.mode != 'OBJECT':
-            bpy.ops.object.mode_set(mode='OBJECT')
-        self.sketch_start(context)
-        self._A = None                       # the first pick (a measurepair element)
-        self._curves = {}
-        self._els = {}
-        self._pairs = {}
-        self._count = 0
-        self._last = ""
-        self._P = None
-        _add_handlers()
-        OVERLAY["items"], OVERLAY["live"], OVERLAY["first"] = [], None, []
-        context.window_manager.modal_handler_add(self)
-        self._update(context, event)
-        return {'RUNNING_MODAL'}
+class TargetMixin:
+    """What is under the mouse, as Measure reads it: a snapped point, a curve
+    or surface edge, a NURBS face (with SketchMixin's picking). Annotate
+    picks the same way. Needs self._curves = {}, self._els = {} and self._A
+    (a first point pick, or None)."""
 
     # -- what is under the mouse ------------------------------------------------
     def _curve(self, key):
@@ -478,6 +453,60 @@ class NPROTO_OT_measure(SketchMixin, bpy.types.Operator):
             return measurepair.point_el(tg[1])
         return self._el(tg[1])
 
+    def _hidden(self, context, event, Q, H):
+        """Whether the curve point Q lies behind the surface hit H, seen from the view."""
+        region, rv3d = self._win(context)
+        o = np.array(view3d_utils.region_2d_to_origin_3d(region, rv3d, Vector(self._mouse(context, event))), float)
+        dq, dh = float(np.linalg.norm(Q - o)), float(np.linalg.norm(H - o))
+        return dq > dh + 1e-3 * max(dh, 1e-9)
+
+    def _ray(self, context, event):
+        region, rv3d = self._win(context)
+        m = Vector(self._mouse(context, event))
+        o = view3d_utils.region_2d_to_origin_3d(region, rv3d, m)
+        d = view3d_utils.region_2d_to_vector_3d(region, rv3d, m)
+        try:
+            hit, loc, _, _, obj, _ = context.scene.ray_cast(context.evaluated_depsgraph_get(), o, d)
+        except Exception:
+            return None
+        if not hit or obj is None:
+            return None
+        obj = obj.original
+        return (obj, np.array(loc, float)) if store.is_nurbs(obj) else None
+
+
+class NPROTO_OT_measure(SketchMixin, TargetMixin, bpy.types.Operator):
+    """Measure what is under the mouse (a point, a curve or edge, a face:
+    coordinates, radius, length), or between two things you click: distance,
+    angle, centre to centre. D: radius / diameter; click keeps a reading on
+    screen and in the Info log; Esc ends. Nothing in the scene changes"""
+    bl_idname = "nproto.measure"
+    bl_label = "Measure"
+    bl_options = {'REGISTER'}
+
+    diameter: BoolProperty(name="Diameter", default=False,
+                           description="Read diameters instead of radii (D switches while measuring)")
+
+    def invoke(self, context, event):
+        if context.area is None or context.area.type != 'VIEW_3D':
+            self.report({'WARNING'}, "Measure: run it in a 3D View")
+            return {'CANCELLED'}
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        self.sketch_start(context)
+        self._A = None                       # the first pick (a measurepair element)
+        self._curves = {}
+        self._els = {}
+        self._pairs = {}
+        self._count = 0
+        self._last = ""
+        self._P = None
+        _add_handlers()
+        OVERLAY["items"], OVERLAY["live"], OVERLAY["first"] = [], None, []
+        context.window_manager.modal_handler_add(self)
+        self._update(context, event)
+        return {'RUNNING_MODAL'}
+
     def _pair(self, el):
         """The reading between the first pick and el."""
         from . import measurepair
@@ -503,27 +532,6 @@ class NPROTO_OT_measure(SketchMixin, bpy.types.Operator):
         if el["key"] == self._A["key"]:
             return tg, self._single(tg)      # the first pick again: its own reading (click keeps it)
         return tg, self._pair(el)
-
-    def _hidden(self, context, event, Q, H):
-        """Whether the curve point Q lies behind the surface hit H, seen from the view."""
-        region, rv3d = self._win(context)
-        o = np.array(view3d_utils.region_2d_to_origin_3d(region, rv3d, Vector(self._mouse(context, event))), float)
-        dq, dh = float(np.linalg.norm(Q - o)), float(np.linalg.norm(H - o))
-        return dq > dh + 1e-3 * max(dh, 1e-9)
-
-    def _ray(self, context, event):
-        region, rv3d = self._win(context)
-        m = Vector(self._mouse(context, event))
-        o = view3d_utils.region_2d_to_origin_3d(region, rv3d, m)
-        d = view3d_utils.region_2d_to_vector_3d(region, rv3d, m)
-        try:
-            hit, loc, _, _, obj, _ = context.scene.ray_cast(context.evaluated_depsgraph_get(), o, d)
-        except Exception:
-            return None
-        if not hit or obj is None:
-            return None
-        obj = obj.original
-        return (obj, np.array(loc, float)) if store.is_nurbs(obj) else None
 
     def _update(self, context, event):
         tg, m = self._reading(context, event)
@@ -616,7 +624,10 @@ class NPROTO_OT_measure(SketchMixin, bpy.types.Operator):
         if not refs or refs[0] is None or (refs[1] is None and m is not None and m.get("kind") == "pair"):
             self.report({'WARNING'}, "Nothing to pin here")
             return
-        p = measurepin.add(context.scene, refs[0], refs[1], self.diameter)
+        from . import annotate
+        p = annotate.from_measure(context, self, refs, m, self.diameter)      # two points, a circle: a dimension
+        if p is None:
+            p = measurepin.add(context.scene, refs[0], refs[1], self.diameter)
         txt, _ = measurepin.text(context, p)
         bpy.ops.ed.undo_push(message="Pin Measurement")
         self.report({'INFO'}, f"Pinned {p.label}: {txt}")

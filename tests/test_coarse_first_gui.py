@@ -52,7 +52,7 @@ def gui():
     sys.path.insert(0, ROOT)
     import blender_nurbs
     blender_nurbs.register()
-    from blender_nurbs import features, history, store
+    from blender_nurbs import features, history, meshdetail, meshkeep, store
 
     out = sys.argv[sys.argv.index("--coarse-gui") + 1]
     shots = os.path.dirname(out)
@@ -104,7 +104,7 @@ def gui():
     def settled():
         for _ in range(100):
             yield 0.1
-            if not (history._dirty or history._deferred or history._drafted):
+            if not (history._dirty or history._deferred or history._drafted) and meshdetail.settled():
                 return
 
     def steps():
@@ -115,7 +115,7 @@ def gui():
             r3.view_perspective = 'ORTHO'
             r3.view_rotation = Euler((0.95, 0.0, 0.6)).to_quaternion()
             r3.view_location = Vector(np.array([o for o in obj("Box").bound_box]).mean(axis=0))
-            r3.view_distance = 8.0
+            r3.view_distance = 5.0      # (large enough on screen for its full mesh: meshdetail)
             bpy.ops.ed.undo_push(message="box")
         yield 0.6
         yield from settled()
@@ -165,6 +165,7 @@ def gui():
         with over():
             bpy.ops.ed.undo_push(message="a")
             store._meshes.clear()               # (a remembered exact mesh would show at once)
+            meshkeep._bodies.clear()
             features.rebuild(obj("Box"), ctx, force=True)
             first = waits("Box")
             bpy.ops.ed.undo_push(message="rebuilt")
@@ -184,13 +185,19 @@ def gui():
             exact.append(not draft)
             return _wk(o, b, c, a, e, m, draft)
         store._write_kernel_mesh = spy2
+        _sw = store.swap_mesh                   # (the exact one comes from meshdetail: a worker's, or kept)
+        def spy3(o, e, s):
+            exact.append(True)
+            return _sw(o, e, s)
+        store.swap_mesh = spy3
         for k in range(5):
             store._meshes.clear()
+            meshkeep._bodies.clear()
             with over():
                 features.rebuild(obj("Box"), ctx, force=True)
             yield 0.15
         yield from settled()
-        store.write_mesh, store._write_kernel_mesh = _wm, _wk
+        store.write_mesh, store._write_kernel_mesh, store.swap_mesh = _wm, _wk, _sw
         check("five changes in a row: one exact mesh", exact.count(True) == 1 and exact.count(False) == 5
               and tris("Box") == full, exact)
 

@@ -388,19 +388,25 @@ def _settle():
         return min(left, RELEASED) if dragging else left       # (dragging: look for the release)
     _settling[0] = True
     due = {n for n in _g1 if not _editing(n)}
-    rough = _still_drafted()
+    rough = _still_drafted(False)
     if due:
         _finish_g1(due, wait=False)
     elif rough:
-        _write_exact(rough[0])
+        _write_exact(rough[0], now=False)
     elif _deferred:
         _finish_next()
-    if any(not _editing(n) for n in _g1) or _still_drafted() or _deferred:
+    if any(not _editing(n) for n in _g1) or _still_drafted(False) or _deferred:
         return 0.0
     _settling[0] = _dragged[0] = False
     _touched.clear()
     _results.clear()
-    return SETTLE if _g1 or _drafted else None
+    return SETTLE if _g1 or _edited_drafts() else None
+
+
+def _edited_drafts():
+    """Are there drafts left, in Edit Mode, that meshdetail has not taken on?"""
+    from . import meshdetail
+    return any((o := bpy.data.objects.get(n)) is not None and not meshdetail.taken(o) for n in _drafted)
 
 
 def drafted(obj):
@@ -412,14 +418,17 @@ def drafted(obj):
     _settle_soon()
 
 
-def _still_drafted():
+def _still_drafted(handed_over=True):
     """The objects whose draft mesh is to be written exactly -- also copies made of one meanwhile, or one renamed
-    (the flag on the object says so) -- but not while in Edit Mode: that would be lost when it ends."""
+    (the flag on the object says so) -- but not while in Edit Mode: that would be lost when it ends.
+    handed_over: also those meshdetail has taken on."""
+    from . import meshdetail
     for o in bpy.data.objects:
         # (one showing a preview: its rebuild, put off, writes the mesh)
         if store.waits(o, store.W_DRAFT) and not store.waits(o, store.W_PREVIEW) and store.is_nurbs(o):
             _drafted.add(o.name)
-    return [n for n in _drafted if (o := bpy.data.objects.get(n)) is None or o.mode != 'EDIT']
+    return [n for n in _drafted if (o := bpy.data.objects.get(n)) is None
+            or o.mode != 'EDIT' and (handed_over or not meshdetail.taken(o))]
 
 
 def _finish_g1(names, wait):
@@ -458,8 +467,9 @@ def _finished(obj):
     store.set_waits(obj, store.W_STALE, False)
 
 
-def _write_exact(n):
-    """A drafted object's mesh with the exact tessellation."""
+def _write_exact(n, now=True):
+    """A drafted object's mesh with the exact tessellation. now: here, else handed to meshdetail, which makes it
+    in the background and as finely as it is seen."""
     _drafted.discard(n)
     o = bpy.data.objects.get(n)
     if o is None or not store.is_nurbs(o):
@@ -469,6 +479,9 @@ def _write_exact(n):
         return                               # drawn from its nets: exact already
     if store.waits(o, store.W_PREVIEW):
         return                               # (its rebuild, put off, writes it)
+    from . import meshdetail
+    if not now and meshdetail.takes(o):
+        return
     try:
         store.write_mesh(o, store.get_brep(o), exact=True)
         _just_built.add(n)                   # (its mesh update must not rebuild what is built from it)
@@ -550,6 +563,8 @@ def _outdated(obj):
 @persistent
 def _on_save(*_):
     settle_now()                             # a draft mesh, a preview or an old result is never saved
+    from . import meshdetail
+    meshdetail.make_full()                   # ... nor one made coarser because the body was far away
 
 
 def waiting(scene):
