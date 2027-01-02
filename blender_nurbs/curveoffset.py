@@ -149,9 +149,7 @@ def offset_arc(seg, N, d):
     """The concentric arc, or None where it shrinks to nothing."""
     O, R = arc_centre(seg)
     C, dC = curvetrim.eval_d(seg, 0.5)
-    v = _offset_dir(N, _unit(dC), fallback=(C - O) / R, eps=1e-9)
-    if v is None:
-        raise ValueError("an arc's midpoint runs along the offset plane's normal: choose another plane")
+    v = _unit(np.cross(N, _unit(dC)))
     k = (R + d * float(v @ ((C - O) / R))) / R
     if k <= 1e-9:
         return None
@@ -463,6 +461,24 @@ def _rays(a, ta, b, tb, N=None):
     return s, t, miss
 
 
+def _lean(spans, shift, at_start=False):
+    """The spans moved by `shift` at the end (or start) and by nothing at the other
+    one, growing with the square of the length between: no step, no kink inside."""
+    L = [max(float(np.linalg.norm(np.diff(curvejoin._cart(s), axis=0), axis=1).sum()), 1e-300) for s in spans]
+    g = np.concatenate([[0.0], np.cumsum(L)]) / sum(L)
+    if at_start:
+        g = 1.0 - g
+    out = []
+    for s, g0, g1 in zip(spans, g[:-1], g[1:]):
+        n, k, dg = len(s) - 1, np.arange(len(s)), g1 - g0
+        w = g0 * g0 + 2.0 * g0 * dg * k / n           # the Bezier values of g squared
+        w = w + dg * dg * (k * (k - 1) / (n * (n - 1)) if n > 1 else k)
+        q = s.copy()
+        q[:, :3] += np.outer(w * s[:, 3], shift)
+        out.append(q)
+    return out
+
+
 def junction(A, B, corner, mode, d, tol, N=None, planar=True):
     """Resolve where piece A ends and piece B starts. Returns
     (A spans, B spans, bridge spans, status) with status 'ok' or 'drop'."""
@@ -473,22 +489,27 @@ def junction(A, B, corner, mode, d, tol, N=None, planar=True):
         return A, B, [], "ok"
     itol = min(tol, 1e-6 * curvetrim.spans_size(A + B) + 1e-9)
     hits = curvetrim.intersect(A, B, tol=itol)
-    if not hits and not planar and N is not None:
-        # Non-planar 3D offsets may cross in the offset plane while sitting at
-        # slightly different depths along N; trim at the apparent crossing.
-        hits = curvetrim.intersect(curvetrim.flatten(A, N), curvetrim.flatten(B, N), tol=itol)
-    if hits:
-        gA, gB, _ = min(hits, key=lambda h: (len(A) - h[0]) + h[1])
-        A2, B2 = _trim_end(A, gA), _trim_start(B, gB)
-        if A2 and B2:
-            A2, B2 = [s.copy() for s in A2], [s.copy() for s in B2]
-            P = 0.5 * (_end(A2) + _start(B2))
-            A2[-1][-1, :3] = P * A2[-1][-1, 3]
-            B2[0][0, :3] = P * B2[0][0, 3]
-            return A2, B2, [], "ok"
     ta, tb = curvejoin._tangent(A[-1], 1), curvejoin._tangent(B[0], 0)
     proj_n = None if (planar or N is None) else N
     s, t, miss = _rays(a, ta, b, tb, N=proj_n)
+    apparent = False
+    if not hits and proj_n is not None and not (s > 0 and t > 0):
+        # An inside corner of a 3D curve: the offsets cross seen along N, at different
+        # heights. (At an outside corner such a crossing is the curve passing over itself.)
+        hits = curvetrim.intersect(curvetrim.flatten(A, N), curvetrim.flatten(B, N), tol=itol)
+        apparent = bool(hits)
+    if hits:
+        gA, gB, P = min(hits, key=lambda h: (len(A) - h[0]) + h[1])
+        A2, B2 = _trim_end(A, gA), _trim_start(B, gB)
+        if A2 and B2:
+            if apparent:
+                h = 0.5 * float((_start(B2) - _end(A2)) @ N)
+                A2, B2 = _lean(A2, h * N), _lean(B2, -h * N, at_start=True)
+                P = 0.5 * (_end(A2) + _start(B2))
+            A2, B2 = [s.copy() for s in A2], [s.copy() for s in B2]
+            A2[-1][-1, :3] = P * A2[-1][-1, 3]
+            B2[0][0, :3] = P * B2[0][0, 3]
+            return A2, B2, [], "ok"
     gap = float(np.linalg.norm(b - a))
     if proj_n is not None:
         e1, e2 = _basis(proj_n)
@@ -703,7 +724,7 @@ def report_text(info):
     if info["dropped"]:
         notes.append(f"{info['dropped']} piece(s) used up")
     if not info["planar"]:
-        notes.append("not planar: offset square to the active plane's normal")
+        notes.append("not planar: offset square to the work plane's normal")
     return msg + (" · " + ", ".join(notes) if notes else "")
 
 
@@ -723,7 +744,7 @@ def warnings(info):
 import json  # noqa: E402
 
 import bpy  # noqa: E402
-from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty  # noqa: E402
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, StringProperty  # noqa: E402
 
 MODE_ITEMS = [("INDIVIDUAL", "Individual", "Offset each curve on its own (one result per selected object)"),
               ("JOINED", "Joined", "Chain the curves whose ends touch and offset each chain as one curve: "
@@ -731,10 +752,9 @@ MODE_ITEMS = [("INDIVIDUAL", "Individual", "Offset each curve on its own (one re
 CORNER_ITEMS = [("SHARP", "Sharp", "Extend the pieces by tangent lines until they meet"),
                 ("ROUND", "Round", "Fill the corner with an exact arc about the original corner"),
                 ("CHAMFER", "Chamfer", "Connect the pieces with a straight line")]
-PLANE_ITEMS = [("AUTO", "Curve Plane", "The plane the curves lie in (the active work plane, or the "
-                                       "3D view plane when World is active, for straight lines and "
-                                       "non-planar curves)"),
-               ("VIEW", "View Plane", "Offset square to the active 3D view's normal"),
+PLANE_ITEMS = [("AUTO", "Curve Plane", "The plane the curves lie in (the work plane for straight lines "
+                                       "and non-planar curves)"),
+               ("VIEW", "View Plane", "Offset square to the direction the 3D view had when the tool started"),
                ("WORKPLANE", "Work Plane", "Offset square to the active work plane's normal (World: Z)")]
 
 
@@ -747,18 +767,10 @@ def _view_normal(context):
     return [float(x) for x in _unit(n)]
 
 
-def _hint(context, plane="AUTO"):
+def _hint(context):
     from . import workplanes
-    if plane == "VIEW":
-        vn = _view_normal(context)
-        return [0.0, 0.0, 1.0] if vn is None else vn
     fr = workplanes.active_frame(context.scene)
-    if fr is not None:
-        return [float(x) for x in fr[3]]
-    if plane == "WORKPLANE":
-        return [0.0, 0.0, 1.0]
-    vn = _view_normal(context)
-    return [0.0, 0.0, 1.0] if vn is None else vn
+    return [0.0, 0.0, 1.0] if fr is None else [float(x) for x in fr[3]]
 
 
 from .ops import AskValue  # noqa: E402
@@ -790,6 +802,8 @@ class NPROTO_OT_offset_curve(ValueDrag, AskValue, bpy.types.Operator):
                              description="Largest deviation of a fitted free-form offset from the exact one")
     start_value = 0.0           # the arrow on the curve: no offset until it is dragged (L: the last distance)
     names: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    # the view's normal when the tool started: orbiting before an F9 change keeps the result
+    view_n: FloatVectorProperty(size=3, default=(0.0, 0.0, 0.0), options={'HIDDEN', 'SKIP_SAVE'})
 
     def _objs(self, context):
         if not self.names:
@@ -804,9 +818,7 @@ class NPROTO_OT_offset_curve(ValueDrag, AskValue, bpy.types.Operator):
             self.report({'WARNING'}, "Select curves to offset")
             return {'CANCELLED'}
         self._start_event = (event.mouse_x, event.mouse_y, event.type, event.value)
-        self._hint = _hint(context, "AUTO")
-        self._view_hint = _view_normal(context) or [0.0, 0.0, 1.0]
-        self._wp_hint = _hint(context, "WORKPLANE")
+        self.view_n = _view_normal(context) or (0.0, 0.0, 1.0)
         return self.ask(context)
 
     # -- the live value stage (valuedrag.py) ----------------------------------
@@ -817,9 +829,7 @@ class NPROTO_OT_offset_curve(ValueDrag, AskValue, bpy.types.Operator):
             return False
         P = np.vstack([curvetrim.sample_spans(sp, 16)[0] for _, pcs in self._oc for sp in pcs])
         self._tol = 1e-3 * (float(np.ptp(P, axis=0).max()) or 1.0)       # the preview's: coarse
-        self._hint = _hint(context, "AUTO")
-        self._view_hint = _view_normal(context) or [0.0, 0.0, 1.0]
-        self._wp_hint = _hint(context, "WORKPLANE")
+        self._hint = _hint(context)
         # the arrow stands where the curve is nearest the mouse (a shortcut in the view), else halfway along
         self._anchor = P[len(P) // 2]
         self._oc_pts = [curvetrim.sample_spans(sp, 16)[0] for _, pcs in self._oc for sp in pcs]
@@ -859,16 +869,15 @@ class NPROTO_OT_offset_curve(ValueDrag, AskValue, bpy.types.Operator):
         return [{"field": "distance", "kind": "arrow", "origin": B, "dir": v, "param": self.distance, "base": B,
                  "to_value": lambda t: t}]
 
-    def _params_hint(self):
+    def _plane(self, hint):
+        """The plane part of the params; `hint` is the work plane's normal."""
         if self.oc_plane == "VIEW":
-            plane_n = self._view_hint
-        elif self.oc_plane == "WORKPLANE":
-            plane_n = self._wp_hint
-        else:
-            plane_n = self._hint
+            return {"plane_n": [float(x) for x in self.view_n], "oc_plane": "VIEW"}
+        return {"plane_n": hint} | ({"oc_plane": "WORKPLANE"} if self.oc_plane == "WORKPLANE" else {})
+
+    def _params_hint(self):
         return {"distance": self.distance, "oc_mode": self.oc_mode, "oc_corner": self.oc_corner,
-                "flip": self.flip, "both_sides": self.both_sides, "plane_n": plane_n} | (
-            {"oc_plane": self.oc_plane} if self.oc_plane != "AUTO" else {})
+                "flip": self.flip, "both_sides": self.both_sides} | self._plane(self._hint)
 
     def drag_preview(self):
         p = self._params_hint()
@@ -917,13 +926,11 @@ class NPROTO_OT_offset_curve(ValueDrag, AskValue, bpy.types.Operator):
         lay.prop(self, "tolerance")
 
     def _params(self, context):
-        attr = "_view_hint" if self.oc_plane == "VIEW" else ("_wp_hint" if self.oc_plane == "WORKPLANE" else "_hint")
-        plane_n = getattr(self, attr, None)
-        if plane_n is None:
-            plane_n = _hint(context, self.oc_plane)
+        if not any(self.view_n):            # run from a script
+            self.view_n = _view_normal(context) or (0.0, 0.0, 1.0)
         return {"distance": self.distance, "oc_mode": self.oc_mode, "oc_corner": self.oc_corner,
-                "flip": self.flip, "both_sides": self.both_sides, "tolerance": self.tolerance,
-                "plane_n": plane_n} | ({"oc_plane": self.oc_plane} if self.oc_plane != "AUTO" else {})
+                "flip": self.flip, "both_sides": self.both_sides,
+                "tolerance": self.tolerance} | self._plane(_hint(context))
 
     def execute(self, context):
         from .ops import _select_only
