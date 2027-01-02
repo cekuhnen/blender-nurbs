@@ -232,7 +232,8 @@ def _group_points(d, M):
 
 def _edge_group(look, members, chord):
     """The batch of members [(object, display data, state)], made again only when one of them changed."""
-    key = [(o.session_uid, st[2]) for o, _, st in members], chord
+    scale = np.array([store.chord_scale(o) for o, _, _ in members])
+    key = [(o.session_uid, st[2]) for o, _, st in members], chord, scale.tolist()
     g = _edge_groups.get(look)
     if g is not None and g["key"] == key:
         return g
@@ -246,7 +247,6 @@ def _edge_group(look, members, chord):
         hi.append(C.max(axis=0))
     lo, hi = np.array(lo), np.array(hi)
     size = np.linalg.norm(hi - lo, axis=1)
-    scale = np.array([store.chord_scale(o) for o, _, _ in members])
     P = np.concatenate(pts)
     batch = batch_for_shader(gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR'), 'LINES', {"pos": P}) if len(P) else None
     g = _edge_groups[look] = {"key": key, "batch": batch, "lo": lo, "hi": hi,

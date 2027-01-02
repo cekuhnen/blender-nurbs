@@ -260,6 +260,12 @@ jobs:
           "$BLENDER" -b --factory-startup --python tests/test_measure_background.py 2>&1 | tee measurebg.log
           grep -E "^FAIL" measurebg.log || true
           grep -q "^ALL OK" measurebg.log
+          "$BLENDER" -b --factory-startup --python tests/test_mesh_detail.py 2>&1 | tee meshdetail.log
+          grep -E "^FAIL" meshdetail.log || true
+          grep -q "^ALL OK" meshdetail.log
+          "$BLENDER" -b --factory-startup --python tests/test_own_normals.py 2>&1 | tee ownnormals.log
+          grep -E "^FAIL" ownnormals.log || true
+          grep -q "^ALL OK" ownnormals.log
           "$BLENDER" -b --factory-startup --python tests/test_loft_rebuild.py 2>&1 | tee loftrebuild.log
           grep -E "^FAIL" loftrebuild.log || true
           grep -q "^ALL OK" loftrebuild.log

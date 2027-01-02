@@ -16,7 +16,7 @@ import bpy
 from bpy.app.handlers import persistent
 
 from . import (anamesh, blendedit, brep_mesh, contlabels, cvnudge, cvs, curvejoin, curveoffset, curvetools, diagnostics, draw,
-               drawtools, extend, facetex, feature_ui, flow, pattern, features, hints, history, isocombs, isodetach, jobs, loft_rails, loftslide, merge, meshkeep, ops, patch, refit, repick,
+               drawtools, extend, facetex, feature_ui, flow, pattern, features, hints, history, isocombs, isodetach, jobs, meshdetail, loft_rails, loftslide, merge, meshkeep, ops, patch, refit, repick,
                scanfit, scanpatch, sections, smoothcv, snapframes, snapping, square, steps, store, subd_brep, subsel, surfoffset, flange, network, railrevolve, measure, measurebg, measureinfo, measurepair, measurepin, annotate, sweeps,
                symmetry, unroll, workplanes, sketch, sketchui)
 
@@ -56,6 +56,7 @@ def _emptied():
 
 def flush():
     jobs.forget()                       # (remembered results: right for any file, but no use to this one)
+    meshdetail.flush()                  # (meshes being made for it)
     measurebg.flush()                   # (bodies of the old file being measured)
     subd_brep.flush_background()        # (a solve still running for the old file: its result is dropped)
     for d, d0 in zip(_SHAPED, _DEFAULTS):

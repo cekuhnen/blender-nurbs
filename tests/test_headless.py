@@ -5362,6 +5362,7 @@ _not_tools = {"sketch_dim_drive", "sketch_dim_value", "sketch_remove_relation", 
               "export_drawing",   # Export Drawing: File > Export and the Measurements header
               "delete_faces_key", "remove_edges_key", "remove_faces_key",   # X / Delete / Shift with picks (keymap)
               "duplicate_faces_key",   # Shift+D with faces picked (keymap); the panel has Duplicate Faces
+              "mesh_detail",   # Mesh Detail of the selected bodies: the Display panel, under the quality
               "square"}     # Square: merged into Patch (Quad Sided); kept for older files, off the menus
 _all_tools = {"nproto." + n for n in dir(bpy.ops.nproto)
               if n not in _not_tools and not n.startswith("workplane_")}   # the Work Planes panel's own
@@ -5480,9 +5481,9 @@ check("UI: Active Object panel shows for a NURBS object, hides with nothing acti
       _side_err is None and _shown and _hidden and store.is_nurbs(_act), f"{_side_err} active={_act and _act.name}")
 _tog = ["show_edges", "show_cvs", "show_spans", "show_cont_labels", "show_fine_grid"]
 check("UI: Settings split -- Display (the five toggles, then the quality preset and the four tessellation "
-      "values right under them, no sub-panel), History; the toggles also sit as icons in the 3D view header",
+      "values right under them, no sub-panel, then Detail by Zoom), History; the toggles also sit as icons in the 3D view header",
       _side_err is None and [e["prop"] for e in _rest[1] if "prop" in e] == _tog + [
-          "display_quality", "chord_tolerance", "angle_tolerance", "edge_angle_tolerance", "max_edge_rel"]
+          "display_quality", "chord_tolerance", "angle_tolerance", "edge_angle_tolerance", "max_edge_rel", "zoom_detail"]
       and "construction_history" in [e.get("prop") for e in _rest[2]]
       and [e["prop"] for e in _hrec if e.get("prop") in _tog] == _tog
       and not hasattr(_ui, "VIEW3D_PT_nproto_tessellation"), str(_hrec))

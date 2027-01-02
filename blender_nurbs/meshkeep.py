@@ -77,7 +77,7 @@ def _near(a, b):
 
 
 def note(obj, brep, settings, P, N, T, L, took):
-    """obj's exact mesh was just written: N per point, L per corner or None."""
+    """obj's mesh was just written, made with settings (no draft): N per point, L per corner or None."""
     if store.PROP_PIECE not in obj and brep.face_count() < 2:
         return                                      # (a single surface is refined on its own: no body's face is)
     T = np.asarray(T, np.int32).reshape(-1, 3)
@@ -111,7 +111,13 @@ def write(obj, body):
     """Give obj the mesh of a Body (in place of store.write_mesh)."""
     store.set_waits(obj, store.W_PREVIEW | store.W_DRAFT, False)
     store._write_remembered(obj, body.P, None, body.T, body.L.reshape(-1, 3))
-    store._exact_cost[obj.session_uid] = (int(body.label.max()) + 1, body.took)
+    full, size = store.body_settings(obj), store._diag(store.get_brep(obj))
+    if _near(body.tol, _absolute(full, size)):
+        store.note_settings(obj, full)
+        store._exact_cost[obj.session_uid] = (int(body.label.max()) + 1, body.took)
+    else:                                           # (a coarser or finer one, by zoom: meshdetail goes on from it)
+        chord, angle, edge_angle, max_edge = body.tol.tolist()
+        store.note_settings(obj, (chord / size, angle, edge_angle, max_edge / size))
     _keep(obj, body)
 
 

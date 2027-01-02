@@ -430,25 +430,62 @@ def _diag(brep):
     return float(np.linalg.norm(hi - lo))
 
 
-def chord_scale(obj):
-    """How many times the scene's chord tolerance obj's mesh has (relative to obj's size)."""
-    return float(obj.get(PROP_PIECE, 1.0))
-
-
 def mesh_detail(obj):
     """What obj's mesh tolerances come from, for the pieces it is split into: their set_geometry_text's detail and
     size."""
-    return {"detail": float(obj.get(PROP_DETAIL, 1.0)), "size": _diag(get_brep(obj)) * chord_scale(obj)}
+    return {"detail": float(obj.get(PROP_DETAIL, 1.0)), "size": _diag(get_brep(obj)) * float(obj.get(PROP_PIECE, 1.0))}
+
+
+def scene_settings(context=None):
+    """(chord, angle, edge angle, max edge) of the scene's Display Quality."""
+    return (*tess_settings(context), edge_angle_setting(context), max_edge_setting(context))
+
+
+def own_detail(obj):
+    """The tolerances set on obj itself (its Mesh Detail, meshdetail.py), None: the scene's."""
+    g = getattr(obj, "nproto_mesh", None)
+    return g.settings() if g is not None and g.detail != 'AUTO' else None
+
+
+def chord_scale(obj):
+    """How many times the scene's chord tolerance obj's mesh has (relative to obj's size)."""
+    own = own_detail(obj)
+    return float(obj.get(PROP_PIECE, 1.0)) if own is None else max(1.0, own[0] / max(tess_settings()[0], 1e-12))
+
+
+MESH_OF = "nproto_meshed"       # on the mesh itself (undo brings it back with the mesh it belongs to): the tolerances
+                                # it was made with. None: made before this was noted, by body_settings as they were
+
+
+def note_settings(obj, settings):
+    obj.data[MESH_OF] = [float(x) for x in settings]
+
+
+def made_with(obj):
+    """The tolerances obj's mesh was made with, or None (not known)."""
+    s = obj.data.get(MESH_OF)
+    return tuple(s) if s is not None else None
+
+
+def draft_settings(chord, angle, edge_angle, max_edge):
+    """A quarter of the time: most triangles come from the angles and the edge length limit. Not from the chord height,
+    and a coarser one lets the mesher cut across bends (1 % of the size off a bent sheet); without any length limit it
+    steps right over a fold inside a face (a turned profile with a corner)."""
+    return (chord, max(angle, min(2.0 * angle, 10.0)), max(edge_angle, min(2.5 * edge_angle, 5.0)),
+            max(max_edge, min(4.0 * max_edge, 0.25)))
 
 
 def body_settings(obj, context=None):
-    """(chord, angle, edge angle, max edge) obj is meshed with: the scene's settings, wider for a small part of a
-    large model (PROP_DETAIL). Relative to its own size, every bolt of a boat would get as many triangles as the
+    """(chord, angle, edge angle, max edge) of obj's full mesh: its own Mesh Detail, else the scene's settings,
+    wider for a small part of a large model (PROP_DETAIL). Relative to its own size, every bolt of a boat would get as many triangles as the
     hull. The edge length is kept relative to the model; the angles grow with the square root of the ratio, which
     keeps the height of the arcs over their chords the same (so do the slits between neighbours), within limits that
     leave a small part looking round from near. The chord height stays relative to the body: more of it took the
     roundness off thin bent tubes, long next to their radius (their mesh 16 % off in volume). A piece split from a
     body (PROP_PIECE) keeps all of the body's tolerances: it was meshed with them before."""
+    own = own_detail(obj)
+    if own is not None:
+        return own
     chord, angle = tess_settings(context)
     edge_angle, max_edge = edge_angle_setting(context), max_edge_setting(context)
     r = float(obj.get(PROP_DETAIL, 1.0))
@@ -717,17 +754,44 @@ def _mesh_topology(T, n):
     return boundary, start, pair % n
 
 
-def nearest_rows(flat, Q, batch=4096):
+def nearest_rows(flat, Q, batch=4096, cells=1 << 20):
     """Index of the row of flat nearest to each point of Q: |q|^2 - 2 q.f + |f|^2
     as one matrix product per batch (an (m, k, 3) difference array per batch
-    was most of the cost of finding thousands of (u, v) feet)."""
+    was most of the cost of finding thousands of (u, v) feet). cells: a batch
+    times the rows of flat is no more than this (8 MB; 4096 points against a
+    large body's edge samples took 2 GB, and longer for it)."""
     flat = np.asarray(flat, float)
     Q = np.asarray(Q, float).reshape(-1, 3)
     f2 = np.einsum("ij,ij->i", flat, flat)
     out = np.empty(len(Q), np.int64)
+    batch = min(batch, max(1, cells // max(1, len(flat))))
     for s0 in range(0, len(Q), batch):
         q = Q[s0:s0 + batch]
         out[s0:s0 + batch] = np.argmin(f2[None, :] - 2.0 * (q @ flat.T), axis=1)
+    return out
+
+
+def nearest_within(flat, Q, reach, batch=256):
+    """nearest_rows for the points of Q with a row of flat within reach; any row (0) for the others. Each batch
+    of points, neighbours along the longest axis, only looks at the rows beside it."""
+    flat = np.asarray(flat, float)
+    Q = np.asarray(Q, float).reshape(-1, 3)
+    out = np.zeros(len(Q), np.int64)
+    if not len(Q) or not len(flat):
+        return out
+    ax = int(np.argmax(np.ptp(flat, axis=0)))
+    along = np.argsort(flat[:, ax], kind="stable")
+    x = flat[along, ax]
+    order = np.argsort(Q[:, ax], kind="stable")
+    reach = float(reach) * (1.0 + 1e-9) + 1e-12 * float(np.abs(x).max())
+    for s0 in range(0, len(Q), batch):
+        o = order[s0:s0 + batch]
+        q = Q[o]
+        a, b = np.searchsorted(x, (q[0, ax] - reach, q[-1, ax] + reach))
+        if b <= a:
+            continue
+        rows = np.sort(along[a:b])          # (of equally near ones the first, as nearest_rows)
+        out[o] = rows[nearest_rows(flat[rows], q)]
     return out
 
 
@@ -1500,11 +1564,11 @@ def remembered_mesh(key):
     return None if hit is None else hit[:5]
 
 
-def kernel_mesh(brep, settings):
+def kernel_mesh(brep, settings, refine=True):
     """The exact mesh of a B-rep as an entry, as _write_kernel_mesh makes it; None: not all triangles. Also run by
     the worker, in a Python without Blender."""
     t0 = time.perf_counter()
-    pts, nrm, tris = _tessellate(brep, *settings)
+    pts, nrm, tris = _tessellate(brep, *settings, refine=refine)
     if not (isinstance(tris, np.ndarray) and tris.ndim == 2 and tris.shape[1] == 3):
         return None
     good = (tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 2] != tris[:, 0])
@@ -1517,33 +1581,66 @@ def kernel_mesh(brep, settings):
             time.perf_counter() - t0)
 
 
-def put_mesh(obj, brep, key, entry):
-    """Give obj the mesh of an entry, and remember it. key: mesh_key's."""
-    set_waits(obj, W_PREVIEW | W_DRAFT, False)
-    _write_remembered(obj, *entry[:4])
-    _exact_cost[obj.session_uid] = (brep.face_count(), entry[4])
+def put_mesh(obj, brep, key, entry, settings, full=True):
+    """Give obj the mesh of an entry made with settings, and remember it. key: mesh_key's. full: these are its
+    body_settings."""
+    swap_mesh(obj, entry, settings)
+    if full:
+        _exact_cost[obj.session_uid] = (brep.face_count(), entry[4])
     if key[0] is not None:
         _remember_mesh(key[0], *entry, key[1])
-    from . import meshkeep
-    meshkeep.note(obj, brep, body_settings(obj), entry[0], entry[1], entry[2], entry[3], entry[4])
+
+
+def swap_mesh(obj, entry, settings):
+    """Show the mesh of an entry made with settings (the same B-rep, finer or coarser)."""
+    set_waits(obj, W_PREVIEW | W_DRAFT, False)
+    _write_remembered(obj, *entry[:4])
+    note_settings(obj, settings)
+    rev, brep = _cache.get(obj.session_uid, (None, None))
+    if brep is not None and rev == obj.get(PROP_REV):       # (not read for this alone: a large one takes long)
+        from . import meshkeep
+        meshkeep.note(obj, brep, settings, *entry[:5])
+
+
+VIEW_SETTINGS = [None]  # f(obj, full settings) -> coarser ones when obj is small on screen, else None (meshdetail.py)
+
+
+def _from_source(obj, brep, settings):
+    """obj's mesh from one of the MESH_SOURCES, if one has it."""
+    if "nproto_tex" in obj.keys():              # (a textured body needs the kernel's triangles, one run per face)
+        return False
+    for src in MESH_SOURCES:
+        try:
+            quick = src(obj, brep, settings[0], settings[1], settings[3])
+        except Exception as exc:
+            print("NURBS quick mesh:", exc)
+            quick = None
+        if quick is not None:
+            _write_quick_mesh(obj, *quick)
+            QUICK[obj.session_uid] = obj.get(PROP_REV)
+            note_settings(obj, settings)
+            return True
+    return False
+
+
+def write_at(obj, brep, settings):
+    """obj's mesh made here and now with the given tolerances. -> the seconds it takes."""
+    set_waits(obj, W_PREVIEW | W_DRAFT, False)
+    t0 = time.perf_counter()
+    if _from_source(obj, brep, settings):
+        return time.perf_counter() - t0
+    return _write_kernel_mesh(obj, brep, *settings, False)
 
 
 def write_mesh(obj, brep, context=None, exact=False):
     """obj's mesh from its B-rep. exact: at once, whatever it takes (see _coarse_first)."""
     set_waits(obj, W_PREVIEW | W_DRAFT, False)
-    chord, angle, edge_angle, max_edge = body_settings(obj, context)
-    if "nproto_tex" not in obj.keys():          # (a textured body needs the kernel's triangles, one run per face)
-        for src in MESH_SOURCES:
-            try:
-                quick = src(obj, brep, chord, angle, max_edge)
-            except Exception as exc:
-                print("NURBS quick mesh:", exc)
-                quick = None
-            if quick is not None:
-                _write_quick_mesh(obj, *quick)
-                QUICK[obj.session_uid] = obj.get(PROP_REV)
-                return
-    first = False if DRAFT[0] or exact else _coarse_first(obj, brep)
+    full = body_settings(obj, context)
+    small = None if exact or VIEW_SETTINGS[0] is None else VIEW_SETTINGS[0](obj, full)
+    chord, angle, edge_angle, max_edge = small or full
+    if _from_source(obj, brep, small or full):
+        return
+    first = False if DRAFT[0] or exact or small else _coarse_first(obj, brep)
     if first is not False and _mesh_key(obj, brep, chord, angle, edge_angle, max_edge, False) in _meshes:
         first = False                           # (the exact one is there already)
     if first is not False:
@@ -1554,7 +1651,7 @@ def write_mesh(obj, brep, context=None, exact=False):
             history.drafted(obj)
             return
     took = _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, DRAFT[0])
-    if not DRAFT[0]:
+    if not DRAFT[0] and not small:
         _exact_cost[obj.session_uid] = (brep.face_count(), took)
 
 
@@ -1563,7 +1660,12 @@ def _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, draft):
     (also when it was remembered: the body's next shape has to be meshed)."""
     from . import meshkeep
     t0 = time.perf_counter()
+    if draft and brep.face_count() > 1:
+        chord, angle, edge_angle, max_edge = draft_settings(chord, angle, edge_angle, max_edge)
+    elif draft:                     # half the triangles (27 -> 15 ms)
+        chord, angle, edge_angle, max_edge = 2.0 * chord, 1.5 * angle, 1.5 * edge_angle, 2.0 * max_edge
     settings = chord, angle, edge_angle, max_edge
+    note_settings(obj, settings)
     key = _mesh_key(obj, brep, *settings, bool(draft))
     hit = _meshes.get(key) if key is not None else None
     if hit is not None:
@@ -1572,14 +1674,6 @@ def _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, draft):
         if not draft:
             meshkeep.note(obj, brep, settings, *hit[:5])
         return hit[4]
-    if draft and brep.face_count() > 1:
-        # a quarter of the time: most triangles come from the angles and the edge length limit. Not from the
-        # chord height, and a coarser one lets the mesher cut across bends (1 % of the size off a bent sheet);
-        # without any length limit it steps right over a fold inside a face (a turned profile with a corner)
-        angle, edge_angle, max_edge = (max(angle, min(2.0 * angle, 10.0)),
-                                       max(edge_angle, min(2.5 * edge_angle, 5.0)), 4.0 * max_edge)
-    elif draft:                     # half the triangles (27 -> 15 ms)
-        chord, angle, edge_angle, max_edge = 2.0 * chord, 1.5 * angle, 1.5 * edge_angle, 2.0 * max_edge
     pts, nrm, tris = _tessellate(brep, chord, angle, edge_angle, max_edge, natural=is_natural(obj),
                                  grid="nproto_tex" not in obj.keys(), refine=PROP_PIECE not in obj)
     me = obj.data
@@ -1856,10 +1950,12 @@ def _corner_normals(brep, pts, nrm, tris, n_raw=None, draft=False, raw=None):
     if own is not False:
         return None if own is None else own.reshape(-1, 3).tolist()     # (Blender takes an array 7 times slower)
     P = np.asarray(pts, float)
-    T = [list(map(int, t)) for t in tris]
+    array = isinstance(tris, np.ndarray) and tris.ndim == 2 and tris.shape[1] == 3
+    T = tris if array else [list(map(int, t)) for t in tris]
+    array = array or all(len(t) == 3 for t in T)
     cos_c = np.cos(np.radians(CREASE_DEG))
     crease = np.zeros(len(P), bool)
-    if all(len(t) == 3 for t in T):
+    if array:
         A = np.array(T, int)
         tri_n = np.cross(P[A[:, 1]] - P[A[:, 0]], P[A[:, 2]] - P[A[:, 0]])
         ln = np.linalg.norm(tri_n, axis=1)
@@ -1921,7 +2017,7 @@ def _corner_normals(brep, pts, nrm, tris, n_raw=None, draft=False, raw=None):
     lo_all, hi_all = _face_boxes(faces)
     surf_cache, flat_n = {}, {}
     face_of = {}
-    if all(len(t) == 3 for t in T):                 # the smooth corners at once, the crease ones below
+    if array:                                       # the smooth corners at once, the crease ones below
         out = np.asarray(nrm, float)[np.array(T, int)].reshape(-1, 3)
         A = np.array(T, int)
         ks = np.nonzero(crease[A].any(1))[0]
@@ -2124,12 +2220,12 @@ def _true_creases(brep, P, crease, band=0.01, m=7, bends=None):
     S, B, sharp_rows = np.vstack(S), np.concatenate(B), np.concatenate(sharp_rows)
     cand = np.nonzero(crease)[0]
     Q = P[cand]
-    k = nearest_rows(S, Q)
+    k = nearest_within(S, Q, B.max())
     near_any = np.linalg.norm(Q - S[k], axis=1) <= B[k]
     near_sharp = np.zeros(len(cand), bool)
     if sharp_rows.any():
         Ss, Bs = S[sharp_rows], B[sharp_rows]
-        k = nearest_rows(Ss, Q)
+        k = nearest_within(Ss, Q, Bs.max())
         near_sharp = np.linalg.norm(Q - Ss[k], axis=1) <= Bs[k]
     keep = near_sharp.copy()
     inner = ~near_any

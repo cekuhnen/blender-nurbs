@@ -1054,7 +1054,8 @@ def _tree_pick_watch(scene, depsgraph=None):
 
 def _mesh_tris(ob):
     """The body's own display mesh (already tessellated): local points, triangles."""
-    rev = ob.get(store.PROP_REV, 0)
+    # (the same B-rep can get a finer or coarser mesh: meshdetail)
+    rev = ob.get(store.PROP_REV, 0), len(ob.data.vertices), len(ob.data.polygons)
     hit = _mtris.get(ob.session_uid)
     if hit and hit[0] == rev:
         return hit[1], hit[2]

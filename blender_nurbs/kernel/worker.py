@@ -10276,7 +10276,7 @@ def _store():
 
 
 def job_mesh(job):
-    """What importmesh needs of a B-rep: the overlay's data as JSON (saved to job["disp"]), the display mesh and
+    """What importmesh needs of a B-rep: the overlay's data as JSON (saved to job["disp"], if asked for), the display mesh and
     what it is remembered by (arrays, saved to job["mesh"])."""
     import contextlib
     import io
@@ -10286,11 +10286,12 @@ def job_mesh(job):
         with contextlib.redirect_stdout(said):
             store = _store()
             brep = load(job["brep"])
-            with open(job["disp"], "w") as f:
-                json.dump(store._display_data(brep), f)
+            if "disp" in job:
+                with open(job["disp"], "w") as f:
+                    json.dump(store._display_data(brep), f)
             with open(job["brep"]) as f:
                 rest, nums = store._shape(f.read())
-            entry = store.kernel_mesh(brep, job["settings"])
+            entry = store.kernel_mesh(brep, job["settings"], job.get("refine", True))
     except _NeedsBlender as exc:
         raise RuntimeError(f"needs Blender ({exc})")
     if entry is None:
