@@ -925,6 +925,19 @@ copying facets:
 * Anything not recognised keeps its facets as flat faces (an icosphere becomes a body of its flat facets). If the rebuilt
   faces don't close into a solid, the whole body is made of the mesh's flat regions instead, and the report says so. An
   open mesh becomes a sheet.
+* **CV Patch** (**Auto** takes it for one rectangular grid of quads with a Subdivision Surface modifier): the mesh is
+  the cage of one NURBS surface. **Match SubD** is the surface the modifier makes, cubic with one span per cage face.
+  **Cage CVs** takes the cage vertices themselves as the CVs. **Fit** takes the modifier's surface and fits it with your
+  **Degree U / V** (1 to 7) and **Spans U / V**, or **By Tolerance** (the default) with the fewest spans that stay within
+  **Fit Tolerance**: for a dense cage snapped onto a scan, a patch of fewer, calmer CVs. The corners stay and the four
+  edges are fitted first, each from the cage's own edge alone. The report gives the largest deviation from the
+  subdivided surface, and says so when the tolerance can't be met. A cage that closes on itself (a tube) is not one
+  rectangular grid, so these modes refuse it.
+* **Meshes of edges only** become NURBS curves, in every mode: each chain of edges one spline, closed chains closed.
+  With a Subdivision Surface modifier the curve follows the one the modifier makes, without it the curve goes through
+  the vertices, fitted with **Degree U** and **Spans U** or within **Fit Tolerance**.
+* **Keys while it previews:** **Tab** the mode, **C** Match SubD / Cage CVs / Fit, and for a fit **T** tolerance or spans,
+  **D** the degree, **+ / -** more or fewer spans (or half / double the tolerance).
 * The settings (Adjust Last Operation panel): **Fillets**, **Holes and Cylinders** (each off keeps those facets),
   **Tolerance** (how far points may be off a plane or circle, as a fraction of the object's size: raise it for imported
   or scanned meshes) and **Hide Meshes**.

@@ -2120,7 +2120,12 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
     def _drop_made(self):
         for _, n in self._made:
             o = bpy.data.objects.get(n)
-            if o is not None:
+            if o is not None and o.type == 'CURVE':         # (from a mesh of edges)
+                cu = o.data
+                bpy.data.objects.remove(o)
+                if cu.users == 0:
+                    bpy.data.curves.remove(cu)
+            elif o is not None:
                 store._discard(o)
         self._made = []
 
@@ -2164,6 +2169,11 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
             if a.type == 'VIEW_3D':
                 a.tag_redraw()
 
+    def _fitting(self):
+        """Do the fit settings (T, D, + -) act on what is converted: a CV Patch by Fit, or a mesh of edges."""
+        return (self.mode in ('AUTO', 'CV_PATCH') and self.patch_fit == 'FIT'
+                or any(is_edge_mesh(o) for o in self._sources()))
+
     def _hints(self, context):
         from . import hints
         names = [lab for k, lab, _ in MODE_ITEMS]
@@ -2173,13 +2183,13 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
             state.append(f"{self._secs:.1f} s")
         rows = [("Convert", [hints.cycle("Tab", names, cur)])]
         fits = {'SUBD': "Match SubD", 'CAGE': "Cage CVs", 'FIT': "Fit"}
-        curves = any(is_edge_mesh(o) for o in self._sources())
+        fitting = self._fitting()
         if self.mode in ('AUTO', 'CV_PATCH'):
             row = [hints.cycle("C", list(fits.values()), fits[self.patch_fit])]
-            if self.patch_fit == 'CAGE':
+            if self.patch_fit == 'CAGE' and not fitting:
                 row.append(hints.key("+ -", f"Max Degree {self.max_degree}"))
             rows.append(("CV Patch", row))
-        if curves or (self.mode in ('AUTO', 'CV_PATCH') and self.patch_fit == 'FIT'):
+        if fitting:
             row = [hints.cycle("T", ["Tolerance", "Spans"], "Spans" if self.fit_by == 'SPANS' else "Tolerance",
                                "fit by"),
                    hints.key("D", f"Degree {self.degree_u} x {self.degree_v}")]
@@ -2237,10 +2247,10 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
         if et == 'TAB':
             self.mode = keys[(keys.index(self.mode) + (-1 if event.shift else 1)) % len(keys)]
         elif et in {'NUMPAD_PLUS', 'UP_ARROW', 'NUMPAD_MINUS', 'DOWN_ARROW'} or ch and ch in "+=-_":
-            up = et in {'NUMPAD_PLUS', 'UP_ARROW'} or ch in "+="
-            fitting = self.patch_fit == 'FIT' or any(is_edge_mesh(o) for o in self._sources())
-            if self.patch_fit == 'CAGE' and not fitting:
-                self.max_degree = max(1, min(CAGE_MAX_DEGREE, self.max_degree + (1 if up else -1)))
+            up = et in {'NUMPAD_PLUS', 'UP_ARROW'} or bool(ch) and ch in "+="
+            if not self._fitting():
+                if self.patch_fit == 'CAGE':
+                    self.max_degree = max(1, min(CAGE_MAX_DEGREE, self.max_degree + (1 if up else -1)))
             elif self.fit_by == 'SPANS':
                 self.spans_u = max(1, min(64, self.spans_u + (1 if up else -1)))
                 self.spans_v = max(1, min(64, self.spans_v + (1 if up else -1)))
@@ -2249,9 +2259,9 @@ class NPROTO_OT_mesh_to_brep(bpy.types.Operator):
         elif et == 'C':
             order = ['SUBD', 'CAGE', 'FIT']
             self.patch_fit = order[(order.index(self.patch_fit) + (-1 if event.shift else 1)) % 3]
-        elif et == 'T':
+        elif et == 'T' and self._fitting():
             self.fit_by = 'SPANS' if self.fit_by == 'TOLERANCE' else 'TOLERANCE'
-        elif et == 'D':
+        elif et == 'D' and self._fitting():
             d = self.degree_u % CAGE_MAX_DEGREE + 1 if not event.shift else (self.degree_u - 2) % CAGE_MAX_DEGREE + 1
             self.degree_u = self.degree_v = d
         elif et == 'S':

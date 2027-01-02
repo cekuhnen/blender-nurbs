@@ -163,6 +163,7 @@ def grid_basis(m, n, p):
         _GRID_BASIS[key] = basis_matrix(np.linspace(0.0, 1.0, m), geom.clamped_uniform_knots(n, p), p, n)
     return _GRID_BASIS[key]
 
+
 def _fit_ends_kept(A, Y):
     """Least squares X (n x k) for A X ~ Y with X[0] = Y[0], X[-1] = Y[-1] (A's first and last rows are the
     clamped ends: t = 0 and 1)."""

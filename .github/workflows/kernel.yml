@@ -263,6 +263,9 @@ jobs:
           "$BLENDER" -b --factory-startup --python tests/test_mesh_detail.py 2>&1 | tee meshdetail.log
           grep -E "^FAIL" meshdetail.log || true
           grep -q "^ALL OK" meshdetail.log
+          "$BLENDER" -b --factory-startup --python tests/test_mesh_fit.py 2>&1 | tee meshfit.log
+          grep -E "^FAIL" meshfit.log || true
+          grep -q "^ALL OK" meshfit.log
           "$BLENDER" -b --factory-startup --python tests/test_loft_rebuild.py 2>&1 | tee loftrebuild.log
           grep -E "^FAIL" loftrebuild.log || true
           grep -q "^ALL OK" loftrebuild.log

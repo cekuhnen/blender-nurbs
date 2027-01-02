@@ -280,5 +280,5 @@ o2.modifiers.new("Subdivision", 'SUBSURF')
 r, cu = run(o2, fit_by='SPANS', degree_u=3, spans_u=2)
 check("two chains in one mesh: one curve object with two splines", r == {'FINISHED'} and len(cu.data.splines) == 2)
 
-print("ALL PASS" if ok else "SOME FAILED")
+print("ALL OK" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)
