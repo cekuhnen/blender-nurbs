@@ -224,6 +224,9 @@ jobs:
           "$BLENDER" -b --factory-startup --python tests/test_headless.py 2>&1 | tee test.log
           grep -E "^FAIL" test.log || true
           grep -q "^ALL OK" test.log
+          "$BLENDER" -b --factory-startup --python tests/test_subd_semi.py 2>&1 | tee subdsemi.log
+          grep -E "^FAIL" subdsemi.log || true
+          grep -q "^ALL OK" subdsemi.log
           "$BLENDER" -b --factory-startup --python tests/test_scanfit.py 2>&1 | tee scan.log
           grep -E "^FAIL" scan.log || true
           grep -q "^ALL OK" scan.log
