@@ -2158,6 +2158,10 @@ HOLD_TOOLS = {"MOVE": ('G', "transform.translate", NPROTO_OT_move.bl_idname),
               "ALIGN": ('A', ("object.select_all", {"action": "SELECT"}), "nproto.align_parts", ("Object Mode",))}
 
 
+_MODAL_NATIVE = {"MOVE", "ROTATE", "SCALE"}     # tap starts Blender's modal transform
+_PASS_KEYS = {'LEFT_SHIFT', 'RIGHT_SHIFT', 'LEFT_CTRL', 'RIGHT_CTRL', 'LEFT_ALT', 'RIGHT_ALT', 'OSKEY'}
+
+
 def _op(idname):
     idname, props = (idname, {}) if isinstance(idname, str) else idname
     mod, name = idname.split(".")
@@ -2182,11 +2186,31 @@ class NPROTO_OT_transform_hold(bpy.types.Operator):
                               ("PIVOT", "Move Pivot", ""), ("ALIGN", "Align Parts", "")], default="MOVE",
                        options={'HIDDEN'})
 
-    def _native(self):
+    def _native(self, **props):
         try:
-            _run(HOLD_TOOLS[self.kind][1])
+            op, base = _op(HOLD_TOOLS[self.kind][1])
+            op('INVOKE_DEFAULT', **base, **props)
         except RuntimeError as exc:
             print("NURBS hold key:", exc)
+        return {'FINISHED'}
+
+    def _native_with(self, event):
+        """Another key went down while G / R / S is still held (fast typing:
+        G down, X down, G up). Blender's transform starts now, but this event
+        can no longer reach it: its modal handler sits in front of this one,
+        so a pass-through would land in the 3D view's keymap (X = Delete,
+        1-9 = collections). X / Y / Z (Shift: the plane) go in as the
+        transform's own axis constraint, as if typed into it; other keys are
+        swallowed, modifier keys and mouse buttons pass on as before."""
+        if event.type in {'X', 'Y', 'Z'} and not (event.ctrl or event.alt or event.oskey):
+            axis = [c == event.type for c in "XYZ"]
+            if event.shift:
+                axis = [not a for a in axis]
+            self._native(constraint_axis=axis)
+            return {'FINISHED'}
+        self._native()
+        if event.type in _PASS_KEYS or event.type.endswith("MOUSE"):
+            return {'FINISHED', 'PASS_THROUGH'}
         return {'FINISHED'}
 
     def _stop(self, context):
@@ -2225,7 +2249,9 @@ class NPROTO_OT_transform_hold(bpy.types.Operator):
             return {'CANCELLED'}
         if event.value == 'PRESS' and event.type not in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
             self._stop(context)                     # another key while it is down (G X typed fast): a tap
-            self._native()
+            if self.kind in _MODAL_NATIVE:
+                return self._native_with(event)
+            self._native()                          # Select All / the pivot pie: the key acts after it
             return {'FINISHED', 'PASS_THROUGH'}
         return {'PASS_THROUGH'}
 
