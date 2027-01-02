@@ -1210,7 +1210,9 @@ def _job_fillet(job, A, B):
             res["note"] = info["note"]
         return res
     import filletends
-    if filletends.uneven_ends(sm, A, B):
+    size = filletends.size_of(A, B)
+    cross = filletends.crossing(sm, A, B, size)         # (once: also for the ends further down)
+    if filletends.uneven_ends(sm, A, B, size, cross):
         # one surface ends along the crossing before the other: the kernel's
         # ball runs on past that end in a tapering one-sided tail; the same
         # circle / chamfer from exact sections ends square to the crossing
@@ -1223,10 +1225,10 @@ def _job_fillet(job, A, B):
             f, _ = secfillet.build(sm, A, B, sa, sb, abs(float(job["radius_a"])), abs(float(job["radius_b"])),
                                    shape="LINEAR" if int(job["xsect"]) == 0 else "CIRCULAR",
                                    tolerance=float(job.get("tolerance", 1e-4)))
-            return _fillet_finish(job, _orient_fillet(f, (A, B)), A, B)
+            return _fillet_finish(job, _orient_fillet(f, (A, B)), A, B, [cross])
         except Exception:
             pass
-    return _fillet_finish(job, _surface_fillet(job, A, B), A, B)
+    return _fillet_finish(job, _surface_fillet(job, A, B), A, B, [cross])
 
 
 def _setback_ball_radii(A, B, sa, sb, da, db):
@@ -1282,8 +1284,9 @@ def _surface_fillet(job, A, B):
     return _orient_fillet(f, (A, B))
 
 
-def _fillet_finish(job, f, A, B):
-    """Write the fillet; trim the bases back to its rails (trim_bases)."""
+def _fillet_finish(job, f, A, B, cross=None):
+    """Write the fillet; trim the bases back to its rails (trim_bases). cross: [A and B's
+    filletends.crossing] where the caller found it already (not intersected again)."""
     save(f, job["out"]["fillet"])
     out = {"fillet": {"faces": f.face_count(), "area": f.area()}, "trim_errors": {}}
 
@@ -1299,7 +1302,7 @@ def _fillet_finish(job, f, A, B):
         rmax = max(abs(float(job["radius_a"])), abs(float(job["radius_b"])))
         import filletends
         size = filletends.size_of(A, B)
-        ends = filletends.crossing_ends(sm, A, B, size)
+        ends = filletends.crossing_ends(sm, A, B, size, *cross) if cross else filletends.crossing_ends(sm, A, B, size)
         for key, other in (("a", "b"), ("b", "a")):
             try:
                 base = world_brep(job, key)  # fresh: the fillet must not share it

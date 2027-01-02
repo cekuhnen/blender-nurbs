@@ -68,10 +68,16 @@ def crossing(sm, A, B, size=None):
     return max(cr, key=lambda c: c.length) if cr else None
 
 
-def crossing_ends(sm, A, B, size=None):
+FIND = object()     # (cr not given: intersect A and B here)
+
+
+def crossing_ends(sm, A, B, size=None, cr=FIND):
     """[(end point, unit tangent pointing out of the crossing)] of A and B's
-    crossing: two for an open one, none for a closed one or none at all."""
-    cr = crossing(sm, A, B, size)
+    crossing: two for an open one, none for a closed one or none at all. cr:
+    their crossing() where the caller has it (the intersection is a quarter
+    of a Surface Fillet; it asked for it twice)."""
+    if cr is FIND:
+        cr = crossing(sm, A, B, size)
     if cr is None or cr.closed:
         return []
     out = []
@@ -81,12 +87,12 @@ def crossing_ends(sm, A, B, size=None):
     return out
 
 
-def uneven_ends(sm, A, B, size=None):
+def uneven_ends(sm, A, B, size=None, cr=FIND):
     """Ends of the crossing where one surface carries on past it and the other
     does not: [(end, tangent out, 'a' or 'b' = the SHORTER surface)]."""
     size = size or size_of(A, B)
     out = []
-    for c, t in crossing_ends(sm, A, B, size):
+    for c, t in crossing_ends(sm, A, B, size, cr):
         h = 1e-3 * size
         on_a = dist_to_face(A, c + h * t) < 0.1 * h
         on_b = dist_to_face(B, c + h * t) < 0.1 * h

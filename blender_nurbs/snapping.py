@@ -73,7 +73,12 @@ CROSS_SEGS = 48         # at most this many polyline pieces near the mouse are t
 CROSS_GAP = 0.1         # pieces passing within this share of their length are tried (then made exact)
 CROSS_TOL = 1e-7        # ... and cross when both curves meet within this much of their size
 CENTER_ACC = 1e-6       # kernel centroid accuracy (1e-3 left a disk's centre 4e-6 off)
+CENTER_ROUGH = 1e-3     # ... of the first estimate (about a tenth of the time: up to 0.9 s a face at 1e-6):
+CENTER_SLACK = 0.01     # the exact one is only found with the mouse within the snap reach + this share
+#                         of the face's size on screen (2 px at least) of the estimate: it is up to 1.1e-3
+#                         of the size off (measured over 276 faces of two scenes)
 _CENTERS = {}           # session_uid -> (rev, {face index: local centre or None})
+_ROUGH = {}             # the same, the estimates
 _FACES = {}             # (session_uid, rev, edge index) -> [(k, face key, local outline polylines)]
 
 
@@ -863,7 +868,18 @@ class Targets:
             inside = ok & np.all(mouse >= xy.min(axis=1) - SNAP_PX, axis=1) \
                 & np.all(mouse <= xy.max(axis=1) + SNAP_PX, axis=1)
             for f in np.flatnonzero(inside):
-                c = self._faces[f][1]()
+                fn = self._faces[f][1]
+                if getattr(fn, "rough", False):
+                    # the exact centre costs up to a second on a trimmed free-form face: not for every face
+                    # the mouse crosses, only with the mouse near where a quick estimate puts it
+                    c = fn(rough=True)
+                    if c is None:
+                        continue
+                    q, _, okc = view.project(c)
+                    reach = SNAP_PX + max(2.0, CENTER_SLACK * float(np.ptp(xy[f], axis=0).max()))
+                    if not okc[0] or float(np.linalg.norm(q[0] - mouse)) > reach:
+                        continue
+                c = fn()
                 if c is None:
                     continue
                 q, z, okc = view.project(c)
@@ -1227,16 +1243,39 @@ def _span_point(spans, g):
     return curvejoin.eval_span(spans[k], [g - k])[0]
 
 
+_BINOM = {}     # degree -> its binomial coefficients
+
+
+def _span_points(spans, gs):
+    """The exact curve at the global span parameters gs (n,): one evaluation per span they fall on (each
+    point by its own call was most of an exact crossing: 0.8 ms per closest point, 144 points each)."""
+    gs = np.asarray(gs, float)
+    ks = np.minimum(np.maximum(np.floor(gs), 0), len(spans) - 1).astype(int)
+    out = np.empty((len(gs), 3))
+    for k in set(ks.tolist()):
+        seg = np.asarray(spans[k], float)
+        p = len(seg) - 1
+        c = _BINOM.get(p)
+        if c is None:
+            c = _BINOM[p] = np.array([math.comb(p, i) for i in range(p + 1)], float)
+        m = ks == k
+        t = (gs[m] - k)[:, None]
+        e = np.arange(p + 1)
+        H = (c * t ** e * (1.0 - t) ** (p - e)) @ seg
+        out[m] = H[:, :3] / H[:, 3:4]
+    return out
+
+
 def closest_on_spans(spans, Q, g0, h, rounds=16):
     """Point of the exact curve (global span parameter g) nearest to Q, searched
     around g0 +- h."""
     n = len(spans)
     for _ in range(rounds):
         gs = np.clip(g0 + np.linspace(-h, h, 9), 0.0, n)
-        X = np.array([_span_point(spans, g) for g in gs])
+        X = _span_points(spans, gs)
         g0 = float(gs[np.argmin(np.linalg.norm(X - Q, axis=1))])
         h *= 0.3
-    return _span_point(spans, g0)
+    return _span_points(spans, [g0])[0]
 
 
 def _samples(spans, per=CURVE_PER):
@@ -1355,10 +1394,10 @@ def _plane_of(face, size):
     return None
 
 
-def _center_of(face):
+def _center_of(face, acc=CENTER_ACC):
     """Local centre of a face (see the module docstring), or None."""
     try:
-        c = np.array(face.centroid(CENTER_ACC), float)
+        c = np.array(face.centroid(acc), float)
         lo, hi = (np.array(x, float) for x in face.bounding_box())
     except Exception:
         return None
@@ -1411,17 +1450,26 @@ def edge_faces(obj, i):
     return [(k, key, [pl @ M[:3, :3].T + M[:3, 3] for pl in polys]) for k, key, polys in _FACES[ck]]
 
 
-def face_center(obj, i):
-    """Local centre of face i of a NURBS object (cached per revision)."""
+def face_center(obj, i, rough=False):
+    """Local centre of face i of a NURBS object (cached per revision). rough:
+    an estimate of it (CENTER_ROUGH), the exact one where that is known."""
     rev = obj.get(store.PROP_REV, 0)
     hit = _CENTERS.get(obj.session_uid)
     if hit is None or hit[0] != rev:
         hit = _CENTERS[obj.session_uid] = (rev, {})
-    if i not in hit[1]:
-        try:
-            hit[1][i] = _center_of(store.get_brep(obj).faces()[i])
-        except Exception:
-            hit[1][i] = None
+    if i in hit[1]:
+        return hit[1][i]
+    if rough:
+        est = _ROUGH.get(obj.session_uid)
+        if est is None or est[0] != rev:
+            est = _ROUGH[obj.session_uid] = (rev, {})
+        hit = est
+        if i in hit[1]:
+            return hit[1][i]
+    try:
+        hit[1][i] = _center_of(store.get_brep(obj).faces()[i], CENTER_ROUGH if rough else CENTER_ACC)
+    except Exception:
+        hit[1][i] = None
     return hit[1][i]
 
 
@@ -1480,9 +1528,10 @@ def add_brep(T, obj, show_cvs=False):
         corners = np.array([[(lo, hi)[a][0], (lo, hi)[b][1], (lo, hi)[c][2]]
                             for a in (0, 1) for b in (0, 1) for c in (0, 1)])
 
-        def center(i=i):
-            c = face_center(obj, i)
+        def center(rough=False, i=i):
+            c = face_center(obj, i, rough)
             return None if c is None else world(c)
+        center.rough = True         # (takes rough=True: an estimate first, see Targets.pick_info)
         T.face(world(corners), center, obj.name)
     if show_cvs:
         for net in d.get("nets", []):

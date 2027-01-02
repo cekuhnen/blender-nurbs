@@ -45,7 +45,7 @@ def _emptied():
         sections._cache, sections._breps, sections._kref_cache, anamesh._prep, patch._corner_cache,
         steps._split_cache, diagnostics._comb_cache, diagnostics._zebra_cache, diagnostics._curv_cache,
         diagnostics._sag_cache, diagnostics._curv_batches, diagnostics._value_batches,
-        snapping._CENTERS, snapping._FACES, snapping._SURF_FLAT, snapping.MESH_CACHE, snapframes._FACE_KIND,
+        snapping._CENTERS, snapping._ROUGH, snapping._FACES, snapping._SURF_FLAT, snapping.MESH_CACHE, snapframes._FACE_KIND,
         scanfit._SCANS, scanfit._SAMPLERS, scanfit.DEV_CACHE, scanfit.DEV_BATCHES, scanfit.STATS,
         extend._EDGE_CACHE, curvetools.DEVIATION, smoothcv.INFO, blendedit._frames, isodetach._trim_cache, pattern._BUILD_CACHE, symmetry._last,
         facetex._cache, facetex.LAST, measureinfo._cache, measureinfo._errors, measureinfo._cost, measureinfo._seen, measureinfo._asked,

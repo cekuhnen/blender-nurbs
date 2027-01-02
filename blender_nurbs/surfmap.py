@@ -139,6 +139,16 @@ def _span_index(ks, t):
     return np.clip(np.searchsorted(ks, t, side="right") - 1, 0, len(ks) - 2)
 
 
+def tensor(Bu, C, Bv):
+    """The net C (nu, nv, d) at a grid: sum over a, b of Bu[i, a] C[a, b] Bv[j, b], (m, n, d), as two matrix
+    products (the same sum as one einsum of three arrays ran in a plain loop: 4 of the 4.8 s of unrolling a
+    domed sheet)."""
+    C = np.asarray(C, float)
+    nu, nv, d = C.shape
+    X = (Bu @ C.reshape(nu, nv * d)).reshape(len(Bu), nv, d)          # (m, nv, d)
+    return np.matmul(X.transpose(0, 2, 1), np.asarray(Bv).T).transpose(0, 2, 1)
+
+
 def basis(U, p, t):
     U = np.asarray(U, float)
     return _basis_matrix(U, p, len(U) - p - 1, t, 0)[0]
@@ -184,7 +194,7 @@ def fit_grid(tu, tv, X, U, p, V, q, tol, min_u=None, min_v=None, max_spans=400, 
     Bu, Bv = basis(U, p, tu), basis(V, q, tv)
     C1 = _lstsq(Bu, X.reshape(nu_s, -1)).reshape(-1, nv_s, d)                # (nu, nv_s, d)
     C = _lstsq(Bv, C1.transpose(1, 0, 2).reshape(nv_s, -1)).reshape(-1, C1.shape[0], d).transpose(1, 0, 2)
-    Y = np.einsum("ia,abd,jb->ijd", Bu, C, Bv)
+    Y = tensor(Bu, C, Bv)
     err = float(np.linalg.norm(Y - X, axis=2).max())
     return C, U, V, err
 

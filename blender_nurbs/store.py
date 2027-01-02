@@ -942,7 +942,7 @@ def _fill_small_loops(P, Nn, B, outb, edge_pts, tol, share=0.1):
         if E is None:
             E = edge_pts()
         if len(E):
-            d = np.min(np.linalg.norm(P[loop][:, None, :] - E[None, :, :], axis=2), axis=1)
+            d = np.linalg.norm(P[loop] - E[nearest_rows(E, P[loop])], axis=1)      # (never one loop x samples table)
             if np.mean(d < max(tol, 1e-3 * pr)) > 0.5:     # on the B-rep's edges: a real hole
                 continue
         poly = loop[::-1]                         # the fill runs against the open edges

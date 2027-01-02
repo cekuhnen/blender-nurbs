@@ -117,19 +117,34 @@ def mesh_arrays(obj, depsgraph, rel_tol, evaluated=True):
 
 
 def fit_circle(P, axis):
-    """(centre, radius, largest residual) of the points seen along axis."""
-    u = np.cross(axis, (1.0, 0.0, 0.0) if abs(axis[0]) < 0.9 else (0.0, 1.0, 0.0))
-    u /= np.linalg.norm(u)
-    w = np.cross(axis, u)
-    c0 = P.mean(0)
-    x, y = (P - c0) @ u, (P - c0) @ w
-    s = np.linalg.lstsq(np.column_stack([x, y, np.ones_like(x)]), -(x * x + y * y), rcond=None)[0]
-    cx, cy = -0.5 * s[0], -0.5 * s[1]
-    r2 = cx * cx + cy * cy - s[2]
+    """(centre, radius, largest residual) of the points seen along axis: the
+    least-squares circle x^2 + y^2 + a x + b y + c = 0 about the points' mean,
+    where its normal equations are a 2 x 2 system and c a mean (the recogniser
+    asks for tens of thousands of these; lstsq was half its time)."""
+    a0, a1, a2 = float(axis[0]), float(axis[1]), float(axis[2])
+    u = (0.0, a2, -a1) if abs(a0) < 0.9 else (-a2, 0.0, a0)       # axis x X, or axis x Y
+    ln = math.sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2])
+    u = (u[0] / ln, u[1] / ln, u[2] / ln)
+    w = (a1 * u[2] - a2 * u[1], a2 * u[0] - a0 * u[2], a0 * u[1] - a1 * u[0])
+    n = len(P)
+    c0 = P.sum(0) / n
+    XY = (P - c0) @ np.array((u, w)).T
+    x, y = XY[:, 0], XY[:, 1]
+    q = x * x + y * y
+    sxx, sxy, syy = float(x @ x), float(x @ y), float(y @ y)
+    det = sxx * syy - sxy * sxy
+    if det <= 1e-10 * (sxx + syy) ** 2:           # points (nearly) on a line: least norm, as lstsq gives it
+        s = np.linalg.lstsq(np.column_stack([x, y, np.ones_like(x)]), -q, rcond=None)[0]
+        cx, cy, s2 = -0.5 * s[0], -0.5 * s[1], s[2]
+    else:
+        bx, by = -float(x @ q), -float(y @ q)
+        cx, cy = -0.5 * (bx * syy - by * sxy) / det, -0.5 * (by * sxx - bx * sxy) / det
+        s2 = -float(q.sum()) / n
+    r2 = cx * cx + cy * cy - s2
     if r2 <= 0:
         return None
     r = math.sqrt(r2)
-    return c0 + cx * u + cy * w, r, float(np.abs(np.hypot(x - cx, y - cy) - r).max())
+    return c0 + cx * np.array(u) + cy * np.array(w), r, float(np.abs(np.sqrt((x - cx) ** 2 + (y - cy) ** 2) - r).max())
 
 
 def fit_cone(P, axis):
@@ -384,15 +399,22 @@ class Recognizer:
     def _rail(self, regs, j, ax):
         """How long region j touches the strip regs along edges parallel to ax
         (a fillet's face meets it along its whole rail)."""
-        V, rid, ins = self.V, self.rid, set(regs)
-        total = 0.0
-        for (a, b), fs in self.E.items():
-            if len(fs) == 2 and {rid[fs[0]], rid[fs[1]]} & ins and j in (rid[fs[0]], rid[fs[1]]):
-                d = V[b] - V[a]
-                ln = float(np.linalg.norm(d))
-                if ln > 1e-12 and abs(d @ ax) > 0.99996 * ln:
-                    total += ln
-        return total
+        ix = getattr(self, "_rail_edges", None)
+        if ix is None:          # region -> [(the region across, edge vector, length)]: not every edge per question
+            V, rid = self.V, self.rid
+            ix = self._rail_edges = {}
+            for (a, b), fs in self.E.items():
+                if len(fs) == 2:
+                    p, q = int(rid[fs[0]]), int(rid[fs[1]])
+                    d = V[b] - V[a]
+                    ln = float(np.linalg.norm(d))
+                    if ln > 1e-12:
+                        ix.setdefault(p, []).append((q, d, ln))
+                        if p != q:
+                            ix.setdefault(q, []).append((p, d, ln))
+        ins, j = {int(k) for k in regs}, int(j)
+        own = j in ins          # (a region of the strip itself: every edge of it touches the strip)
+        return sum(ln for q, d, ln in ix.get(j, ()) if (own or q in ins) and abs(d @ ax) > 0.99996 * ln)
 
     def _fit(self, regs, ax):
         return fit_circle(self.V[sorted({v for k in regs for v in self.rverts[k]})], ax)
@@ -431,7 +453,7 @@ class Recognizer:
                     continue
                 ax = np.cross(rn[s], rn[t])
                 ax /= np.linalg.norm(ax)
-                band = [s, t]
+                band, inb = [s, t], {s, t}
                 fit = self._fit(band, ax)
                 if fit is None or fit[2] > 10 * tol:
                     continue
@@ -440,12 +462,13 @@ class Recognizer:
                     grown = False
                     for i in list(band):
                         for j in self.adj.get(i, ()):
-                            if j in band or j in used or abs(rn[j] @ ax) > RING_TILT:
+                            if j in inb or j in used or abs(rn[j] @ ax) > RING_TILT:
                                 continue
                             a2 = self._axis(band + [j])
                             f2 = self._fit(band + [j], a2)
                             if f2 is not None and f2[2] <= 10 * tol:
                                 band.append(j)
+                                inb.add(j)
                                 ax = a2
                                 grown = True
                 B = self._band(band)
@@ -453,6 +476,12 @@ class Recognizer:
                     bands.append(B)
                     used.update(band)
                     break
+                # a round refused once is not grown again from each of its other pairs (a sphere of
+                # 64 x 32 facets took a minute: every ring of it, once per pair of its facets)
+                for i in band:
+                    for j in self.adj.get(i, ()):
+                        if j in inb:
+                            tried.add((i, j))
         return bands
 
     def _band(self, band):
