@@ -230,6 +230,9 @@ jobs:
           "$BLENDER" -b --factory-startup --python tests/test_scanfit.py 2>&1 | tee scan.log
           grep -E "^FAIL" scan.log || true
           grep -q "^ALL OK" scan.log
+          "$BLENDER" -b --factory-startup --python tests/test_mesh_fit.py 2>&1 | tee meshfit.log
+          grep -E "^FAIL" meshfit.log || true
+          grep -q "^ALL OK" meshfit.log
           "$BLENDER" -b --factory-startup --python tests/test_solid_body.py 2>&1 | tee solid.log
           grep -E "^FAIL" solid.log || true
           grep -q "^ALL OK" solid.log
