@@ -9,6 +9,14 @@ import numpy as np
 KERNEL = [None]     # () -> the kernel extension (KKTFactor): set by subd_brep (Blender) or the worker
 
 
+def _subd_semi():
+    try:
+        from . import subd_semi
+    except ImportError:
+        import subd_semi
+    return subd_semi
+
+
 def _subd_g2():
     try:
         from . import subd_g2
@@ -152,6 +160,30 @@ def _scatter(idx, vals, n):
     return np.stack([np.bincount(idx, weights=vals[:, c], minlength=n) for c in range(3)], 1)
 
 
+def vertex_rule(V, ea, eb, hard, sh, smooth, val, pin=None):
+    """Each vertex's point after a step: smooth (given), on a crease (two sharp edges) or kept (three or more, or
+    pin). hard: the edges (ea, eb) sharp for good; sh: each edge's semi-sharpness. Where its edges that turn smooth in
+    this step change the rule, between the two by their mean sharpness."""
+    nv = len(V)
+
+    def rule(sel):
+        ns = np.bincount(ea[sel], minlength=nv) + np.bincount(eb[sel], minlength=nv)
+        sv = _scatter(np.r_[ea[sel], eb[sel]], np.vstack([V[eb[sel]], V[ea[sel]]]), nv)
+        still = (ns >= 3) | (val == 0) if pin is None else (ns >= 3) | (val == 0) | pin
+        return np.where(still[:, None], V, np.where((ns == 2)[:, None], (sv + 6 * V) / 8, smooth)), ns
+    vp, ns_p = rule(hard | (sh > 0))
+    if np.any(sh > 0):
+        cp, ns_c = rule(hard | (sh > 1))
+        turn = (sh > 0) & (sh <= 1)                                # the edges that turn smooth in this step
+        tsum = np.bincount(ea[turn], sh[turn], nv) + np.bincount(eb[turn], sh[turn], nv)
+        tcnt = np.bincount(ea[turn], minlength=nv) + np.bincount(eb[turn], minlength=nv)
+        kind = lambda c: np.where(c >= 3, 2, np.where(c == 2, 1, 0))
+        blend = (kind(ns_p) != kind(ns_c)) & (ns_p >= 2) & (tcnt > 0)
+        wv = np.where(blend, np.minimum(tsum / np.maximum(tcnt, 1), 1.0), 1.0)[:, None]
+        vp = wv * vp + (1.0 - wv) * cp
+    return vp
+
+
 def cc_step(V, F, sharp_keys, UV, pin=None, semi=None):
     """One Catmull-Clark step on quads. sharp_keys: sorted keys a * len(V) + b
     (a < b) of the creased edges (open borders count as creased too); UV: each
@@ -189,23 +221,7 @@ def cc_step(V, F, sharp_keys, UV, pin=None, semi=None):
     R = _scatter(np.r_[ea, eb], np.vstack([mid, mid]), nv)
     n = np.maximum(val, 1).astype(float)[:, None]
     smooth = (Q / np.maximum(nf, 1)[:, None] + 2 * R / n + (n - 3) * V) / n      # (Q + 2R + (n-3)S) / n
-
-    def rule(sel):
-        """Each vertex by the sharp edges in sel: corner (3 or more), crease (2), smooth."""
-        ns = np.bincount(ea[sel], minlength=nv) + np.bincount(eb[sel], minlength=nv)
-        sv = _scatter(np.r_[ea[sel], eb[sel]], np.vstack([V[eb[sel]], V[ea[sel]]]), nv)
-        still = (ns >= 3) | (val == 0) if pin is None else (ns >= 3) | (val == 0) | pin
-        return np.where(still[:, None], V, np.where((ns == 2)[:, None], (sv + 6 * V) / 8, smooth)), ns
-    vp, ns_p = rule(hard | (sh > 0))
-    if np.any(sh > 0):
-        cp, ns_c = rule(hard | (sh > 1))
-        turn = (sh > 0) & (sh <= 1)                                # the edges that turn smooth in this step
-        tsum = np.bincount(ea[turn], sh[turn], nv) + np.bincount(eb[turn], sh[turn], nv)
-        tcnt = np.bincount(ea[turn], minlength=nv) + np.bincount(eb[turn], minlength=nv)
-        kind = lambda c: np.where(c >= 3, 2, np.where(c == 2, 1, 0))
-        blend = (kind(ns_p) != kind(ns_c)) & (ns_p >= 2) & (tcnt > 0)
-        wv = np.where(blend, np.minimum(tsum / np.maximum(tcnt, 1), 1.0), 1.0)[:, None]
-        vp = wv * vp + (1.0 - wv) * cp
+    vp = vertex_rule(V, ea, eb, hard, sh, smooth, val, pin)
     V2 = np.vstack([vp, ep, fp])
     fc = (np.arange(m) + nv + ne)[:, None].repeat(4, 1)
     F2 = np.stack([F, inv + nv, fc, np.roll(inv, 1, axis=1) + nv], -1).reshape(-1, 4)
@@ -257,21 +273,14 @@ class Levels:
 
     WINDOW = PRUNE_CELLS + 1                                       # a corner window's last grid index
 
-    def __init__(self, V, F, sharp, top, base=0, near=(), pin=None, semi=None):
+    def __init__(self, V, F, sharp, top, base=0, near=(), pin=None):
         """near: (face, corner index, level) at irregular vertices -- beyond
         level `base` only the cells around them are subdivided further, each
         corner down to its level (the surface elsewhere is known exactly from
         level base). pin: per cage vertex, a corner that stays put (Keep
-        Corners), or None. semi: {edge: sharpness} of semi-sharp edges, gone
-        smooth by level base (base >= ceil(sharpness): the grids there are
-        then the surface exactly)."""
+        Corners), or None."""
         nv = len(V)
         keys = np.sort(np.array([a * nv + b for a, b in sharp], np.int64))
-        Sk = None
-        if semi:
-            sk = np.array([min(a, b) * nv + max(a, b) for a, b in semi], np.int64)
-            o = np.argsort(sk)
-            Sk = (sk[o], np.array(list(semi.values()), float)[o])
         m = len(F)
         UV = np.tile(np.array([[0, 0], [1, 0], [1, 1], [0, 1]], float), (m, 1, 1))
         orig = np.arange(m)
@@ -285,12 +294,7 @@ class Levels:
         Pk = None if pin is None or not np.any(pin) else np.asarray(pin, bool).copy()
         for lev in range(top + 1):
             if lev:
-                if Sk is None:
-                    Vk, Fk, Kk, UV, Pk = cc_step(Vk, Fk, Kk, UV, Pk)
-                else:
-                    Vk, Fk, Kk, UV, Pk, Sk = cc_step(Vk, Fk, Kk, UV, Pk, Sk)
-                    if not len(Sk[0]):
-                        Sk = None
+                Vk, Fk, Kk, UV, Pk = cc_step(Vk, Fk, Kk, UV, Pk)
                 orig = np.repeat(orig, 4)
             N = 2 ** lev
             if lev > base:                                         # keep the cells near irregular corners only
@@ -311,13 +315,6 @@ class Levels:
                 ok = (remap[a_] >= 0) & (remap[b_] >= 0)
                 na, nb = remap[a_[ok]], remap[b_[ok]]
                 Kk = np.sort(np.minimum(na, nb).astype(np.int64) * len(used) + np.maximum(na, nb))
-                if Sk is not None:                                 # (below the base level only when it is not
-                    a_, b_ = Sk[0] // len(Vk), Sk[0] % len(Vk)     # gone by then: kept, a little off then)
-                    ok = (remap[a_] >= 0) & (remap[b_] >= 0)
-                    na, nb = remap[a_[ok]], remap[b_[ok]]
-                    sk = np.minimum(na, nb).astype(np.int64) * len(used) + np.maximum(na, nb)
-                    o = np.argsort(sk)
-                    Sk = (sk[o], Sk[1][ok][o]) if len(sk) else None
                 Vk, Fk = Vk[used], remap[Fk]
                 Pk = None if Pk is None else Pk[used]
                 # per irregular corner a window of the grid, turned so that the corner is its (0, 0)
@@ -541,16 +538,9 @@ def _side_cells(N, s, M=None):
 
 # -- the conversion ------------------------------------------------------------------
 class Converter:
-    def __init__(self, V, F, sharp, angle_tol=0.05, curv_tol=0.02, keep_corners=False, semi=None):
+    def __init__(self, V, F, sharp, angle_tol=0.05, curv_tol=0.02, keep_corners=False):
         self.V, self.F, self.sharp = V, F, sharp
         self.keep_corners = keep_corners
-        # semi-sharp edges {edge: sharpness} (0 < s < 10): gone smooth after ceil(s) levels; the faces touching
-        # one get knots that fine, sampled at that level -- the SubD surface exactly there
-        self.semi = {(min(a, b), max(a, b)): float(v) for (a, b), v in (semi or {}).items()
-                     if 0.0 < float(v) and (min(a, b), max(a, b)) not in sharp}
-        self.semi_level = int(math.ceil(max(self.semi.values()))) if self.semi else 0
-        on = {x for e in self.semi for x in e}
-        self.semi_faces = {k for k, f in enumerate(F) if on.intersection(f)}
         self.angle_tol, self.curv_tol = angle_tol, curv_tol
         self.size = float(np.linalg.norm(np.ptp(V, 0))) or 1.0
         self.edges, self.vf = {}, [[] for _ in V]
@@ -647,6 +637,7 @@ class Converter:
 
     # -- the faces' topology, as the star-point solve (subd_g2) and the checks see it ----------------
     tedges, tmid, tq, tp = (), {}, {}, {}                          # T-junctions (MacroConverter's)
+    leaf = None                                                    # the faces built as they are here (None: all)
 
     def hard(self, e):
         """A creased or open edge: no join across it."""
@@ -694,19 +685,23 @@ class Converter:
             return (1 - t) ** 3 * bz[0] + 3 * t * (1 - t) ** 2 * bz[1] + 3 * t * t * (1 - t) * bz[2] + t ** 3 * bz[3]
         return cub
 
+    def _twin(self):
+        """A converter of the same cage, nothing worked out yet."""
+        return Converter(self.V, self.F, self.sharp, keep_corners=self.keep_corners)
+
     def fresh_natural(self, L):
         """(nets, knots, corner limit points) of every face at level L, no sliver knots (natural); kept, as
         G2 (and its G1 start) ask for the same levels again."""
         cache = self.__dict__.setdefault("_fresh", {})
         if L not in cache:
-            c = Converter(self.V, self.F, self.sharp, keep_corners=self.keep_corners, semi=self.semi)
+            c = self._twin()
             nets = c.natural(L, sliver=False)
             cache[L] = (nets, list(c.fk), c.levels.corners)
         return cache[L]
 
     def limit_grid(self, level):
         """Per face its SubD limit points at (i, j) / 2^level (level 2 or more)."""
-        c = Converter(self.V, self.F, self.sharp, keep_corners=self.keep_corners, semi=self.semi)
+        c = self._twin()
         c.natural(level, sliver=False)
         return list(c.levels.limit)
 
@@ -842,12 +837,6 @@ class Converter:
         span at irregular vertices."""
         self.layout(L, sliver)
         Lb = max(L, 2) if self.irr else L
-        if self.semi:
-            Lb = max(Lb, self.semi_level)
-            grid = np.arange(1, 2 ** self.semi_level) / 2 ** self.semi_level
-            for f in self.semi_faces:                              # a face by a semi-sharp edge: its knots fine
-                self.fk[f] = tuple(np.r_[[0.0] * 4, np.unique(np.r_[k[4:-4], grid]), [1.0] * 4]
-                                   for k in self.fk[f])
         self.L = Lb
         deep = {}                                                  # per vertex the deepest any face there needs
         for f, ts in enumerate(self.stop):
@@ -856,8 +845,7 @@ class Converter:
         self.deep = deep
         near = [(f, i, deep[x]) for f, fv in enumerate(self.F) for i, x in enumerate(fv) if deep.get(x)]
         self.top = max([Lb] + [t for _, _, t in near])
-        self.levels = Levels(self.V, self.F, self.sharp, self.top, base=Lb, near=near, pin=self.pin,
-                             semi=self.semi or None)
+        self.levels = Levels(self.V, self.F, self.sharp, self.top, base=Lb, near=near, pin=self.pin)
         N = 2 ** Lb
         C, kL = _clamping(N)
         proj = {}
@@ -1228,37 +1216,18 @@ class MacroConverter(Converter):
     there), joined like any edge (subd_g2: the quad's half split at its middle). A lighter layout than
     one face per child of every face: the n-gons alone are split."""
 
-    def __init__(self, V, F, sharp, angle_tol=0.05, curv_tol=0.02, keep_corners=False, semi=None, split=()):
-        """semi: {edge: sharpness} of semi-sharp edges (a quad cage): R by Blender's rules for them; split:
-        quads split like the n-gons (Local Split: the star faces a semi-sharp edge touches)."""
-        rest = None
-        if semi:
-            V = np.asarray(V, float)
-            nv = len(V)
-            Kk = np.sort(np.array([a * nv + b for a, b in sharp], np.int64))
-            sk = np.array([min(a, b) * nv + max(a, b) for a, b in semi], np.int64)
-            o = np.argsort(sk)
-            vf = np.bincount(np.asarray(F).ravel(), minlength=nv)
-            V2, F2a, Kk2, _, _, Sk2 = cc_step(V, np.asarray(F), Kk, np.zeros((len(F), 4, 2)),
-                                              (vf == 1) if keep_corners else None,
-                                              (sk[o], np.array(list(semi.values()), float)[o]))
-            n2 = len(V2)                                           # (the same layout as refine_any's)
-            F2 = [tuple(int(x) for x in f) for f in F2a]
-            s2 = {(int(k // n2), int(k % n2)) for k in Kk2}
-            rest = {(int(k // n2), int(k % n2)): float(v) for k, v in zip(*Sk2)} or None
-        else:
-            V2, F2, s2 = refine_any(np.asarray(V, float), F, sharp, keep_corners)
-            F2 = [tuple(int(x) for x in f) for f in F2]
+    def __init__(self, V, F, sharp, angle_tol=0.05, curv_tol=0.02, keep_corners=False):
+        V2, F2, s2 = refine_any(np.asarray(V, float), F, sharp, keep_corners)
+        F2 = [tuple(int(x) for x in f) for f in F2]
         s2 = with_borders(F2, s2)
-        self.R = R = Converter(V2, F2, s2, angle_tol, curv_tol, keep_corners, semi=rest)
-        split = set(split)
+        self.R = R = Converter(V2, F2, s2, angle_tol, curv_tol, keep_corners)
         self.keep_corners, self.pin = keep_corners, R.pin
         emid, MF, off = {}, [], 0                                  # cage edge -> its edge point in R
-        for fi, f in enumerate(F):
+        for f in F:
             n = len(f)
             for i in range(n):
                 emid[(min(f[i], f[(i + 1) % n]), max(f[i], f[(i + 1) % n]))] = F2[off + i][1]
-            if n == 4 and fi not in split:
+            if n == 4:
                 MF.append((tuple(int(x) for x in f), "q", list(range(off, off + 4))))
             else:
                 MF += [(F2[c], "c", [c]) for c in range(off, off + n)]
@@ -1530,39 +1499,14 @@ def build(V, F, sharp, g2=True, angle_tol=0.05, curv_tol=0.02, degree=None, keep
     info["state"] from the last build of this cage (same faces, creases and settings): only the faces near the
     vertices that moved are solved again. checks False: the joins and the distance to the SubD are not
     measured (a live rebuild: nobody reads them). semi: {edge: sharpness} of semi-sharp edges (Blender's
-    10 crease^2, below 10): the faces by one away from star points exactly the SubD (finer knots); where one
-    reaches a star point, semi_mode "REFINE": the whole cage subdivided until they are gone, then converted
-    (exact, 4^K faces). (Not on cages with triangles or n-gons yet: there they count as smooth.)"""
+    10 crease^2, below 10): only the faces they touch get finer knots or, at star points, are split (subd_semi).
+    semi_mode "REFINE": where one reaches a star point of a quad cage,
+    the whole cage is subdivided until they are gone, then converted (the same surface in 4^K faces: up to two
+    steps, LOCAL beyond)."""
     semi = {e: float(v) for e, v in (semi or {}).items() if v > 0 and e not in sharp}
-    if semi and any(len(f) != 4 for f in F):
-        out = build(V, F, sharp, g2, angle_tol, curv_tol, degree, keep_corners, fast, prev, checks)
-        out[2]["semi_ignored"] = len(semi)
-        return out
     if semi:
-        probe = Converter(V, F, sharp, angle_tol, curv_tol, keep_corners, semi=semi)
-        stars = {f for f in probe.semi_faces if probe.irr.intersection(F[f])}
-        if stars:
-            K = probe.semi_level
-            why = None
-            if semi_mode == "LOCAL" and K == 1:            # gone after one step: split only those star faces
-                try:
-                    out = _build(MacroConverter(V, F, sharp, angle_tol, curv_tol, keep_corners, semi=probe.semi,
-                                                split=stars), g2, macro=True, degree=degree, fast=fast, checks=checks)
-                    out[2]["semi_split"] = len(stars)
-                    out[2]["semi_edges"] = len(semi)
-                    return out
-                except (RuntimeError, ValueError, np.linalg.LinAlgError) as exc:
-                    why = str(exc)
-            elif semi_mode == "LOCAL":
-                why = "deeper than one step"
-            V2, F2, s2 = semi_refined(V, F, sharp, probe.semi, keep_corners)
-            out = _build(Converter(V2, F2, s2, angle_tol, curv_tol, keep_corners), g2, degree=degree, fast=fast,
-                         prev=prev, checks=checks)
-            out[2]["semi_refined"] = K
-            out[2]["semi_edges"] = len(semi)
-            if why:
-                out[2]["semi_local_fallback"] = why
-            return out
+        return _build_semi(V, F, sharp, semi, semi_mode, g2, angle_tol, curv_tol, degree, keep_corners, fast, prev,
+                           checks)
     if any(len(f) != 4 for f in F):
         try:
             return _build(MacroConverter(V, F, sharp, angle_tol, curv_tol, keep_corners), g2, macro=True, degree=degree,
@@ -1574,10 +1518,42 @@ def build(V, F, sharp, g2=True, angle_tol=0.05, curv_tol=0.02, degree=None, keep
                                            g2, degree=degree, fast=fast, checks=checks)
             st["layout_fallback"] = str(exc)
             return nets, knots, st, conv
-    out = _build(Converter(V, F, sharp, angle_tol, curv_tol, keep_corners, semi=semi or None), g2, degree=degree,
-                 fast=fast, prev=prev, checks=checks)
-    if semi:
-        out[2]["semi_edges"] = len(semi)
+    return _build(Converter(V, F, sharp, angle_tol, curv_tol, keep_corners), g2, degree=degree, fast=fast, prev=prev,
+                  checks=checks)
+
+
+REFINE_STEPS = 2       # Refine Cage: no more steps than this (16x the faces)
+
+
+def _build_semi(V, F, sharp, semi, mode, g2, angle_tol, curv_tol, degree, keep_corners, fast, prev, checks):
+    """build for a cage with semi-sharp edges."""
+    ss = _subd_semi()
+    rest, capped = ss.limited(V, F, semi)
+    plain = (g2, angle_tol, curv_tol, degree, keep_corners, fast, prev, checks)
+    note = {"semi_limited": capped}
+    steps = int(math.ceil(max(rest.values(), default=0.0) - ss.EPS))
+    if not rest:
+        out = build(V, F, sharp, *plain)
+    else:
+        out = None
+        if mode == "REFINE" and all(len(f) == 4 for f in F):
+            on = {x for e in rest for x in e}
+            irr = Converter(V, F, with_borders(F, sharp), keep_corners=keep_corners).irr
+            if any(on.intersection(f) and irr.intersection(f) for f in F):
+                if steps <= REFINE_STEPS:
+                    V2, F2, s2 = semi_refined(V, F, sharp, rest, keep_corners)
+                    out = _build(Converter(V2, F2, s2, angle_tol, curv_tol, keep_corners), g2, degree=degree, fast=fast,
+                                 prev=prev, checks=checks)
+                    note.update(semi_refined=steps, semi_edges=len(rest))
+                else:
+                    note["semi_refine_limit"] = steps
+        if out is None:
+            try:
+                out = ss.build(V, F, sharp, rest, *plain)
+            except (RuntimeError, ValueError, np.linalg.LinAlgError) as exc:
+                out = build(V, F, sharp, *plain)
+                note.update(semi_failed=str(exc), semi_ignored=len(rest))
+    out[2].update(note)
     return out
 
 
@@ -1603,7 +1579,8 @@ def _build(conv, g2, macro=False, degree=None, fast=False, prev=None, checks=Tru
         nets = conv.natural(0, sliver=False)
         knots = list(conv.fk)
     six = {f for f, (ku, _) in enumerate(knots) if np.count_nonzero(ku == ku[0]) > 4}
-    edges = {e for e, uses in conv.joins() if any(u[0] in six for u in uses)} if checks else set()   # the others: C2
+    edges = {e for e, uses in conv.joins() if any(u[0] in six for u in uses)
+             and (conv.leaf is None or all(u[0] in conv.leaf for u in uses))} if checks else set()   # the others: C2
     ends, every = conv.edge_jumps(nets, knots, CHECK_ENDS, edges=edges, also_ends=True) if checks else ({}, {})
     st = {"normal": max((j for j, _ in ends.values()), default=0.0),
           "normal_all": max((j for j, _ in every.values()), default=0.0),

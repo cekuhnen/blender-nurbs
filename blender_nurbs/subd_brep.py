@@ -349,6 +349,51 @@ def _grid_count(net, ku, kv, chord_abs, angle_rad, max_len):
     return out
 
 
+def _graded(k):
+    """A face's knots halving towards a semi-sharp crease (subd_semi), finer than in halves."""
+    br = np.unique(k)
+    return len(br) > 2 and float(np.diff(br).min()) < 0.3 and np.count_nonzero(k == k[0]) == 4
+
+
+SPAN_LINES = 24        # grid lines in one knot span of such a face, at most
+
+
+def _grid_lines(net, ku, kv, chord_abs, angle_rad, max_len):
+    """The grid lines (u, v) a face is drawn on: evenly spaced (_grid_count); on a face by a semi-sharp crease each knot
+    span with lines of its own, as its rounding is as narrow as its last spans."""
+    if not (_graded(ku) or _graded(kv)):
+        nu, nv = _grid_count(net, ku, kv, chord_abs, angle_rad, max_len)
+        return np.linspace(0.0, 1.0, nu), np.linspace(0.0, 1.0, nv)
+    spans, at = [], []
+    for k in (ku, kv):
+        br = np.unique(k)
+        if len(br) == 2:
+            br = np.linspace(0.0, 1.0, 5)
+        spans.append(br)
+        at.append(np.unique(np.r_[br, 0.5 * (br[:-1] + br[1:])]))
+    Bu, Bv = {a: _basis_cached(ku, at[0], a, 3) for a in (0, 1, 2)}, {b: _basis_cached(kv, at[1], b, 3) for b in (0, 1, 2)}
+    D = {(a, b): _grid(Bu[a], net, Bv[b]) for a, b in ((1, 0), (0, 1), (2, 0), (0, 2), (1, 1))}
+    n = np.cross(D[(1, 0)], D[(0, 1)])
+    n /= np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-300)
+    s_ = [np.maximum(np.linalg.norm(D[d], axis=-1), 1e-300) for d in ((1, 0), (0, 1))]
+    twist = np.abs(np.einsum("ijc,ijc->ij", D[(1, 1)], n))         # (where creases bend or meet the normal turns by it)
+    out = []
+    for dr, (d1, d2) in enumerate((((1, 0), (2, 0)), ((0, 1), (0, 2)))):
+        s1 = np.linalg.norm(D[d1], axis=-1)
+        bend = np.abs(np.einsum("ijc,ijc->ij", D[d2], n))
+        need = np.maximum(np.sqrt(bend / (8.0 * chord_abs)), np.hypot(bend / s_[dr], twist / s_[1 - dr]) / angle_rad)
+        if max_len > 0:
+            need = np.maximum(need, s1 / max_len)
+        need = need.max(1 - dr)                                    # lines per unit of this direction's parameter
+        br = spans[dr]
+        lines = [np.zeros(1)]
+        for i, (a, b) in enumerate(zip(br[:-1], br[1:])):
+            m = int(min(max(math.ceil((b - a) * float(need[2 * i:2 * i + 3].max())), 1), SPAN_LINES))
+            lines.append(np.linspace(a, b, m + 1)[1:])
+        out.append(np.concatenate(lines))
+    return out
+
+
 def display_mesh(obj, brep, chord, angle, max_edge):
     """(points, normals, triangles) of a SubD body from its faces' nets, or None (not one built here as it is,
     or its faces can't be told apart): store.write_mesh then tessellates it with the kernel."""
@@ -386,7 +431,8 @@ def preview(obj, text=None, context=None):
     edges, cvs = [], []
     for k, (n, (ku, kv)) in enumerate(zip(nets, knots)):
         pu, pv = int(np.count_nonzero(ku == ku[0])) - 1, int(np.count_nonzero(kv == kv[0])) - 1
-        Bu, Bv = _basis_cached(ku, t, 0, pu), _basis_cached(kv, t, 0, pv)
+        tu, tv = (np.union1d(t, k[pk:-pk]) if _graded(k) else t for k, pk in ((ku, pu), (kv, pv)))
+        Bu, Bv = _basis_cached(ku, tu, 0, pu), _basis_cached(kv, tv, 0, pv)
         edges += [(Bv @ n[0]).tolist(), (Bv @ n[-1]).tolist(), (Bu @ n[:, 0]).tolist(), (Bu @ n[:, -1]).tolist()]
         cvs.append({"nu": n.shape[0], "nv": n.shape[1], "f": k, "p": n.reshape(-1, 3).tolist()})
     store.write_preview(obj, mesh, {"edges": edges, "nets": cvs, "shared": []})
@@ -422,9 +468,9 @@ def _nets_mesh(text, brep, chord, angle, max_edge):
         sign[k] = 1.0 if n @ np.array(f.outward_normal_at_uv(um, vm), float) >= 0 else -1.0
     P, N, T, off = [], [], [], 0
     for net, (ku, kv), sg in zip(nets, knots, sign):
-        nu, nv = _grid_count(net, ku, kv, chord_abs, angle_rad, max_len)
+        gu, gv = _grid_lines(net, ku, kv, chord_abs, angle_rad, max_len)
+        nu, nv = len(gu), len(gv)
         pu, pv = int(np.count_nonzero(ku == ku[0])) - 1, int(np.count_nonzero(kv == kv[0])) - 1
-        gu, gv = np.linspace(0.0, 1.0, nu), np.linspace(0.0, 1.0, nv)
         Bu = {a: _basis_cached(ku, gu, a, pu) for a in (0, 1)}
         Bv = {b: _basis_cached(kv, gv, b, pv) for b in (0, 1)}
         X0 = np.tensordot(Bu[0], net, axes=(1, 0))
@@ -489,19 +535,15 @@ def convert(context, obj, angle_tol=0.05, g2=True, curv_tol=0.02, degree=None, k
                 f"(exactly on it on the bicubic faces)")
         at_points = f" ({st['normal_all']:.3f}° at the star points)" if st["normal_all"] > st["normal"] + 5e-4 else ""
     else:
-        layout, near, at_points = "one bicubic span each", "exactly the SubD surface", ""
+        layout, near, at_points = ("bicubic" if st.get("semi_edges") else "one bicubic span each"), "exactly the SubD surface", ""
     tj = f" ({st['t_junctions']} T-junctions by the n-gons)" if st["t_junctions"] else ""
-    if st.get("semi_split"):
-        tj += (f" · {st['semi_edges']} semi-sharp edges reach star points: {st['semi_split']} faces there split by "
-               f"one step (Local Split)")
-    elif st.get("semi_refined"):
-        tj += (f" · {st['semi_edges']} semi-sharp edges reach star points: the cage subdivided "
-               f"{st['semi_refined']} times first" + (" (Local Split takes creases up to 0.31 so far)"
-                                                       if st.get("semi_local_fallback") == "deeper than one step"
-                                                       else f" (Local Split: {st['semi_local_fallback']})"
-                                                       if st.get("semi_local_fallback") else ""))
+    if st.get("semi_refined"):
+        tj += (f" · {st['semi_edges']} semi-sharp edges: the cage subdivided {st['semi_refined']} time"
+               f"{'s' if st['semi_refined'] > 1 else ''} first (Refine Cage)")
     elif st.get("semi_edges"):
-        tj += f" · {st['semi_edges']} semi-sharp edges, the faces by them exactly the SubD"
+        tj += f" · {st['semi_edges']} semi-sharp edges"
+        if st.get("semi_split"):
+            tj += f", {st['semi_split']} cage faces split for them by star points"
     loc = (st.get("solver") or {}).get("local")
     if loc and not loc["fallback"]:
         tj += f" · {loc['faces']} of {loc['of']} star faces solved again"
@@ -511,8 +553,14 @@ def convert(context, obj, angle_tol=0.05, g2=True, curv_tol=0.02, degree=None, k
     if st["fallback"]:
         notes.append(f"the exact solve failed ({st['fallback']}): joined by the earlier method")
     if st.get("semi_ignored"):
-        notes.append(f"{st['semi_ignored']} semi-sharp edges counted as smooth: not yet on cages with triangles "
-                     f"or n-gons")
+        notes.append(f"{st['semi_ignored']} semi-sharp edges counted as smooth: they could not be solved "
+                     f"({st['semi_failed']})")
+    if st.get("semi_limited"):
+        notes.append(f"{st['semi_limited']} semi-sharp edges rounded a little more than the SubD: on faces this small "
+                     f"their own rounding would be too fine to sew")
+    if st.get("semi_refine_limit"):
+        notes.append(f"Refine Cage would take {st['semi_refine_limit']} steps for these creases "
+                     f"({4 ** st['semi_refine_limit']:,}x the faces): Local Split used")
     if st["layout_fallback"]:
         notes.append(f"the n-gons could not be joined to the quads ({st['layout_fallback']}): every face split by "
                      f"one subdivision step")
@@ -580,12 +628,12 @@ class NPROTO_OT_subd_to_brep(bpy.types.Operator):
     semi_mode: EnumProperty(
         name="Semi-Sharp at Star Points", default="LOCAL",
         items=[("LOCAL", "Local Split", "Where a semi-sharp crease (below 1.0) reaches a star point, split only the "
-                                        "faces there by one subdivision step (T-junctions where they meet the "
-                                        "others): few extra faces. For creases up to 0.31 (gone after one step); "
-                                        "stronger ones use Refine Cage for now"),
+                                        "faces there, towards the star point: about three small faces more per "
+                                        "face and subdivision step the crease lasts (crease 0.5: 3 steps)"),
                ("REFINE", "Refine Cage", "Where a semi-sharp crease reaches a star point, subdivide the whole cage "
-                                         "until the crease has gone smooth, then convert: exact, but 4x the faces "
-                                         "per step (crease 0.45: 3 steps, 64x)")])
+                                         "until the crease has gone smooth, then convert: the same surface in "
+                                         "faces of one size, 4x as many per step. Up to two steps (crease 0.44); "
+                                         "Local Split beyond, and on cages with triangles or n-gons")])
     hide_original: BoolProperty(name="Hide Meshes", default=True,
                                 description="Hide the SubD objects in the viewport and in renders (they stay)")
 
