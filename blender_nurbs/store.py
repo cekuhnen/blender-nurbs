@@ -333,7 +333,7 @@ def _split_knots(P, W, U, p, k, tol):
     return left, right
 
 
-def _crease_pieces(surf, angle_deg, v_rows=None):
+def _crease_pieces(surf, angle_deg, v_rows=None, only_ask=False):
     """An untrimmed surface with folds -- C0 knot lines where the normal jumps
     by more than angle_deg, like a loft through rectangles -- as smooth pieces
     split exactly at those lines (None when it has none). Tessellated piece by
@@ -343,7 +343,8 @@ def _crease_pieces(surf, angle_deg, v_rows=None):
     v_rows: the u values of a loft's sections -- a knot line across them
     (constant v) is a fold only when it is a corner at a section; between
     sections of different layouts (a rational circle's quarter knots beside a
-    free curve) the surface turns a degree or so there that is no corner."""
+    free curve) the surface turns a degree or so there that is no corner.
+    only_ask: just whether it has folds."""
     _, ext = _k()
     try:
         d = ext.surface_cvs(surf)
@@ -384,6 +385,8 @@ def _crease_pieces(surf, angle_deg, v_rows=None):
         lo_u, hi_u = Uu[du], Uu[-du - 1]
         at = [min(max(float(u), lo_u), hi_u) for u in v_rows]
     kv = folds(Uv, dv, (Uu[du], Uu[-du - 1]), False, at)
+    if only_ask:
+        return bool(ku or kv)
     if not ku and not kv or (len(ku) + 1) * (len(kv) + 1) > 64:
         return None
     rows = [(P, W, Uu)]
@@ -474,6 +477,7 @@ def _tessellate(brep, chord, angle, edge_angle=None, max_edge_rel=1.0 / 30.0, na
     times quicker (anamesh.display_mesh; its triangles are the surface's
     grid cells, the same tolerances hold). refine: split the long triangles
     of a single face (_refine_single); a face in a body never gets that."""
+    LAST_CORNERS[0] = None
     if diag is None:
         bb = brep.bounding_box()
         try:
@@ -510,7 +514,7 @@ def _tessellate(brep, chord, angle, edge_angle=None, max_edge_rel=1.0 / 30.0, na
                               curve_angle_tolerance_deg=min(angle, edge_angle) if edge_angle else angle,
                               surface_angle_tolerance_deg=angle,
                               max_edge_length=(max_edge_rel * diag) if max_edge_rel else 0.0,
-                              allow_partial=True, return_failures=True)
+                              allow_partial=True, return_failures=True, corners=brep.face_count() > 1)
     if failures:
         print(f"NURBS: {len(failures)} face(s) failed to tessellate")
     pts = a["points"].astype(np.float32)
@@ -526,6 +530,7 @@ def _tessellate(brep, chord, angle, edge_angle=None, max_edge_rel=1.0 / 30.0, na
             tris.append(f[i + 1:i + 1 + c])
             i += 1 + c
     LAST_RAW[0] = len(tris)      # the kernel's own triangles (one run per face), before the crack fills
+    LAST_CORNERS[0] = _raw_corners(f, a.get("corner_normals"))
     try:
         tris = _zip(pts, nrm, tris, edge_pts=lambda: _edge_samples(brep), tol=4.0 * chord * diag)
     except Exception as exc:
@@ -556,6 +561,39 @@ def _tessellate(brep, chord, angle, edge_angle=None, max_edge_rel=1.0 / 30.0, na
         except Exception as exc:
             print("NURBS: fold relax skipped:", exc)
     return pts, nrm, tris
+
+
+LAST_CORNERS = [None]   # the kernel's triangles of the last _tessellate and their corners' normals (_raw_corners)
+
+
+def _raw_corners(f, N):
+    """((m, 3) triangles, (m, 3, 3) a normal per corner: their own B-rep face's) of the kernel's polygon stream f
+    with a normal per corner N; larger polygons as the fans _tri_array makes. None without normals."""
+    if N is None:
+        return None
+    N = np.asarray(N, float).reshape(-1, 3)
+    if len(f) % 4 == 0 and np.all(f[0::4] == 3):
+        return f.reshape(-1, 4)[:, 1:].astype(np.int64), N.reshape(-1, 3, 3)
+    T, C, i, k = [], [], 0, 0                   # i: in the stream, k: corners before this polygon
+    while i < len(f):
+        c = int(f[i])
+        for j in range(1, c - 1):
+            T.append((f[i + 1], f[i + 1 + j], f[i + 2 + j]))
+            C.append((k, k + j, k + j + 1))
+        i += 1 + c
+        k += c
+    if k != len(N) or not T:
+        return None
+    return np.array(T, np.int64), N[np.array(C, np.int64)]
+
+
+def _kept_corners(good):
+    """LAST_CORNERS without the triangles that good, for every triangle of the repaired mesh, drops."""
+    raw = LAST_CORNERS[0]
+    if raw is None or len(raw[0]) > len(good):
+        return None
+    k = good[:len(raw[0])]
+    return raw[0][k], raw[1][k]
 
 
 def _flat(surf, size):
@@ -775,10 +813,16 @@ def _zip(pts, nrm, tris, max_angle=25.0, edge_pts=None, tol=0.0):
     Ta = _tri_array(tris)
     if not len(Ta):
         return tris
-    half = set(map(tuple, Ta[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2).tolist()))   # per triangle, in order
-    B = {h for h in half if (h[1], h[0]) not in half}
-    if not B:
+    H = Ta[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
+    n = int(Ta.max()) + 1
+    key = H[:, 0] * n + H[:, 1]
+    there = np.sort(key)
+    back = H[:, 1] * n + H[:, 0]
+    at = np.minimum(np.searchsorted(there, back), len(there) - 1)
+    H = H[there[at] != back]                        # the open edges: none runs the other way
+    if not len(H):
         return tris
+    B = set(map(tuple, H.tolist()))
     outb, inb = {}, {}
     for p_, q_ in B:
         outb.setdefault(p_, set()).add(q_)
@@ -948,19 +992,29 @@ def _unfold(pts, nrm, tris, passes=4, good=0.3):
     Ta = _tri_array(tris)
     if not len(Ta):
         return tris
-    fn = np.cross(P[Ta[:, 1]] - P[Ta[:, 0]], P[Ta[:, 2]] - P[Ta[:, 0]])
+    pa, pb, pc = (P.take(Ta[:, k], axis=0) for k in range(3))
+    na, nb, nc = (Nu.take(Ta[:, k], axis=0) for k in range(3))
+    fn = np.cross(pb - pa, pc - pa)
     area = np.linalg.norm(fn, axis=1)
-    nv = Nu[Ta[:, 0]] + Nu[Ta[:, 1]] + Nu[Ta[:, 2]]
+    nv = na + nb + nc
     den = area * np.linalg.norm(nv, axis=1)
-    cos = np.where(den > 1e-30, np.sum(fn * nv, axis=1) / np.maximum(den, 1e-300), 1.0)
-    smooth = np.minimum.reduce([np.sum(Nu[Ta[:, i]] * Nu[Ta[:, j]], axis=1) for i, j in ((0, 1), (1, 2), (2, 0))]) > 0.7
+    dot = lambda a, b: np.einsum("ij,ij->i", a, b)
+    cos = np.where(den > 1e-30, dot(fn, nv) / np.maximum(den, 1e-300), 1.0)
+    smooth = np.minimum.reduce([dot(na, nb), dot(nb, nc), dot(nc, na)]) > 0.7
     scale = float(np.median(area)) if len(area) else 0.0
     bad = np.nonzero((cos < good) & smooth & (area > 1e-6 * scale))[0]
     if not len(bad):
         return tris
-    T = Ta.tolist()
-    cos = cos.tolist()
-    Pl, Nl = P.tolist(), Nu.tolist()
+    class Rows(dict):
+        """Rows of an array as lists, made when first asked for: only those round the folds ever are."""
+        def __init__(self, A):
+            super().__init__()
+            self.A = A
+
+        def __missing__(self, i):
+            self[i] = r = self.A[i].tolist()
+            return r
+    T, cos, Pl, Nl = Rows(Ta), Rows(cos), Rows(P), Rows(Nu)
 
     def cosf(a, b, c):
         pa, pb, pc = Pl[a], Pl[b], Pl[c]
@@ -994,7 +1048,7 @@ def _unfold(pts, nrm, tris, passes=4, good=0.3):
     def edge_tris(x, y):
         if not whole[0] and not (near_v[x] or near_v[y]):
             emap.clear()
-            add_all(range(len(T)))
+            add_all(range(len(Ta)))
             whole[0] = True
         return emap.get((min(x, y), max(x, y)), [])
 
@@ -1041,7 +1095,10 @@ def _unfold(pts, nrm, tris, passes=4, good=0.3):
         todo = [k for k in set(nxt) if cos[k] < good]
         if not todo:
             break
-    return np.asarray(T, np.int64).reshape(-1, 3)
+    out = Ta.copy()
+    if T:
+        out[list(T)] = list(T.values())
+    return out
 
 
 def _periodic(surf):
@@ -1453,7 +1510,7 @@ def kernel_mesh(brep, settings):
     good = (tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 2] != tris[:, 0])
     n_own = int(good[:LAST_RAW[0]].sum())
     tris = tris[good]
-    loop_n = _corner_normals(brep, pts, nrm, tris.tolist(), n_own)
+    loop_n = _corner_normals(brep, pts, nrm, tris, n_own, raw=_kept_corners(good))
     if loop_n is not None:
         loop_n = np.array(loop_n, np.float32).reshape(-1, 3)
     return (np.array(pts, np.float32), np.array(nrm, np.float32), tris.astype(np.int32), loop_n,
@@ -1527,21 +1584,21 @@ def _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, draft):
                                  grid="nproto_tex" not in obj.keys(), refine=PROP_PIECE not in obj)
     me = obj.data
     me.clear_geometry()
-    faces = tris.tolist() if isinstance(tris, np.ndarray) else [list(map(int, t)) for t in tris]
     textured = "nproto_tex" in obj.keys()       # B-rep face materials and UVs (facetex), after the mesh
     if textured:
-        all_faces, n_raw = faces, LAST_RAW[0]
+        all_faces, n_raw = [list(map(int, t)) for t in tris], LAST_RAW[0]
     # a face using one vertex twice (the kernel's mesh of a closed seam can have
     # them) is not kept by Blender: drop it here so the per-corner normals
     # below count the same corners as the mesh
-    n_own = LAST_RAW[0]
+    n_own, raw = LAST_RAW[0], None
     if isinstance(tris, np.ndarray) and tris.ndim == 2 and tris.shape[1] == 3:
         good = (tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 2] != tris[:, 0])
         n_own = int(good[:n_own].sum())
-        tris = tris[good]
-        faces = tris.tolist()
+        raw = _kept_corners(good)
+        faces = tris = tris[good]
         _fill_mesh(me, pts, tris)
     else:
+        faces = [list(map(int, t)) for t in tris]
         n_own = sum(1 for f in faces[:n_own] if len(set(f)) == len(f))
         faces = [f for f in faces if len(set(f)) == len(f)]
         me.from_pydata(pts.tolist(), [], faces)
@@ -1549,7 +1606,7 @@ def _write_kernel_mesh(obj, brep, chord, angle, edge_angle, max_edge, draft):
     loop_n, shaded = None, False
     try:
         me.shade_smooth()
-        loop_n = _corner_normals(brep, pts, nrm, faces, n_own, draft)
+        loop_n = _corner_normals(brep, pts, nrm, faces, n_own, draft, raw)
         if loop_n is None or len(loop_n) != len(me.loops):
             # (a wrong-length list crashes Blender inside normals_split_custom_set)
             me.normals_split_custom_set_from_vertices(nrm.tolist())
@@ -1699,15 +1756,105 @@ def _crease_normals(sm, faces, fi, surf_cache, flat_n, P, vs, tn):
     return n
 
 
-def _corner_normals(brep, pts, nrm, tris, n_raw=None, draft=False):
+def _face_boxes(faces):
+    lo, hi = (np.array(b, float) for b in zip(*(f.bounding_box() for f in faces)))
+    pad = 1e-6 * (np.linalg.norm(hi - lo, axis=1)[:, None] + 1e-9) + 1e-9
+    return lo - pad, hi + pad
+
+
+def _ask_normals(brep, P, T, tri, tn, ask, N):
+    """Set N[i, j] for the (i, j) of ask: the exact normal of the face that triangle tri[i] lies on, at its corner j."""
+    sm, _ = _k()
+    faces = brep.faces()
+    at = sorted({i for i, _ in ask})
+    fk = _triangle_faces(faces, *_face_boxes(faces), P[T[tri[at]]].mean(axis=1), np.arange(len(at)), None)
+    face, surf_cache, flat_n = dict(zip(at, fk.tolist())), {}, {}
+    for i, j in ask:
+        N[i, j] = _crease_normal(sm, faces, face[i], surf_cache, flat_n, P[T[tri[i], j]], tn[i])
+
+
+def _own_normals(brep, pts, nrm, tris, raw):
+    """Per-corner normals, (m, 3, 3), from those the kernel's mesh has (raw: _raw_corners): at a vertex where one of
+    them leans more than half SHARP_DEG from the kernel's mean there (or that stands against a triangle), every corner gets its own face's, turned like
+    its triangle. The repairs' triangles (an edge flipped, a crack filled) take the one of the normals at the
+    vertex that is nearest to their own; where that is far off (a face the kernel could not mesh, filled by the
+    repairs: only its neighbours' normals are there) the face they lie on is asked. None: every vertex is smooth; False: not to be had this way."""
+    T = np.asarray(tris)
+    if raw is None or T.ndim != 2 or T.shape[1] != 3 or not len(T):
+        return False
+    T0, N0 = raw
+    l0 = np.linalg.norm(N0, axis=2)
+    if l0.min() < 0.5:
+        return False
+    # (a crease inside a face: the kernel has one normal there, of either side)
+    if any(_may_fold(s) and _crease_pieces(s, CREASE_DEG, only_ask=True) for s in (f.surface() for f in brep.faces())):
+        return False
+    P, mean = np.asarray(pts, float), np.asarray(nrm, float)
+    N0 = N0 / l0[..., None]
+    mean = mean / np.maximum(np.linalg.norm(mean, axis=1), 1e-300)[:, None]
+    lean = np.einsum("ijk,ijk->ij", N0, mean[T0]) < np.cos(np.radians(0.5 * SHARP_DEG))
+    crease = np.zeros(len(P), bool)
+    crease[T0[lean]] = True
+    a = P.take(T[:, 0], axis=0)
+    tn = np.cross(P.take(T[:, 1], axis=0) - a, P.take(T[:, 2], axis=0) - a)
+    tn /= np.maximum(np.linalg.norm(tn, axis=1), 1e-300)[:, None]
+    # (also where the kernel's normal stands against a triangle: all of a point's can, the other way round together)
+    crease[T[np.einsum("ijk,ik->ij", mean[T], tn) < 0.0]] = True
+    if not crease.any():
+        return None
+    out = np.asarray(nrm, float)[T]
+    on = crease[T]
+    tri = np.nonzero(on.any(axis=1))[0]
+    tn = tn[tri]
+    own = np.zeros(len(tri), bool)
+    at = np.minimum(tri, len(T0) - 1)
+    own[:] = (tri < len(T0)) & (T0[at] == T[tri]).all(axis=1)
+    N = N0[at]
+    # the corners whose own normal leans far off their triangle (a strip thinner than the bulge of its edges, along a
+    # crease: it lies like the face beside it), and the repairs' triangles: the fitting one of those at the vertex
+    cos_c = np.cos(np.radians(CREASE_DEG))
+    fit = np.abs(np.einsum("ijk,ik->ij", N, tn))
+    look = np.argwhere(on[tri] & ((fit < cos_c) | ~own[:, None]))
+    if len(look):
+        V = T0.ravel()
+        corners = np.nonzero(crease[V])[0]
+        corners = corners[np.argsort(V[corners], kind="stable")]
+        V, M = V[corners], N0.reshape(-1, 3)[corners]
+        vs = T[tri[look[:, 0]], look[:, 1]]
+        ask = []
+        for (i, j), a, b in zip(look.tolist(), np.searchsorted(V, vs).tolist(), np.searchsorted(V, vs, "right").tolist()):
+            c = M[a:b] @ tn[i]
+            if own[i]:
+                if c.max() > fit[i, j] + 1e-3:
+                    N[i, j] = M[a + int(np.argmax(c))]
+            elif b > a and c.max() > cos_c:
+                N[i, j] = M[a + int(np.argmax(c))]
+            else:
+                ask.append((i, j))
+        if ask:
+            _ask_normals(brep, P, T, tri, tn, ask, N)
+    N = np.where((np.einsum("ijk,ik->ij", N, tn) < 0.0)[..., None], -N, N)
+    out[tri] = np.where(on[tri][..., None], N, out[tri])
+    return out
+
+
+def _corner_normals(brep, pts, nrm, tris, n_raw=None, draft=False, raw=None):
     """Per-corner normals that keep B-rep creases sharp. The tessellator shares
     one vertex (with ONE averaged normal) between faces meeting at an edge, so
     a 90 degree cap rim would shade as if rounded. At such crease vertices each
     triangle gets the exact normal of its own face. None = no creases. n_raw:
     how many of the first triangles are the kernel's own (one run per face).
-    draft: quickly, from the triangles alone (_draft_normals)."""
+    draft: quickly, from the triangles alone (_draft_normals). raw: the kernel's triangles with their corners' own
+    normals (_kept_corners): what is asked from the kernel point by point below is then known (_own_normals)."""
     if brep.face_count() < 2 or not len(tris):
         return None
+    try:
+        own = _own_normals(brep, pts, nrm, tris, raw)
+    except Exception as exc:
+        print("NURBS corner normals:", exc)
+        own = False
+    if own is not False:
+        return None if own is None else own.reshape(-1, 3).tolist()     # (Blender takes an array 7 times slower)
     P = np.asarray(pts, float)
     T = [list(map(int, t)) for t in tris]
     cos_c = np.cos(np.radians(CREASE_DEG))
@@ -1771,12 +1918,7 @@ def _corner_normals(brep, pts, nrm, tris, n_raw=None, draft=False):
     faces = brep.faces()
     # which face a triangle lies on: the nearest of the faces whose box holds
     # its middle (all of them only when none does)
-    boxes = []
-    for f in faces:
-        lo, hi = (np.array(b, float) for b in f.bounding_box())
-        pad = 1e-6 * (float(np.linalg.norm(hi - lo)) + 1e-9) + 1e-9
-        boxes.append((lo - pad, hi + pad))
-    lo_all, hi_all = np.array([b[0] for b in boxes]), np.array([b[1] for b in boxes])
+    lo_all, hi_all = _face_boxes(faces)
     surf_cache, flat_n = {}, {}
     face_of = {}
     if all(len(t) == 3 for t in T):                 # the smooth corners at once, the crease ones below
