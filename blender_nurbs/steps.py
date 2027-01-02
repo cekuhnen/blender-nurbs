@@ -898,7 +898,9 @@ LABEL = {
                              + (f" / {length_text(p['distance_b'])}" if p.get("distance_b") is not None
                                 and p.get("shape") == "CHAMFER" and p.get("setback") and not p.get("chord") else "")
                              + (" · Class-A" if p.get("class_a") else "")
-                             + {"CAP": " · cap", "RUNOUT": " · run-out", "SETBACK": " · set back"}.get(p.get("ends"), ""),
+                             + {"CAP": " · cap", "RUNOUT": " · run-out", "SETBACK": " · set back"}.get(
+                                 p.get("ends") if p.get("shape", "CIRCULAR") == "CIRCULAR" and not p.get("chord")
+                                 and p.get("end_radius") is None and not p.get("class_a") else None, ""),
     "fillet_trim": lambda p: ("Fillet trim" if p.get("trim", True) else "Fillet extend"),
     "flip_normal": lambda p: "Flip Normal",
     "untrim_region": lambda p: "Untrim Region",

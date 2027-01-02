@@ -20,7 +20,7 @@ _syncing = [False]
 STEP_FIELDS = {
     "trim": ["action", "scope", "projection", "reach", "through"],
     "edge_fillet": ["shape", "rail_type", "same_distance", "radius", "distance_b", "flip_distances", "variable",
-                    "end_radius", "continuity", "thumbweight",
+                    "end_radius", "ends", "ends_setback", "continuity", "thumbweight",
                     "smoothing", "fill_corners", "class_a", "ca_tolerance", "ca_angle", "ca_degree", "ca_continuity"],
     "rebuild_surface": ["degree_u", "degree_v", "spans_u", "spans_v", "rebuild_smoothing",
                         "rebuild_cont_u0", "rebuild_cont_u1", "rebuild_cont_v0", "rebuild_cont_v1"],
@@ -87,6 +87,10 @@ def _on_step_change(self, context):
         if name == "flip_distances":
             p["flip"] = bool(v)
             continue
+        if name in ("ends", "ends_setback"):    # only a fillet of part of a tangent chain has them (kept in m)
+            if p.get("ends"):
+                p[name] = v if name == "ends" else float(v) * float(self.radius)
+            continue
         if name == "end_radius":
             p["end_radius"] = v if self.variable and self.rail_type != "CHORD" else None
         elif name == "rebuild_smoothing":
@@ -146,6 +150,12 @@ class NprotoStep(bpy.types.PropertyGroup):
     radius: FloatProperty(name="Radius", min=1e-4, soft_max=5.0, unit='LENGTH', **_S())
     variable: BoolProperty(name="Variable Radius", **_S())
     end_radius: FloatProperty(name="End Radius", min=1e-4, soft_max=5.0, unit='LENGTH', **_S())
+    ends: EnumProperty(name="Ends", items=[
+        ("CAP", "Cap", "Full radius to the end of the picked edges, closed by a flat cap"),
+        ("RUNOUT", "Run-out", "The radius tapers to nothing over the last picked edge"),
+        ("SETBACK", "Set Back", "Full radius up to Set Back short of the end, then a light bridge to the sharp edge")],
+        description="Part of a tangent chain: how the fillet ends where the edge carries on sharp", **_S())
+    ends_setback: FloatProperty(name="Set Back (radii)", default=3.0, min=0.5, soft_max=20.0, **_S())
     same_distance: BoolProperty(name="Same Distance", default=True, **_S())
     distance_b: FloatProperty(name="Distance B", min=1e-4, soft_max=5.0, unit='LENGTH', **_S())
     flip_distances: BoolProperty(name="Flip A / B", **_S())
@@ -255,6 +265,10 @@ def sync_step(obj, k):
                     pg.variable = p.get("end_radius") is not None
                 elif name == "end_radius":
                     pg.end_radius = p["end_radius"] if p.get("end_radius") is not None else 2 * p.get("radius", 0.1)
+                elif name == "ends":
+                    pg.ends = p.get("ends") or "CAP"
+                elif name == "ends_setback":
+                    pg.ends_setback = float(p.get("ends_setback") or 3.0 * p.get("radius", 0.1)) / max(p.get("radius", 0.1), 1e-9)
                 elif name == "continuity":
                     pg.continuity = str(int(p.get("continuity", 2)))
                 elif name == "ca_continuity":
@@ -529,6 +543,10 @@ def draw_steps(box, obj, only=None, bare=False):
                         continue
                     if name in ("variable", "end_radius") and two:
                         continue
+                    if name in ("ends", "ends_setback") and (
+                            not e["params"].get("ends") or pg.shape != "CIRCULAR" or pg.rail_type == "CHORD"
+                            or pg.variable or pg.class_a or (name == "ends_setback" and pg.ends != "SETBACK")):
+                        continue                  # (as the tool offers them)
                     if name == "same_distance":
                         inner.prop(pg, name, text="Two Distances", invert_checkbox=True)
                         continue
@@ -563,7 +581,7 @@ def draw_steps(box, obj, only=None, bare=False):
                         er.label(text=pg.bl_rna.properties[name].name)
                         er.prop(pg, name, expand=True)
                         continue
-                    if name in ("action", "continuity", "ca_continuity", "rail_type", "deform_kind", "extend_type"):
+                    if name in ("action", "ends", "continuity", "ca_continuity", "rail_type", "deform_kind", "extend_type"):
                         inner.row(align=True).prop(pg, name, expand=True)
                     else:
                         inner.prop(pg, name)

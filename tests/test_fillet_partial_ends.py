@@ -234,6 +234,48 @@ for mode in MODES:
     v2 = b.volume(1e-6)
     check(f"history, {mode.lower()}: replayed the same", err is None and b.is_manifold_solid()
           and abs(v2 - v1) <= 1e-9 * abs(v1), f"{err or ''} {v1:.9e} -> {v2:.9e}")
+
+# the Feature box: Ends and Set Back of the step just made (Set Back, 3 radii)
+from blender_nurbs import history_ui, steps
+
+
+def last():
+    return features.stack(o)[-1]["params"]
+
+
+def vol():
+    return store.get_brep(o).volume(1e-6)
+
+
+history_ui.sync_step(o, len(features.stack(o)) - 1)
+pg = o.nproto_step
+check("box: shows the step's Ends", pg.ends == "SETBACK" and abs(pg.ends_setback - 3.0) < 1e-5, (pg.ends, pg.ends_setback))
+v3 = vol()
+pg.ends_setback = 1.5
+v15 = vol()
+check("box: a shorter set back takes off more", pg.error == "" and v15 < v3 and abs(last()["ends_setback"] - 0.03) < 1e-7,
+      (pg.error, v3, v15, last()["ends_setback"]))
+pg.radius = 0.01
+check("box: Set Back stays in radii when the radius changes", pg.error == "" and abs(last()["ends_setback"] - 0.015) < 1e-7,
+      (pg.error, last()["ends_setback"]))
+pg.radius = 0.02
+pg.ends = "CAP"
+vc = vol()
+check("box: Cap takes off the most", pg.error == "" and last()["ends"] == "CAP" and vc < v15
+      and store.get_brep(o).is_manifold_solid(), (pg.error, vc, v15))
+name = lambda p: steps.LABEL["edge_fillet"](p)
+check("label: cap, but not on a chamfer", "cap" in name(last()) and "cap" not in name(dict(last(), shape="CHAMFER")), name(last()))
+
+# a step without Ends (a whole rim) does not get them from the box
+bpy.data.objects.remove(o)
+o = store.new_object_text(ctx, "Body", text)
+res = fillet(o, MID, 0.02, "CAP")
+check("whole rim: filleted, no Ends kept", res == {'FINISHED'} and not last().get("ends"), res)
+if res == {'FINISHED'}:
+    history_ui.sync_step(o, len(features.stack(o)) - 1)
+    o.nproto_step.radius = 0.015
+    check("whole rim: the box adds no Ends", o.nproto_step.error == "" and not last().get("ends")
+          and abs(last()["radius"] - 0.015) < 1e-7, (o.nproto_step.error, last().get("ends")))
 S.construction_history = False
 
 print("ALL OK" if ok else "SOME FAILED")
