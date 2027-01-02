@@ -15,12 +15,14 @@ def _retess(self, context):
     if _applying_preset[0]:
         return
     scene = self.id_data if isinstance(getattr(self, "id_data", None), bpy.types.Scene) else context.scene
-    for o in scene.objects:
-        if store.is_nurbs(o):
-            try:
-                store.retessellate(o, context)
-            except Exception as exc:
-                print("NURBS retessellate:", o.name, exc)
+    from . import meshdetail
+    meshdetail.changed([o for o in scene.objects if store.own_detail(o) is None], context)
+
+
+def _rezoom(self, context):
+    from . import meshdetail
+    if not bpy.app.background:
+        meshdetail.changed(None, context)
 
 
 # Quality presets: Fast / Medium / Fine set several tolerances at once; the
@@ -222,6 +224,13 @@ class NprotoSettings(bpy.types.PropertyGroup):
                     "their own mesh and quality")
 
 
+    zoom_detail: BoolProperty(
+        name="Detail by Zoom", default=True, update=_rezoom,
+        description="Bodies seen small get a coarser display mesh, one that fills the view a finer one, a moment "
+                    "after the view stands still. Saving and rendering use the full mesh. Off: every body always has "
+                    "the quality above")
+
+
 class NprotoView(bpy.types.PropertyGroup):
     """Display toggles. They live on the window manager, which is not part of
     undo: flipping them neither adds an undo step nor closes the last
@@ -377,7 +386,12 @@ class NprotoView(bpy.types.PropertyGroup):
         ("U", "U", "Each CV along its U hull line"),
         ("V", "V", "Each CV along its V hull line"),
         ("X", "X", "World X"), ("Y", "Y", "World Y"), ("Z", "Z", "World Z"),
-        ("FREE", "View", "In the view plane")])
+        ("FREE", "View", "In the view plane"),
+        ("REF", "Reference", "Along the picked hull line, edge or curve, or in the picked plane (R)")])
+    cv_ref_mode: EnumProperty(name="Reference", default="PARA", items=[
+        ("PARA", "Parallel", "Each CV moves parallel to the picked reference and keeps its distance from it"),
+        ("PROJ", "Project", "Each CV goes onto the picked reference first, then moves along it")],
+        description="How CVs move with a picked reference (R picks it in Nudge CVs, M switches this)")
     cv_guides: EnumProperty(name="Guides", default="G2", update=lambda s, c: _redraw_views(c), items=[
         ("OFF", "Off", "No continuity guides"),
         ("G0", "G0", "Where the edge CVs must sit to touch the neighbour"),
@@ -458,7 +472,8 @@ def draw_analyze(col, context):
     (sidebar and the viewport header's Analyze popover)."""
     v = context.window_manager.nproto_view
     col.operator("nproto.measure", icon='DRIVER_DISTANCE')
-    from . import measureinfo, measurepin
+    from . import annotate, measureinfo, measurepin
+    annotate.draw_panel(col, context)
     measureinfo.draw_panel(col, context)
     measurepin.draw_panel(col, context)
     col.separator(factor=0.5)
@@ -599,6 +614,8 @@ def header_analyze(self, context):
     self.layout.popover("VIEW3D_PT_nproto_analyze", text=" · ".join(on) if on else "", icon='MOD_WAVE')
     from . import measurepin
     measurepin.header(self.layout, context)             # the ruler: pinned measurements on / off
+    from . import sketchui
+    sketchui.header(self.layout, context)               # a constrained sketch: its freedoms still open
 
 
 class _SidePanel:
@@ -661,6 +678,9 @@ class VIEW3D_PT_nproto_active(_SidePanel, bpy.types.Panel):
         if obj is not None and obj.type == 'CURVE':
             from .curvetools import draw_curve_info
             draw_curve_info(lay, context, obj)
+            if obj.mode == 'EDIT':
+                from . import cvnudge
+                cvnudge.draw_panel(lay.box(), context, curve=True)
         if store.is_nurbs(obj):
             box = lay.box()
             brep = store.get_brep(obj)
@@ -833,6 +853,8 @@ class VIEW3D_PT_nproto_display(_SidePanel, bpy.types.Panel):
         col.prop(s, "angle_tolerance")
         col.prop(s, "edge_angle_tolerance")
         col.prop(s, "max_edge_rel")
+        from . import meshdetail
+        meshdetail.draw_panel(self.layout, context)
         draw_clip_warning(self.layout, context)
 
 

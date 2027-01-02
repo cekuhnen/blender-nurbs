@@ -5,7 +5,7 @@ CV Curve
   Through Points     -- the curve passes through every click.
   Either way the result is one clean uniform NURBS spline (Endpoint on, no
   Bezier knot stacks: curvature-continuous, any CV can be moved without
-  making a corner). Degree 1-5; C closes the curve (periodic).
+  making a corner). Degree 1-7 (1-5 before Blender 5.2); C closes the curve (periodic).
 Line
   Two clicks per line; each line is its own 2-CV curve (or, with Polyline,
   connected lines become one degree-1 curve). Once the start is placed, the
@@ -515,7 +515,8 @@ MODE_ITEMS = [("CV", "CVs", "Every click places a control point"),
               ("THROUGH", "Through Points", "The curve passes through every click")]
 # number-pad keys that type a value once a tool takes typing (Blender's Emulate
 # Numpad sends the top-row digits as these too); before that they change the view
-DEGREE_PAD = {f"NUMPAD_{i}": i for i in range(1, 6)}
+DEGREE_PAD = {f"NUMPAD_{i}": i for i in range(1, curvejoin.MAX_DEGREE + 1)}
+DEGREE_KEYS = ["ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN"][:curvejoin.MAX_DEGREE]
 NUMPAD_CHARS = {f"NUMPAD_{i}": str(i) for i in range(10)} | {
     "NUMPAD_PERIOD": ".", "NUMPAD_MINUS": "-", "NUMPAD_PLUS": "+", "NUMPAD_SLASH": "/", "NUMPAD_ASTERIX": "*"}
 GUIDE_PX = 6.0          # a smart guide snaps within this many pixels
@@ -524,7 +525,7 @@ WORK_EDGE_ON_DEG = 1.0  # a work plane seen this close to edge-on: the World's p
 GUIDE_LABEL = {"align": "Aligned", "tangent": "Tangent", "extend": "Extension", "perp": "Perpendicular",
                "parallel": "Parallel"}
 COL_GUIDE = (0.75, 0.75, 0.75, 0.9)
-POINT_KINDS = {"first", "end", "mid", "center", "cv", "vertex"}
+POINT_KINDS = {"first", "end", "mid", "center", "cv", "vertex", "int"}
 REFRESH_KEYS = {'MOUSEMOVE', 'LEFT_CTRL', 'RIGHT_CTRL', 'LEFT_SHIFT', 'RIGHT_SHIFT', 'LEFT_ALT', 'RIGHT_ALT'}
 PASS_KEYS = {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'TRACKPADPAN', 'TRACKPADZOOM', 'MOUSEROTATE',
              'NDOF_MOTION', 'NUMPAD_0', 'NUMPAD_1', 'NUMPAD_2', 'NUMPAD_3', 'NUMPAD_4', 'NUMPAD_5', 'NUMPAD_6',
@@ -900,9 +901,12 @@ class SketchMixin:
 
     # -- drawing plane ----------------------------------------------------
     def _work(self, context):
-        """The active work plane's frame (O, x, y, n), or None (the World)."""
-        from . import workplanes
-        return workplanes.active_frame(context.scene)
+        """The active work plane's frame (O, x, y, n), or None (the World). A
+        constrained sketch being worked on (active and selected) is the work
+        plane: the tools draw on its plane, along its axes."""
+        from . import sketchui, workplanes
+        sf = sketchui.active_frame(context)
+        return sf if sf is not None else workplanes.active_frame(context.scene)
 
     def _axes(self, context):
         """{X, Y, Z}: the directions the X / Y / Z keys lock to -- the active
@@ -1033,6 +1037,10 @@ class SketchMixin:
         reference, label): the reference (object, ref, END / NEAREST, face) is
         the edge or face a G1 / G2 end at this point follows (T cycles it)."""
         self._hover_cand = None
+        from . import sketchui
+        sf = sketchui.active_frame(context)
+        if sf is not None:                              # a constrained sketch's origin snaps
+            extra = list(extra) + [(np.asarray(sf[0], float), None, "end")]
         P, snap = self._pick(context, event, extra, prev)
         kind = snap[0] if snap is not None else None
         if kind in ("edge", "curve", "mid") and snap[2] is not None:
@@ -1717,7 +1725,8 @@ class NPROTO_OT_draw_curve(SketchMixin, bpy.types.Operator):
         rows += [("Snap", self.snap_hints()), ("Reference", self.reference_hints(self.edge_mode)),
                  ("Curve", [hints.cycle("M", ["CVs", "through points"],
                                         "CVs" if self.mode == "CV" else "through points"),
-                            hints.cycle("1-5", [str(d) for d in range(1, 6)], str(self.degree), "degree")]),
+                            hints.cycle(f"1-{curvejoin.MAX_DEGREE}", [str(d) for d in range(1, curvejoin.MAX_DEGREE + 1)],
+                                        str(self.degree), "degree")]),
                 ("Show", [hints.toggle("K", "curvature comb", self.comb_on(context)),
                           hints.toggle("V", "CVs", self.show_cvs)])]
         hints.show(context, "CV Curve", [f"{n} point(s)", self.lock_text().strip(" ·")], rows, MOUSE_SKETCH)
@@ -1833,7 +1842,7 @@ class NPROTO_OT_draw_curve(SketchMixin, bpy.types.Operator):
         context.area.tag_redraw()
 
     def numpad_keys(self, event):
-        # Emulate Numpad sends the top-row 1-5 as number-pad keys: here they set the degree
+        # Emulate Numpad sends the top-row digits as number-pad keys: here they set the degree
         return event.type in DEGREE_PAD and bpy.context.preferences.inputs.use_emulate_numpad
 
     # -- R: aim a Tangent to Surface end (turn it round the surface normal) --
@@ -2172,9 +2181,9 @@ class NPROTO_OT_draw_curve(SketchMixin, bpy.types.Operator):
             self.mode = "THROUGH" if self.mode == "CV" else "CV"
             self._preview(context, hover())
             self._status(context)
-        elif event.value == 'PRESS' and (event.type in {'ONE', 'TWO', 'THREE', 'FOUR', 'FIVE'}
+        elif event.value == 'PRESS' and (event.type in DEGREE_KEYS
                                          or self.numpad_keys(event)):
-            self.degree = str(DEGREE_PAD.get(event.type) or ['ONE', 'TWO', 'THREE', 'FOUR', 'FIVE'].index(event.type) + 1)
+            self.degree = str(DEGREE_PAD.get(event.type) or DEGREE_KEYS.index(event.type) + 1)
             self._preview(context, hover())
             self._status(context)
         elif event.value == 'PRESS' and event.type == 'K':
@@ -2244,6 +2253,13 @@ class NPROTO_OT_draw_curve(SketchMixin, bpy.types.Operator):
         obj = add_curve(context, "NURBS Curve", [sp], edit)
         if edit is None:
             mark_sketch_normal(obj, d.get("normal"))
+            from . import sketchui
+            host = sketchui.current(context)
+            srcs_ = [d.get(k) for k, e in (("start", "0"), ("end", "1")) if e in specs]
+            if host is not None and all(s_ and s_[0] == host.name for s_ in srcs_) \
+                    and sketchui.take_object(context, self, obj):
+                # into the constrained sketch being worked on: its G1 / G2 ends are kept as relations there
+                return {'FINISHED'}
             _select_new(context, [obj])
         info = f"Curve: degree {sp['order'] - 1}, {len(sp['points'])} CVs" + (", closed" if sp["cyclic"] else "")
         lines = [info]
@@ -2327,6 +2343,7 @@ class NPROTO_OT_draw_line(SketchMixin, bpy.types.Operator):
             bpy.ops.object.mode_set(mode='OBJECT')
         self._edit = _edit_target(context)
         self._lines, self._start, self._lock = [], None, None
+        self._locks = []                # per drawn segment: the lock it was drawn with
         self._arcs, self._arc_mode = [], False      # per segment: its arc's middle, or None (a line)
         self._start_refs = None
         self._seg_start = None          # where the line starts while the start slides (Tangent to both, ...)
@@ -2773,6 +2790,8 @@ class NPROTO_OT_draw_line(SketchMixin, bpy.types.Operator):
         mid = tangent_arc(arc[0], arc[1], P) if arc is not None else None
         self._arc_list().append(mid)
         self._lines.append((np.asarray(a, float), P))
+        self._locks = getattr(self, "_locks", None) or []
+        self._locks.append(getattr(self, "_lock", None) or "")      # A: parallel / square to a line (kept in a sketch)
         self._seg_start = None
         # typed lines, and every line with Polyline on, chain on from their end
         self._start = next_start(self._lines, P, chain)
@@ -2827,6 +2846,7 @@ class NPROTO_OT_draw_line(SketchMixin, bpy.types.Operator):
             elif self._start is not None and self._lines and np.linalg.norm(self._start - self._lines[-1][1]) <= 1e-9:
                 self._arc_list().pop()
                 self._start = np.asarray(self._lines.pop()[0], float)    # chaining: step back one segment
+                del (getattr(self, "_locks", None) or [])[len(self._lines):]
                 self._lock = None
             elif self._start is not None:
                 self._start = None
@@ -2835,6 +2855,7 @@ class NPROTO_OT_draw_line(SketchMixin, bpy.types.Operator):
             elif self._lines:
                 self._arc_list().pop()
                 self._lines.pop()
+                del (getattr(self, "_locks", None) or [])[len(self._lines):]
             self._preview(context, self._target(context, event))
         elif event.value == 'PRESS' and event.type in {'X', 'Y', 'Z'} and not self._buf:
             self.axis_key(event)
@@ -2895,6 +2916,7 @@ class NPROTO_OT_draw_line(SketchMixin, bpy.types.Operator):
                 return {'CANCELLED'}
             self.data = json.dumps({"lines": [[list(map(float, a)), list(map(float, b))] for a, b in self._lines],
                                     "arcs": [None if m is None else list(map(float, m)) for m in self._arc_list()],
+                                    "locks": list(getattr(self, "_locks", []))[:len(self._lines)],
                                     "edit": self._edit.name if self._edit else "",
                                     "normal": _plane_normal(self)})
             return self.execute(context)
@@ -2916,6 +2938,10 @@ class NPROTO_OT_draw_line(SketchMixin, bpy.types.Operator):
         arcs = (d.get("arcs") or []) + [None] * len(lines)
         segs = [(np.array(a, float), np.array(b, float), None if m is None else np.array(m, float))
                 for (a, b), m in zip(lines, arcs)]
+        if edit is None:
+            from . import sketchui
+            if sketchui.take_lines(context, self, segs, d.get("locks") or ()):
+                return {'FINISHED'}                 # drawn into the constrained sketch, its snaps kept as relations
         groups = chain_segments(segs) if self.polyline else [[sg] for sg in segs]
         made = []
         for g in groups:

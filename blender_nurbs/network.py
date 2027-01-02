@@ -87,18 +87,19 @@ def _order_and_orient(us, vs, tol):
 
 def crossings(us, vs, tol):
     """a[k][j]: parameter on u-curve k where it crosses v-curve j; b[j][k] the
-    same on v-curve j. Raises on a gap above tol."""
+    same on v-curve j; d[k][j]: how far they miss each other there. Raises on
+    a gap above tol."""
     a = np.zeros((len(us), len(vs)))
     b = np.zeros((len(vs), len(us)))
-    worst = 0.0
+    gaps = np.zeros((len(us), len(vs)))
     for k, su in enumerate(us):
         for j, sv in enumerate(vs):
             ta, tb, d = _contact(su, sv)
             if d > tol:
                 raise RuntimeError(f"{_name(su)} and {_name(sv)} miss each other by {d:.3g}")
             a[k, j], b[j, k] = ta, tb
-            worst = max(worst, d)
-    return a, b, worst
+            gaps[k, j] = d
+    return a, b, gaps
 
 
 def _ends_on(sd, first, last, tol, what):
@@ -120,7 +121,13 @@ def build(inputs, p):
         _ends_on(sd, vs[0], vs[-1], tol, "curves across")
     for sd in vs:
         _ends_on(sd, us[0], us[-1], tol, "curves along")
-    a, b, worst = crossings(us, vs, tol)
+    a, b, gaps = crossings(us, vs, tol)
+    # the gap no net can do much better than: the outer curves are met first, so where an inner curve misses
+    # one the whole gap stays; two curves of the same rank share theirs (1.5x that, as _pick_lightest allows)
+    rank = np.zeros(gaps.shape, int)
+    rank[[0, -1]] += 1
+    rank[:, [0, -1]] += 1
+    least = float(np.where(rank == 1, gaps, 0.75 * gaps).max())
     a[:, 0], a[:, -1] = 0.0, 1.0          # (the ends lie on the outer curves)
     b[:, 0], b[:, -1] = 0.0, 1.0
     # common parameters: u_j where v-curve j crosses the u-curves, v_k likewise
@@ -149,13 +156,13 @@ def build(inputs, p):
     square.EXTRA_G0[:] = extra
     try:
         surf, info = _solve(sides, ks, weights, int(p.get("nw_degree", 0) or 0), int(p.get("nw_spans_u", 0)),
-                            int(p.get("nw_spans_v", 0)), inner_u, inner_v)
+                            int(p.get("nw_spans_v", 0)), inner_u, inner_v, least)
         info["curve_gap"] = _curve_gap(surf, extra)       # (in the solve's own parameters: before turning it)
         surf = square._orient_like_neighbours(surf, sides)
     finally:
         square.EXTRA_G0[:] = []
     info["curves"] = (len(us), len(vs))
-    info["crossing_gap"] = worst
+    info["crossing_gap"] = float(gaps.max())
     info["edge_sides"] = {n: bool(sd.has_surface and not sd.free) for n, sd in zip(names, sides)}
     info["corner_notes"] = list(square.LAST_NOTES)
     LAST_INFO.clear()
@@ -200,10 +207,12 @@ def _matched_layout(sides, ks, inner_u, inner_v):
     return out
 
 
-def _solve(sides, ks, weights, degree, spans_u, spans_v, inner_u, inner_v):
+def _solve(sides, ks, weights, degree, spans_u, spans_v, inner_u, inner_v, least=0.0):
     """Square's net with the inner curves as position conditions: the
     lightest layout whose gaps (sides and inner curves), angles and curvature
-    stay within tolerance."""
+    stay within tolerance. least: the gap the curves' own misses at their
+    crossings leave whatever the layout. Where that is above the tolerance the
+    first net down to it is taken, instead of solving every heavier one."""
     _, ext = square._k()
     conflicts = square.corner_fades(sides, ks)
     square.LAST_NOTES[:] = square.corner_notes(sides, conflicts)
@@ -223,6 +232,14 @@ def _solve(sides, ks, weights, degree, spans_u, spans_v, inner_u, inner_v):
         sc = max(q_["gap"] / (gap_rel * q_["size"]), q_["angle"] / 0.1, q_["curv"] / 0.10)
         return sc + 100.0 * q_["folds"] if q_.get("folds") else sc
 
+    def good(sc, q_):
+        if sc <= 1.0:
+            return True
+        if q_.get("folds") or max(q_["angle"] / 0.1, q_["curv"] / 0.10) > 1.0 or q_["gap"] > least:
+            return False
+        q_["tolerance_reached"] = False
+        return True
+
     tol = gap_rel * size
     cands = []
     lay = None if (degree or spans_u or spans_v) else _matched_layout(sides, ks, inner_u, inner_v)
@@ -234,7 +251,7 @@ def _solve(sides, ks, weights, degree, spans_u, spans_v, inner_u, inner_v):
             info.update(square.measure(surf, sides, ks))
             info["matched"] = True
             sc = score_of(info)
-            if sc <= 1.0:
+            if good(sc, info):
                 return surf, info
             cands.append((sc, surf, info))
         except RuntimeError:
@@ -263,7 +280,7 @@ def _solve(sides, ks, weights, degree, spans_u, spans_v, inner_u, inner_v):
             info.update(square.measure(surf, sides, ks))
             sc = score_of(info)
             cands.append((sc, surf, info))
-            if sc <= 1.0:
+            if good(sc, info):
                 break
     if not cands:
         raise RuntimeError("too few CVs for the chosen continuity")

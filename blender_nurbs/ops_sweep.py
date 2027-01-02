@@ -1450,9 +1450,18 @@ class NPROTO_OT_intersect(bpy.types.Operator):
 # Rebuild Surface, Continuity Check
 # --------------------------------------------------------------------------
 
+EXTEND_NEW_OUT = "New Object makes the added part: it needs a distance above 0"
+
+
+def _extend_types():
+    from .extend import TYPE_ITEMS
+    return TYPE_ITEMS
+
+
 class NPROTO_OT_extend(ValueDrag, AskValue, PickMixin, bpy.types.Operator):
     """Extend (or with a negative distance shrink) a surface at one boundary edge,
-    continuing its own shape exactly (Alias "Natural" extend). Pick the edge,
+    continuing its own shape exactly (Natural) or straight on (Linear, G1), in
+    place or as a new object of its own. Pick the edge,
     then drag the arrow on it (back into the surface: shrink), type a value,
     click away or Enter to make it. A trimmed surface extends at the edges
     that still lie on its own boundary; its trim edges cannot be extended"""
@@ -1468,6 +1477,10 @@ class NPROTO_OT_extend(ValueDrag, AskValue, PickMixin, bpy.types.Operator):
     inputs: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     distance: FloatProperty(name="Distance", default=0.5, soft_min=-10.0, soft_max=10.0, unit='LENGTH',
                             description="How far the edge moves along the surface (negative: shrink)")
+    extend_type: EnumProperty(name="Type", default="NATURAL", items=_extend_types())
+    new_object: BoolProperty(name="New Object", default=False,
+                             description="Leave the surface as it is and make only the extension, as a surface of "
+                                         "its own that follows it")
 
     # -- picking: the edges it can take, and why the others are refused ------
     def pick_candidates(self, context):
@@ -1593,13 +1606,13 @@ class NPROTO_OT_extend(ValueDrag, AskValue, PickMixin, bpy.types.Operator):
         """(rows of world points from the old edge to the new one, the new edge
         surface's arrow path): the band the extension adds (or, shrinking, cuts)."""
         from .kernel import trimext
-        key = round(float(self.distance), 12)
+        key = (round(float(self.distance), 12), self.extend_type)
         if self._xcache is not None and self._xcache[0] == key:
             return self._xcache[1]
         dist = float(self.distance) / self._scale
         edge = self._xedge
         across_u = edge in ("U0", "U1")
-        new = trimext.extended_surface(self._xs, edge, dist)      # same parameters as the old part
+        new = trimext.extended_surface(self._xs, edge, dist, self.extend_type)      # same parameters as the old part
         c_old, c_new = trimext._boundary_value(self._xs, edge), trimext._boundary_value(new, edge)
         big = new if dist >= 0 else self._xs           # the surface the band lies on
         a, b = (c_old, c_new) if dist >= 0 else (c_new, c_old)    # inner end first, out to big's edge
@@ -1644,10 +1657,32 @@ class NPROTO_OT_extend(ValueDrag, AskValue, PickMixin, bpy.types.Operator):
         return {"lines": lines + [new_edge], "tris": tris}
 
     def drag_check(self):
+        if self.new_object and self.distance < -1e-12:
+            return EXTEND_NEW_OUT
         return "" if abs(self.distance) > 1e-12 else "Distance 0: drag the arrow out, or type a value"
 
+    def drag_key(self, context, event, ch):
+        if ch == "t":
+            self.extend_type = "LINEAR" if self.extend_type == "NATURAL" else "NATURAL"
+        elif ch == "n":
+            self.new_object = not self.new_object
+        else:
+            return False
+        return True
+
     def drag_rows(self):
-        return [("Shrink", [hints.note("drag the arrow back into the surface, or type a negative value")])]
+        rows = [("Type", [hints.cycle("T", ["natural", "linear"], self.extend_type.lower())]),
+                ("Result", [hints.toggle("N", "new object", self.new_object)])]
+        if not self.new_object:
+            rows.append(("Shrink", [hints.note("drag the arrow back into the surface, or type a negative value")]))
+        return rows
+
+    def draw(self, context):
+        lay = self.layout
+        lay.use_property_split = True
+        lay.row().prop(self, "extend_type", expand=True)
+        lay.prop(self, "distance")
+        lay.prop(self, "new_object")
 
     def execute(self, context):
         from . import extend
@@ -1662,8 +1697,20 @@ class NPROTO_OT_extend(ValueDrag, AskValue, PickMixin, bpy.types.Operator):
             self.report({'WARNING'}, why or extend.TRIM_EDGE)
             return {'CANCELLED'}
         edge, at, _, trimmed = r
+        if self.new_object:
+            if self.distance <= 1e-12:
+                self.report({'WARNING'}, EXTEND_NEW_OUT)
+                return {'CANCELLED'}
+            try:
+                new = _make_result(context, obj.name + "_extension", "extension", [(obj, ref)],
+                                   {"distance": float(self.distance), "extend_type": self.extend_type})
+            except Exception as exc:
+                self.report({'ERROR'}, f"Extend failed: {exc}")
+                return {'CANCELLED'}
+            _select_only(context, [new])
+            return {'FINISHED'}
         scale = sum(geom.world_matrix(obj).to_scale()) / 3.0 or 1.0
-        p = {"edge": edge, "distance": float(self.distance) / scale}
+        p = {"edge": edge, "distance": float(self.distance) / scale, "extend_type": self.extend_type}
         if at is not None:
             p["at"] = float(at)
         try:
@@ -1671,8 +1718,8 @@ class NPROTO_OT_extend(ValueDrag, AskValue, PickMixin, bpy.types.Operator):
                 features.push_step(obj, "extend_surface", [], p)
                 features.rebuild(obj, context, force=True)
             else:
-                store.set_geometry_text(obj, extend.extend_surface_text(obj[store.PROP_BREP], edge, p["distance"], at),
-                                        context, keep_untrimmed=False)
+                store.set_geometry_text(obj, extend.extend_surface_text(obj[store.PROP_BREP], edge, p["distance"], at,
+                                                                        self.extend_type), context, keep_untrimmed=False)
                 obj[store.PROP_NATURAL] = 1 if extend.result_natural(obj) else 0
         except Exception as exc:
             if features.history_enabled(context):
@@ -2060,8 +2107,20 @@ class NPROTO_OT_merge_patches(bpy.types.Operator):
                     src.hide_set(False)
 
 
+REBUILD_CONT = [("FREE", "Free", "The edges may move with the fit"),
+                ("G0", "G0", "Keep the edges where they are"),
+                ("G1", "G1", "Keep the edges and the tangent planes across them"),
+                ("G2", "G2", "Keep the edges, the tangent planes and the curvature across them")]
+
+
+def _rebuild_set_all(self, context):
+    for s_, _ in MERGE_SIDE_NAMES:
+        setattr(self, f"rebuild_cont_{s_}", self.rebuild_edges)
+
+
 class NPROTO_OT_rebuild_surface(bpy.types.Operator):
-    """Refit untrimmed surfaces with a chosen degree and number of spans (uniform knots)"""
+    """Refit untrimmed surfaces with a chosen degree and number of spans (uniform
+    knots). Edges: keep them, and how they run into their neighbours (G0 / G1 / G2)"""
     bl_idname = "nproto.rebuild_surface"
     bl_label = "Rebuild Surface"
     bl_options = {'REGISTER', 'UNDO'}
@@ -2070,6 +2129,18 @@ class NPROTO_OT_rebuild_surface(bpy.types.Operator):
     degree_v: IntProperty(name="Degree V", default=3, min=1, max=7)
     spans_u: IntProperty(name="Spans U", default=4, min=1, max=64)
     spans_v: IntProperty(name="Spans V", default=4, min=1, max=64)
+    smoothing: FloatProperty(name="Smoothing", default=0.3, min=0.0, max=1.0, subtype='FACTOR',
+                             description="Fairing of the CV net. With too few spans for the shape, a plain fit "
+                                         "throws CVs far off the surface; smoothing keeps them calm at the cost "
+                                         "of a larger deviation (shown below). 0: plain least squares")
+    rebuild_edges: EnumProperty(name="Edges", items=REBUILD_CONT, default="FREE", update=_rebuild_set_all,
+                                description="What the four edges keep from the original surface: keeping its "
+                                            "tangents and curvature keeps the continuity it had with neighbours")
+    rebuild_cont_u0: EnumProperty(name="U start", items=REBUILD_CONT, default="FREE")
+    rebuild_cont_u1: EnumProperty(name="U end", items=REBUILD_CONT, default="FREE")
+    rebuild_cont_v0: EnumProperty(name="V start", items=REBUILD_CONT, default="FREE")
+    rebuild_cont_v1: EnumProperty(name="V end", items=REBUILD_CONT, default="FREE")
+    rebuild_per_side: BoolProperty(name="Each Side", default=False, description="Set what each edge keeps")
 
     def draw(self, context):
         lay = self.layout
@@ -2079,8 +2150,19 @@ class NPROTO_OT_rebuild_surface(bpy.types.Operator):
         col = lay.column(align=True)
         col.prop(self, "spans_u")
         col.prop(self, "spans_v")
+        lay.prop(self, "smoothing", slider=True)
+        row = lay.row(align=True)
+        row.prop(self, "rebuild_edges", expand=True)
+        row.prop(self, "rebuild_per_side", text="", icon='MOD_EDGESPLIT')
+        if self.rebuild_per_side:
+            sub = lay.column(align=True)
+            for s_, name in MERGE_SIDE_NAMES:
+                r_ = sub.row(align=True)
+                r_.label(text=name)
+                r_.prop(self, f"rebuild_cont_{s_}", expand=True)
         lay.label(text=f"Result: {self.degree_u + self.spans_u} x {self.degree_v + self.spans_v} CVs "
                        f"({self.spans_u} x {self.spans_v} spans)", icon='MESH_GRID')
+        sweeps.draw_rebuild_deviation(lay, context, [o for o in context.selected_objects if store.is_nurbs(o)])
         lay.label(text="Viewport: amber = span isoparms, purple = CV hull", icon='HIDE_OFF')
 
     def execute(self, context):
@@ -2091,16 +2173,25 @@ class NPROTO_OT_rebuild_surface(bpy.types.Operator):
             if not store.is_natural(o) or store.get_brep(o).face_count() != 1:
                 self.report({'WARNING'}, f"{o.name}: only untrimmed single surfaces can be rebuilt")
                 continue
-            p = {"degree_u": self.degree_u, "degree_v": self.degree_v, "spans_u": self.spans_u, "spans_v": self.spans_v}
+            p = {"degree_u": self.degree_u, "degree_v": self.degree_v, "spans_u": self.spans_u, "spans_v": self.spans_v,
+                 "smoothing": self.smoothing}
+            cont = {s_: getattr(self, f"rebuild_cont_{s_}") if self.rebuild_per_side else self.rebuild_edges
+                    for s_, _ in MERGE_SIDE_NAMES}
+            if set(cont.values()) != {"FREE"}:
+                p.update({f"rebuild_cont_{s_}": v for s_, v in cont.items()})
+            sweeps.REBUILD_INFO.pop(o.name, None)
             try:
                 if features.history_enabled(context):
                     features.push_step(o, "rebuild_surface", [], p)
                     features.rebuild(o, context, force=True)
                     o[store.PROP_NATURAL] = 1
                 else:
+                    info = {}
                     store.set_geometry_text(o, sweeps.rebuild_surface_text(o[store.PROP_BREP], self.degree_u,
-                                                                           self.degree_v, self.spans_u, self.spans_v),
+                                                                           self.degree_v, self.spans_u, self.spans_v,
+                                                                           self.smoothing, info, cont),
                                             context, keep_untrimmed=False)
+                    sweeps.REBUILD_INFO[o.name] = info
                     o[store.PROP_NATURAL] = 1
                 done += 1
             except Exception as exc:

@@ -1638,6 +1638,8 @@ def solve(name, V, F, sharp, angle_tol, g2, curv_tol, degree, keep_corners, fast
                                   semi=semi, semi_mode=semi_mode)
     state = (st.get("solver") or {}).pop("state", None)
     if state is not None:
+        for _, other in _LAST.values():
+            other.pop("factor", None)                             # (large: kept for the cage being worked on only)
         _LAST[(name, g2)] = (sig, state)
     patches = [{"net": [list(map(float, c)) for c in net.reshape(-1, 3)], "ku": list(map(float, ku)),
                 "kv": list(map(float, kv)), "degree": int(np.count_nonzero(ku == ku[0])) - 1}

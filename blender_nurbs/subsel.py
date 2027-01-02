@@ -121,7 +121,7 @@ def _locate(obj, kind, i, anchor, size):
     k = int(np.argmin(ds))
     # only the same face / edge, found again after a renumbering (its point on
     # it, up to the tessellation); never a neighbour that took its place
-    return k if ds[k] < max(2e-3, 4.0 * store.tess_settings()[0]) * size else None
+    return k if ds[k] < max(2e-3, 4.0 * store.tess_settings()[0] * store.chord_scale(obj)) * size else None
 
 
 KINDS = ("FACE", "EDGE")
@@ -563,9 +563,8 @@ def face_tris(obj, i):
         ext.delete_faces(b, others)
     chord, angle = store.tess_settings()
     size = _size(obj)
-    pb, _ = b.tessellate(chord_height_tolerance=chord * size, curve_angle_tolerance_deg=angle,
-                         surface_angle_tolerance_deg=angle, allow_partial=True, return_failures=True)
-    a = pb.to_numpy_arrays()
+    a, _ = store.mesh_arrays(sm, b, chord_height_tolerance=chord * size, curve_angle_tolerance_deg=angle,
+                             surface_angle_tolerance_deg=angle, allow_partial=True, return_failures=True)
     pts = np.asarray(a["points"], float)
     f = np.asarray(a["faces"])
     tris = []
@@ -1055,7 +1054,8 @@ def _tree_pick_watch(scene, depsgraph=None):
 
 def _mesh_tris(ob):
     """The body's own display mesh (already tessellated): local points, triangles."""
-    rev = ob.get(store.PROP_REV, 0)
+    # (the same B-rep can get a finer or coarser mesh: meshdetail)
+    rev = ob.get(store.PROP_REV, 0), len(ob.data.vertices), len(ob.data.polygons)
     hit = _mtris.get(ob.session_uid)
     if hit and hit[0] == rev:
         return hit[1], hit[2]

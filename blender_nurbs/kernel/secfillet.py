@@ -31,6 +31,7 @@ by more than the tolerance there.
 
 Pure numpy + the kernel module (no bpy): imported by worker.py."""
 
+import bisect
 import math
 
 import numpy as np
@@ -46,26 +47,28 @@ ANGLE_TOL = math.radians(0.02)       # surface normal vs a surface's along a rai
 
 def _basis(U, p, t):
     """All degree-p B-spline basis values at t on knot vector U (len(U) - p - 1)."""
-    U = np.asarray(U, float)
+    U = [float(x) for x in U]
     m = len(U) - 1
-    N = np.zeros(m)
     if t >= U[-1]:
         k = max(i for i in range(m) if U[i] < U[i + 1])
     else:
-        k = int(np.searchsorted(U, t, side="right") - 1)
-    N[k] = 1.0
+        k = bisect.bisect_right(U, t) - 1
+    N = {k: 1.0}                                  # (only those of the spans round t are not zero)
     for d in range(1, p + 1):
-        M = np.zeros(m - d)
-        for i in range(m - d):
-            a = 0.0
-            if N[i] and U[i + d] > U[i]:
-                a = (t - U[i]) / (U[i + d] - U[i]) * N[i]
-            b = 0.0
-            if N[i + 1] and U[i + d + 1] > U[i + 1]:
-                b = (U[i + d + 1] - t) / (U[i + d + 1] - U[i + 1]) * N[i + 1]
+        M = {}
+        for i in range(max(k - d, 0), min(k, m - d - 1) + 1):
+            a = b = 0.0
+            n0, n1 = N.get(i, 0.0), N.get(i + 1, 0.0)
+            if n0 and U[i + d] > U[i]:
+                a = (t - U[i]) / (U[i + d] - U[i]) * n0
+            if n1 and U[i + d + 1] > U[i + 1]:
+                b = (U[i + d + 1] - t) / (U[i + d + 1] - U[i + 1]) * n1
             M[i] = a + b
         N = M
-    return N
+    out = np.zeros(m - p)
+    for i, x in N.items():
+        out[i] = x
+    return out
 
 
 def _basis_ders(U, p, t, nd):
@@ -424,25 +427,35 @@ class Solver:
         e1, e2 = _plane(T)
         C = P0 + ((C - P0) @ e1) * e1 + ((C - P0) @ e2) * e2
         fa = fb = None
-        for _ in range(60):
+        for _pass in range(4):
+            for _ in range(60):
+                pa, na, wa = self.A.foot(C, fa)
+                pb, nb, wb = self.B.foot(C, fb)
+                fa, fb = wa[0], wb[0]
+                F = np.array([na @ (C - pa) - ra, nb @ (C - pb) - rb])
+                J = np.array([[na @ e1, na @ e2], [nb @ e1, nb @ e2]])
+                try:
+                    dx = np.linalg.solve(J, -F)
+                except np.linalg.LinAlgError:
+                    raise RuntimeError("the surfaces are tangent here: no ball fits between them")
+                lim = 0.5 * max(ra, rb)                     # damped: never jump past the ball's size
+                nd = float(np.linalg.norm(dx))
+                if nd > lim:
+                    dx *= lim / nd
+                C = C + dx[0] * e1 + dx[1] * e2
+                if nd < 1e-12 * self.scale:
+                    break
             pa, na, wa = self.A.foot(C, fa)
             pb, nb, wb = self.B.foot(C, fb)
-            fa, fb = wa[0], wb[0]
-            F = np.array([na @ (C - pa) - ra, nb @ (C - pb) - rb])
-            J = np.array([[na @ e1, na @ e2], [nb @ e1, nb @ e2]])
-            try:
-                dx = np.linalg.solve(J, -F)
-            except np.linalg.LinAlgError:
-                raise RuntimeError("the surfaces are tangent here: no ball fits between them")
-            lim = 0.5 * max(ra, rb)                     # damped: never jump past the ball's size
-            nd = float(np.linalg.norm(dx))
-            if nd > lim:
-                dx *= lim / nd
-            C = C + dx[0] * e1 + dx[1] * e2
-            if nd < 1e-12 * self.scale:
+            # several faces (a side running on across tangent seams): the face
+            # first picked can be the wrong one once the ball has moved -- its
+            # surface carried on past the seam then gives the foot. Again on
+            # the face each foot now lies on, until neither changes
+            ga = self.A.face_of(pa) if len(self.A.faces) > 1 else fa
+            gb = self.B.face_of(pb) if len(self.B.faces) > 1 else fb
+            if ga == fa and gb == fb:
                 break
-        pa, na, wa = self.A.foot(C, fa)
-        pb, nb, wb = self.B.foot(C, fb)
+            fa, fb = ga, gb
         tol_a, tol_b = 1e-6 * max(ra, 1e-9) + 1e-9 * self.scale, 1e-6 * max(rb, 1e-9) + 1e-9 * self.scale
         # the whole offset, not only its normal part: a foot clamped to a
         # surface's edge (the ball past where the surface ends) is no contact
@@ -848,7 +861,7 @@ def build(sm, brep_a, brep_b, side_a, side_b, ra, rb, chord=None, shape="CIRCULA
         info["setback"] = ((min(sa_), max(sa_)), (min(sb_), max(sb_)))
     if soft:
         import softfillet
-        pk = [softfillet.peak_radius(np.asarray(r)[:, :3] / np.asarray(r)[:, 3:]) for _, r in rows]
+        pk = softfillet.peak_radii([np.asarray(r)[:, :3] / np.asarray(r)[:, 3:] for _, r in rows])
         info["min_radius"] = (float(min(pk)), float(np.mean(pk)), float(max(pk)))
         info["smoothing"] = soft[1]
     if len(crossings) > 1:

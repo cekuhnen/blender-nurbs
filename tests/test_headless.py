@@ -378,7 +378,7 @@ _ex_s.scale = (1.5, 1.5, 1.5); ctx.view_layer.update()
 _ex_dev = []
 for _edge in ("U0", "U1", "V0", "V1"):
     for _d in (0.4, -0.3):
-        _x = _plain(_OpEx, inputs=json.dumps([[_ex_s.name, _edge]]), distance=_d)
+        _x = _plain(_OpEx, extend_type="NATURAL", new_object=False, inputs=json.dumps([[_ex_s.name, _edge]]), distance=_d)
         _ok = _x.drag_setup(ctx, None)
         _rows, _path = _x._strip()
         _h = _x.drag_handles()[0]
@@ -1495,6 +1495,7 @@ check("blend curve G3: degree 7; curvature, its rate and the torsion match at bo
 def settle():
     for _ in range(4):
         ctx.view_layer.update(); history._process()
+    history.settle_now()                # (what is built on rebuilt results waits for the settle timer)
 def A7(o): return store.get_brep(o).area(1e-7)
 def hole_center(o):
     b = store.get_brep(o)
@@ -1916,7 +1917,7 @@ check("extend trimmed: the trim edge is refused (why), the boundary piece taken"
       _ext.refusal(etr, f"E{_arc[0]}") == _ext.TRIM_EDGE and _ext.refusal(etr, _up) == ""
       and _ext.resolve(etr, _up)[0] == _xe, f"{_ext.refusal(etr, f'E{_arc[0]}')!r} {_ext.resolve(etr, _up)}")
 # the preview band spans only the picked piece (y 1..2) and lies on the result
-_x = _plain(_OpEx, inputs=json.dumps([[etr.name, _up]]), distance=1.0)
+_x = _plain(_OpEx, extend_type="NATURAL", new_object=False, inputs=json.dumps([[etr.name, _up]]), distance=1.0)
 _ok = _x.drag_setup(ctx, None)
 _rows, _path = _x._strip()
 _R = np.vstack(_rows)
@@ -3180,7 +3181,7 @@ low = max(arcs, key=lambda o: _len(o))
 def _wsp(o): return _cj.transform_spans(_cj.spline_spans(o.data.splines[0]), geom.world_matrix(o))
 ends0 = _cj._ends(_wsp(low)); tan0 = _cv.end_tangents(_wsp(low))
 bpy.ops.object.select_all(action='DESELECT'); low.select_set(True); ctx.view_layer.objects.active = low
-r = bpy.ops.nproto.rebuild_curve(rc_degree="3", rc_cvs=0, tolerance=1e-4)
+r = bpy.ops.nproto.rebuild_curve(rc_mode="TOLERANCE", rc_degree="3", tolerance=1e-4)
 sp = low.data.splines[0]
 pts = _ct.sample_spans(_wsp(low), 40)[0]
 dev = float(np.abs(np.linalg.norm(pts[:, :2], axis=1) - 1).max())
@@ -3194,11 +3195,76 @@ check("rebuild curve: ends and end tangents kept",
 r = bpy.ops.nproto.rebuild_curve(rc_degree="5", rc_cvs=12)
 check("rebuild curve: fixed degree / CV count", len(low.data.splines[0].points) == 12 and low.data.splines[0].order_u == 6)
 bpy.ops.curve.primitive_nurbs_circle_add(radius=1.0, location=(4, 0, 0)); FC = ctx.active_object
-r = bpy.ops.nproto.rebuild_curve(rc_degree="3", rc_cvs=0, tolerance=1e-4)
+r = bpy.ops.nproto.rebuild_curve(rc_mode="TOLERANCE", rc_degree="3", tolerance=1e-4)
 pts = _ct.sample_spans(_wsp(FC), 40)[0] - np.array([4, 0, 0])
 dev = float(np.abs(np.linalg.norm(pts[:, :2], axis=1) - 1).max())
 check("rebuild curve: closed circle -> periodic cubic", FC.data.splines[0].use_cyclic_u and dev <= 1.2e-4,
       f"{len(FC.data.splines[0].points)} CVs dev {dev:.1e}")
+# Point Count (default) keeps the CV count; a degree 4 span rebuilt as degree 5 is exact (the fit starts from
+# the curve's own parameters); By Tolerance no longer piles on CVs (deviation measured on the exact curve)
+from blender_nurbs import draw as _drw
+_q4 = [(-4.0, -1.0, 0.0), (-4.5, 2.8, 0.0), (0.6, 3.4, 0.0), (0.6, 0.4, 0.0), (4.5, 1.0, 0.0)]
+def _deg4():
+    cu = bpy.data.curves.new("RQ4", 'CURVE'); cu.dimensions = '3D'
+    sp = cu.splines.new('NURBS'); sp.points.add(4)
+    for p_, c_ in zip(sp.points, _q4):
+        p_.co = (*c_, 1.0)
+    sp.order_u, sp.use_endpoint_u = 5, True
+    o = bpy.data.objects.new("RQ4", cu); ctx.collection.objects.link(o)
+    bpy.ops.object.select_all(action='DESELECT'); o.select_set(True); ctx.view_layer.objects.active = o
+    return o
+def _devq(o, ref):
+    return float(_cv._seg_dist(_ct.sample_spans(_wsp(o), 200)[0], ref).max())
+Q4 = _deg4(); _ref = _ct.sample_spans(_wsp(Q4), 4000)[0]
+r = bpy.ops.nproto.rebuild_curve(rc_degree="3", show_comb=True)
+_n3, _d3 = len(Q4.data.splines[0].points), _devq(Q4, _ref)
+_comb = ("nproto.rebuild_curve" in _drw._CURVE_PREVIEW_OPS     # background runs keep no F9 operator history
+         and "show_comb" in bpy.ops.nproto.rebuild_curve.get_rna_type().properties)
+bpy.data.objects.remove(Q4); Q4 = _deg4()
+r2 = bpy.ops.nproto.rebuild_curve(rc_degree="5")
+_n5, _d5 = len(Q4.data.splines[0].points), _devq(Q4, _ref)
+bpy.data.objects.remove(Q4); Q4 = _deg4()
+r3 = bpy.ops.nproto.rebuild_curve(rc_mode="TOLERANCE", rc_degree="5", tolerance=1e-4)
+_t5, _dt5 = len(Q4.data.splines[0].points), _devq(Q4, _ref)
+bpy.data.objects.remove(Q4); Q4 = _deg4()
+r4 = bpy.ops.nproto.rebuild_curve(rc_mode="TOLERANCE", rc_degree="3", tolerance=1e-4)
+_t3, _dt3 = len(Q4.data.splines[0].points), _devq(Q4, _ref)
+bpy.data.objects.remove(Q4)
+check("rebuild curve: Point Count keeps 5 CVs (degree 3), degree 4 -> 5 exact with 6 CVs, Tolerance 1e-4 takes "
+      "6 CVs at degree 5 and ~13 at degree 3, its F9 panel has the Comb switch",
+      all(x_ == {'FINISHED'} for x_ in (r, r2, r3, r4)) and _n3 == 5 and _d3 < 0.05 and _n5 == 6 and _d5 < 1e-5
+      and _t5 == 6 and _dt5 < 1e-5 and 8 <= _t3 <= 16 and _dt3 <= 1.2e-4 and _comb,
+      f"{_n3} {_d3:.1e} {_n5} {_d5:.1e} {_t5} {_dt5:.1e} {_t3} {_dt3:.1e} comb {_comb}")
+# Degree Same (default) keeps degree 4: exact, no deviation hairs; Keep Originals leaves the original object
+# untouched and makes a new one (selected); the deviation comb's maximum is the reported deviation
+Q4 = _deg4()
+r = bpy.ops.nproto.rebuild_curve()
+_sd = (Q4.data.splines[0].order_u, len(Q4.data.splines[0].points), _devq(Q4, _ref))
+_ex = _cv.DEVIATION.get(Q4.name, [{}])[0]
+bpy.data.objects.remove(Q4); Q4 = _deg4()
+_co0 = [tuple(p_.co) for p_ in Q4.data.splines[0].points]
+r2 = bpy.ops.nproto.rebuild_curve(rc_degree="3", keep_originals=True)
+_new = ctx.active_object
+_kept = [tuple(p_.co) for p_ in Q4.data.splines[0].points] == _co0 and Q4.data.splines[0].order_u == 5
+_dv = _cv.DEVIATION.get(_new.name, [{}])[0]
+_nd = _devq(_new, _ref)
+check("rebuild curve: Same degree keeps degree 4 exactly (no hairs, 'exact'); Keep Originals leaves the original "
+      "and selects the new curve; deviation comb max = the curve's deviation",
+      r == {'FINISHED'} and _sd[0] == 5 and _sd[1] == 5 and _sd[2] < 1e-5 and _ex.get("lines", 0) is None
+      and r2 == {'FINISHED'} and _kept and _new is not Q4 and _new.name.endswith("_rebuilt") and _new.select_get()
+      and not Q4.select_get() and _new.data.splines[0].order_u == 4 and _dv.get("lines") is not None
+      and abs(_dv["max"] - _nd) < 0.1 * _nd + 1e-6,
+      f"{_sd} {_ex.get('lines', 0) is None} {_kept} {_new.name} {_dv.get('max')} {_nd:.2e}")
+bpy.data.objects.remove(_new)
+Q4.select_set(True); ctx.view_layer.objects.active = Q4
+bpy.ops.object.mode_set(mode='EDIT')
+r3 = bpy.ops.nproto.rebuild_curve(rc_degree="3", keep_originals=True)
+bpy.ops.object.mode_set(mode='OBJECT')
+_sps = list(Q4.data.splines)
+check("rebuild curve, Edit Mode: Keep Originals adds the rebuilt spline and keeps the original one",
+      r3 == {'FINISHED'} and len(_sps) == 2 and sorted(s_.order_u for s_ in _sps) == [4, 5]
+      and any([tuple(p_.co) for p_ in s_.points] == _co0 for s_ in _sps), f"{r3} {[(s_.order_u, len(s_.points)) for s_ in _sps]}")
+bpy.data.objects.remove(Q4)
 # Extend: a short arc naturally / as an arc stays on its circle; a line grows by the distance
 for o in list(bpy.data.objects):
     bpy.data.objects.remove(o)
@@ -5272,7 +5338,9 @@ for _op in set(_in_panels):
         getattr(bpy.ops.nproto, _op.split(".")[1]).get_rna_type()
     except Exception:
         _missing.append(_op)
-_not_tools = {"add_primitive", "cvs_cancel", "cvs_done", "click_continuity", "cycle_continuity", "loft_slide", "delete_history", "collect_inputs", "export_step",
+_not_tools = {"sketch_dim_drive", "sketch_dim_value", "sketch_remove_relation", "sketch_solve", "sketch_solve_together",   # the Constrained Sketch panel's own
+              "var_set", "var_remove", "sketch_reference",                                                              # the Variables panel's own
+              "add_primitive", "cvs_cancel", "cvs_done", "click_continuity", "cycle_continuity", "loft_slide", "delete_history", "collect_inputs", "export_step", "export_iges", "import_iges",
               "import_step", "open_step", "history_focus", "history_toggle_hide", "tree_step", "step_unfocus", "mute_step", "patch_add_guides",
               "patch_auto_corners", "patch_corner", "patch_remove_guide", "rebuild", "rebuild_waiting", "remove_step",
               "pipe_point_add", "pipe_point_remove",     # Pipe / Sweep points: Feature panel rows' buttons
@@ -5285,10 +5353,16 @@ _not_tools = {"add_primitive", "cvs_cancel", "cvs_done", "click_continuity", "cy
               "repick_step", "repick_finish",    # Re-pick: an open history step's button, Apply / Cancel
               "move", "rotate", "scale", "transform_hold",   # by Points: hold G / R / S (movetool keymap), no button
               "align_parts",    # Align Parts: Object > Transform and the NURBS Proto menu
+              "measure_selection",   # Measure over 50 bodies: the Analyze panel's Selection box
               "measure_copy",   # Copy Measurements: the Analyze panel's Selection box
               "measure_pin_remove", "measure_pin_clear", "measure_pin_copy", "measure_pin_selection", "measure_pin_comb",   # Analyze > Measurements
               "measure_to_field",                                                 # a number field's right-click menu
+              "annotate", "annot_style_add",   # Annotate and its style: the Analyze panel, under Measure
+              "annot_select", "annot_click", "annot_edit", "annot_move", "annot_restyle",   # Measurements: Select by Type, rows
+              "export_drawing",   # Export Drawing: File > Export and the Measurements header
               "delete_faces_key", "remove_edges_key", "remove_faces_key",   # X / Delete / Shift with picks (keymap)
+              "duplicate_faces_key",   # Shift+D with faces picked (keymap); the panel has Duplicate Faces
+              "mesh_detail",   # Mesh Detail of the selected bodies: the Display panel, under the quality
               "square"}     # Square: merged into Patch (Quad Sided); kept for older files, off the menus
 _all_tools = {"nproto." + n for n in dir(bpy.ops.nproto)
               if n not in _not_tools and not n.startswith("workplane_")}   # the Work Planes panel's own
@@ -5407,9 +5481,9 @@ check("UI: Active Object panel shows for a NURBS object, hides with nothing acti
       _side_err is None and _shown and _hidden and store.is_nurbs(_act), f"{_side_err} active={_act and _act.name}")
 _tog = ["show_edges", "show_cvs", "show_spans", "show_cont_labels", "show_fine_grid"]
 check("UI: Settings split -- Display (the five toggles, then the quality preset and the four tessellation "
-      "values right under them, no sub-panel), History; the toggles also sit as icons in the 3D view header",
+      "values right under them, no sub-panel, then Detail by Zoom), History; the toggles also sit as icons in the 3D view header",
       _side_err is None and [e["prop"] for e in _rest[1] if "prop" in e] == _tog + [
-          "display_quality", "chord_tolerance", "angle_tolerance", "edge_angle_tolerance", "max_edge_rel"]
+          "display_quality", "chord_tolerance", "angle_tolerance", "edge_angle_tolerance", "max_edge_rel", "zoom_detail"]
       and "construction_history" in [e.get("prop") for e in _rest[2]]
       and [e["prop"] for e in _hrec if e.get("prop") in _tog] == _tog
       and not hasattr(_ui, "VIEW3D_PT_nproto_tessellation"), str(_hrec))
@@ -7481,16 +7555,16 @@ _ctl.draw_curve_info(_RecLay(_rec), ctx, _q2)
 _labels = [e["label"] for e in _rec if "label" in e]
 _degs = [e for e in _rec if e.get("op") == "nproto.curve_degree"]
 _reb = [e for e in _rec if e.get("op") == "nproto.rebuild_curve"]
-check("Curve box draws: degree / CVs / spans, Degree 1-5 with 2 pressed, Blender's Order U beside it, the note and "
+check("Curve box draws: degree / CVs / spans, Degree 1-MAX_DEGREE with 2 pressed, Blender's Order U beside it, the note and "
       "Rebuild as degree 3", any("degree 2 · 4 CVs · 2 span(s)" in l_ for l_ in _labels)
-      and [e["text"] for e in _degs] == ["1", "2", "3", "4", "5"] and [e["depress"] for e in _degs].index(True) == 1
+      and [e["text"] for e in _degs] == [str(d) for d in range(1, _ctl.MAX_DEGREE + 1)] and [e["depress"] for e in _degs].index(True) == 1
       and any("Order U 3" in l_ for l_ in _labels) and any(l_.startswith("Degree 2: the curvature jumps or kinks") for l_ in _labels)
-      and len(_reb) == 1 and _reb[0]["props"] == {"rc_degree": "3", "rc_cvs": 0}, str(_rec))
+      and len(_reb) == 1 and _reb[0]["props"] == {"rc_mode": "TOLERANCE", "rc_degree": "3", "rc_cvs": 0}, str(_rec))
 ctx.view_layer.objects.active = _q2
 for o in ctx.selected_objects:
     o.select_set(False)
 _q2.select_set(True)
-r = bpy.ops.nproto.rebuild_curve(rc_degree="3", rc_cvs=0)
+r = bpy.ops.nproto.rebuild_curve(rc_mode="TOLERANCE", rc_degree="3")
 _kr = _dgn.comb_knots(_q2, 64)[0]
 check("Rebuild as degree 3 (the box's button) leaves no curvature jump on the comb",
       r == {'FINISHED'} and _q2.data.splines[0].order_u == 4 and all(k_[2] == "smooth" for k_ in _kr),
@@ -9656,6 +9730,110 @@ _m2r["the operator converts the selected meshes, hides them and selects the new 
     _r == {'FINISHED'} and len(_sel) == 2 and all(store.is_nurbs(o_) for o_ in _sel) \
     and all(o_.hide_get() and o_.hide_render for o_ in _srcs)
 _m2r["the operator needs a mesh selected (not a NURBS body)"] = not bpy.ops.nproto.mesh_to_brep.poll()
+# CV Patch: a quad-grid cage (Subdivision Surface) -> one NURBS patch whose CVs are its vertices
+from blender_nurbs import surfeval as _sfe
+def _cage(name, nu, nv, sub=True, flip=False):
+    b_ = _bmx.new()
+    vs_ = [[b_.verts.new((i_, j_, 0.3 * math.sin(i_) * math.cos(0.7 * j_))) for j_ in range(nv)] for i_ in range(nu)]
+    for i_ in range(nu - 1):
+        for j_ in range(nv - 1):
+            q_ = [vs_[i_][j_], vs_[i_ + 1][j_], vs_[i_ + 1][j_ + 1], vs_[i_][j_ + 1]]
+            b_.faces.new(q_[::-1] if flip else q_)
+    me_ = bpy.data.meshes.new(name)
+    b_.to_mesh(me_)
+    b_.free()
+    o_ = bpy.data.objects.new(name, me_)
+    ctx.scene.collection.objects.link(o_)
+    if sub:
+        o_.modifiers.new("Subdivision", 'SUBSURF')
+    return o_
+def _cage_run(o_, **kw):
+    for x_ in ctx.view_layer.objects:
+        x_.select_set(x_ is o_)
+    ctx.view_layer.objects.active = o_
+    r_ = bpy.ops.nproto.mesh_to_brep(**kw)
+    n_ = ctx.active_object
+    if r_ != {'FINISHED'} or n_ is o_:
+        return r_, None, 1.0, False
+    S_ = _sfe.Surf(store.get_brep(n_).faces()[0].surface())
+    Mn_, Mo_ = np.array(geom.world_matrix(n_)), np.array(geom.world_matrix(o_))
+    P_ = S_.Pw[..., :3].reshape(-1, 3) @ Mn_[:3, :3].T + Mn_[:3, 3]
+    V_ = np.array([v_.co for v_ in o_.data.vertices]) @ Mo_[:3, :3].T + Mo_[:3, 3]
+    d_ = max(np.linalg.norm(V_ - P_[:, None], axis=2).min(0).max(), np.linalg.norm(P_ - V_[:, None], axis=2).min(0).max())
+    D_ = S_.at(np.array([0.5]), np.array([0.5]), 1)
+    nrm_ = np.cross(D_[1, 0][0] @ Mn_[:3, :3].T, D_[0, 1][0] @ Mn_[:3, :3].T)
+    fn_ = np.mean([np.linalg.inv(Mo_[:3, :3]).T @ np.array(p_.normal) for p_ in o_.data.polygons], axis=0)
+    return r_, S_, d_, float(np.dot(nrm_, fn_)) > 0.0
+_c4 = _cage("M2B_Cage4", 4, 4)
+_r, _S, _d, _f = _cage_run(_c4, patch_fit='CAGE')
+_m2r["Auto, Cage CVs: a 4 x 4 cage with Subdivision Surface is one degree 3 x 3 patch on its vertices, facing its way"] = \
+    _S is not None and (_S.p, _S.q, _S.nu, _S.nv) == (3, 3, 4, 4) and _d < 1e-9 and _f
+_c53 = _cage("M2B_Cage53", 5, 3, flip=True)
+_c53.location, _c53.rotation_euler, _c53.scale = (3, -2, 1), (0.3, 0.5, 1.1), (2, 1, 0.5)
+ctx.view_layer.update()
+_r, _S, _d, _f = _cage_run(_c53, patch_fit='CAGE')
+_m2r["a moved, turned, scaled 5 x 3 cage (faces wound the other way): degree 4 x 2 (or 2 x 4) on its vertices"] = \
+    _S is not None and {_S.p, _S.q} == {4, 2} and _S.nu * _S.nv == 15 and _d < 1e-5 and _f
+_r, _S, _d, _f = _cage_run(_cage("M2B_Cage8", 8, 8), patch_fit='CAGE')
+_m2r["an 8 x 8 cage: one span of degree 7 each way"] = _S is not None and (_S.p, _S.q) == (7, 7) and _d < 1e-9
+_r, _S, _d, _f = _cage_run(_cage("M2B_Cage10", 10, 4), patch_fit='CAGE')
+_m2r["a 10 x 4 cage: degree 7 in more spans, 3 the other way"] = \
+    _S is not None and {_S.p, _S.q} == {7, 3} and _S.nu * _S.nv == 40 and _d < 1e-9
+_r, _S, _d, _f = _cage_run(_cage("M2B_CagePlain", 4, 4, sub=False), mode='CV_PATCH', patch_fit='CAGE', max_degree=2)
+_m2r["CV Patch by hand on a grid without the modifier, Max Degree 2: two spans each way"] = \
+    _S is not None and (_S.p, _S.q, _S.nu, _S.nv) == (2, 2, 4, 4) and _d < 1e-9
+def _limit_gap(o_, S_, n_, k_=3):
+    """Largest distance between Blender's limit-surface vertices (level k_) and the patch at the matching
+    dyadic parameters, both ways."""
+    m_ = o_.modifiers[0]
+    m_.levels, m_.use_limit_surface, m_.quality = k_, True, 10
+    dg_ = ctx.evaluated_depsgraph_get()
+    dg_.update()
+    Wo_, Wn_ = np.array(geom.world_matrix(o_)), np.array(geom.world_matrix(n_))
+    V_ = np.array([v_.co[:] for v_ in o_.evaluated_get(dg_).data.vertices]) @ Wo_[:3, :3].T + Wo_[:3, 3]
+    m_.levels = 1
+    u_, v_ = np.meshgrid(np.linspace(0, 1, (S_.nu - 3) * 2 ** k_ + 1), np.linspace(0, 1, (S_.nv - 3) * 2 ** k_ + 1),
+                         indexing="ij")
+    P_ = np.asarray(S_.at(u_.ravel(), v_.ravel(), 0)[0, 0]).reshape(-1, 3) @ Wn_[:3, :3].T + Wn_[:3, 3]
+    dd_ = np.linalg.norm(V_[:, None] - P_[None], axis=2)
+    return max(dd_.min(0).max(), dd_.min(1).max()) if len(V_) == len(P_) else 1.0
+for nm_, nu_, nv_, xf_ in (("M2B_Match4", 4, 4, None), ("M2B_Match53", 5, 3, ((1, 2, -1), (0.4, -0.2, 0.9), (1.5, 0.7, 2)))):
+    o_ = _cage(nm_, nu_, nv_, flip=xf_ is not None)
+    o_.modifiers[0].boundary_smooth = 'PRESERVE_CORNERS'
+    if xf_:
+        o_.location, o_.rotation_euler, o_.scale = xf_
+        ctx.view_layer.update()
+    _r, _S, _d, _f = _cage_run(o_)
+    _m2r[f"Auto, Match SubD: a {nu_} x {nv_} cage (Keep Corners) is the modifier's limit surface, cubic, "
+         f"(n + 2) CVs a side"] = _S is not None and (_S.p, _S.q) == (3, 3) and \
+        sorted((_S.nu, _S.nv)) == sorted((nu_ + 2, nv_ + 2)) and _f and \
+        _limit_gap(o_, _S, ctx.active_object) < 1e-5
+o_ = _cage("M2B_MatchAll", 4, 4)
+bpy.ops.object.select_all(action='DESELECT')
+o_.select_set(True)
+ctx.view_layer.objects.active = o_
+_m2r["Match SubD on a cage with Smooth All borders (corners kept, a warning) still makes the patch"] = \
+    bpy.ops.nproto.mesh_to_brep() == {"FINISHED"} and ctx.active_object.name == "M2B_MatchAll Patch"
+_r, _S, _d, _f = _cage_run(_cage("M2B_CageAuto", 4, 4, sub=False))
+_m2r["Auto on a grid without Subdivision Surface: Body (not a CV patch)"] = \
+    _r == {'FINISHED'} and ctx.active_object.name.endswith("BREP")
+bpy.ops.mesh.primitive_cube_add(location=(60, 40, 40))
+_fc = ctx.active_object
+_fc.modifiers.new("Subdivision", 'SUBSURF').levels = 2
+_cage_run(_fc, mode='FACETED')
+_fb = store.get_brep(ctx.active_object)
+_m2r["Faceted: a subdivided cube (level 2) is 96 BREP faces, a closed solid"] = \
+    len(_fb.faces()) == 96 and bool(_fb.is_manifold_solid())
+_fc.hide_set(False)
+_cage_run(_fc, mode='FACETED', faceted_from='CAGE')
+_m2r["Faceted from the cage: the cube's 6 planes"] = len(store.get_brep(ctx.active_object).faces()) == 6
+_fg = _cage("M2B_FacetGrid", 4, 4)
+_cage_run(_fg, mode='FACETED', faceted_from='CAGE')
+_m2r["Faceted: a twisted 4 x 4 cage sheet, one face per quad (bilinear where twisted)"] = \
+    len(store.get_brep(ctx.active_object).faces()) == 9
+bpy.ops.mesh.primitive_cube_add(location=(40, 40, 40))
+_r, _S, _d, _f = _cage_run(ctx.active_object, mode='CV_PATCH')
+_m2r["CV Patch refuses a mesh that is not one quad grid"] = _r == {'CANCELLED'}
 for k_, v_ in _m2r.items():
     check("Mesh to BREP: " + k_, v_)
 
@@ -9730,6 +9908,30 @@ _sdr["... its faces by star points: degree 6, 12 x 12 CVs, knots [0^7, .5^5, 1^7
     all(c_["degree_u"] == 6 and c_["degree_v"] == 6 and c_["count_u"] == 12 and c_["count_v"] == 12
         and np.allclose(c_["knots_u"], [0.0] * 7 + [0.5] * 5 + [1.0] * 7) for c_ in _cvs)
 print("   SubD cube:", s_, f"| measured G1 {_g1:.4f} deg, deviation {_dv * 1000:.3f} mm")
+def _dissolved_cube(cuts=0):
+    """A cube with the edge at one corner dissolved: its two ends keep two edges each (smooth two-edge points)."""
+    def build(b_):
+        _bmx.ops.create_cube(b_, size=1.0)
+        if cuts:
+            _bmx.ops.subdivide_edges(b_, edges=b_.edges[:], cuts=cuts, use_grid_fill=True)
+        corner_ = lambda v_: all(abs(abs(c_) - 0.5) < 1e-6 for c_ in v_.co)
+        e_ = next(e_ for e_ in b_.edges if corner_(e_.verts[0]) and (cuts or corner_(e_.verts[1])))
+        _bmx.ops.dissolve_edges(b_, edges=[e_], use_verts=False)
+    return build
+for nm_, cuts_, kw_ in (("G2", 0, {}), ("G1", 0, {"g2": False}), ("G2 degree 5, 3x3x3", 2, {"degree": 5})):
+    _o2 = _sd_obj("SD_Dissolved", _dissolved_cube(cuts_), levels=4)
+    _deg2 = np.bincount(np.array([e_.vertices[:] for e_ in _o2.data.edges]).ravel())
+    n_, s_, no_, b_ = _sd_run(_o2, reuse=False, **kw_)
+    _g1, _sh = _sd_seams(b_)
+    _dv = _sd_dev(_o2, b_)
+    _sdr[f"a cube with one edge dissolved (two points of two edges each), {nm_}: a closed solid, G1 within 0.01 "
+         f"degrees along every edge, also at those points (the faces' corners fold flat there, exactly), within "
+         f"0.2% of its size of the SubD surface"] = \
+        int(np.sum(_deg2 == 2)) == (1 if cuts_ else 2) and b_.is_manifold_solid() and _g1 < 0.01 and _sh == 0 \
+        and _dv < 2e-3 * math.sqrt(3) and no_ is None and "G1 within 0.000°" in s_
+    print(f"   SubD dissolved-edge cube {nm_}:", s_, f"| measured G1 {_g1:.4f} deg, deviation {_dv * 1000:.3f} mm")
+    bpy.data.objects.remove(n_)
+    bpy.data.objects.remove(_o2)
 def _torus(b_, R_=1.0, r_=0.4, nu_=8, nv_=6):
     vs_ = [b_.verts.new(((R_ + r_ * math.cos(v2_)) * math.cos(u2_), (R_ + r_ * math.cos(v2_)) * math.sin(u2_), r_ * math.sin(v2_)))
            for u2_ in np.linspace(0, 2 * math.pi, nu_ + 1)[:-1] for v2_ in np.linspace(0, 2 * math.pi, nv_ + 1)[:-1]]
@@ -9962,6 +10164,12 @@ _lvq2 = history._process()
 _sdr[f"SubD Wait: a cage change rebuilds the live body only after a pause (waited {_lvq or 0:.2f} s, then built)"] = \
     _lvq_waited and _lvpb[store.PROP_BREP] != _lvpt and _lvpb.name not in history._dirty \
     and abs(ctx.scene.nproto_settings.subd_delay - 0.3) < 1e-6
+def _lv_settle():
+    """The settle timer until it is done (one object per call: 0.0 = again at once)."""
+    for _ in range(50):
+        r_ = history._settle()
+        if r_ != 0.0:
+            return r_
 # live rebuilds: the history steps' kernel jobs in the kept worker, the quick (draft) mesh until things settle
 _lvk_asked = []
 _lvk_ask0 = jobs._ask_server
@@ -9980,7 +10188,7 @@ _sdr[f"live rebuild: the Trim step's kernel job ran in the kept worker (jobs the
     "trim" in _lvk_asked and jobs.KEEP[0] is False
 _lvk_d = _lvb.name in history._drafted and store.DRAFT[0] is False
 history._last_build[0] -= 10.0
-_lvk_s = history._settle()
+_lvk_s = _lv_settle()
 _lvk_set = len(_lvb.data.polygons)
 store.write_mesh(_lvb, store.get_brep(_lvb))                     # the exact mesh of the same shape
 _lvk_full = len(_lvb.data.polygons)
@@ -10010,6 +10218,7 @@ try:
     jobs._ask_server = _lvk_fail
     _lvk_res, _lvk_out = jobs.run("flip", _lvk_tgt, ["result"])
     jobs._ask_server = _lvk_slow
+    jobs.forget()                     # (or the result just made is taken)
     try:
         jobs.run("flip", _lvk_tgt, ["result"])
         _lvk_to = False
@@ -10076,11 +10285,11 @@ _lvn_edit(-0.2)
 _lvn_d1, _lvn_e1 = _lvn_deg(_lvpb), _lvpb.name in history._g1
 _lvn_g1, _ = _sd_seams(store.get_brep(_lvpb))
 history._last_build[0] -= 10.0
-_lvn_e2 = history._settle()
+_lvn_e2 = _lv_settle()
 _lvn_held = _lvpb.name in history._g1 and _lvn_deg(_lvpb) == _lvn_d1 and isinstance(_lvn_e2, float)
 _lvn_mode('OBJECT')
 history._last_build[0] -= 10.0
-_lvn_e3 = history._settle()
+_lvn_e3 = _lv_settle()
 _lvn_g2, _ = _sd_seams(store.get_brep(_lvpb))
 _sdr[f"Edit in G1: in Edit Mode the body is built G1 (degrees {_lvn_d0} -> {_lvn_d1}, G1 {_lvn_g1:.4f} deg), still G1 "
      f"after it settles; G2 once the cage leaves Edit Mode (G1 {_lvn_g2:.4f} deg)"] = \

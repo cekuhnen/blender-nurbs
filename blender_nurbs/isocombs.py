@@ -102,7 +102,8 @@ def draw_view(ctx, draw_lines):
         return
     import gpu
     from .diagnostics import analysis_objects
-    objs = [o for o in analysis_objects(ctx, v) if store.is_nurbs(o) and o.visible_get()]
+    objs = [o for o in analysis_objects(ctx, v) if store.is_nurbs(o) and o.visible_get()
+            and not store.waits(o, store.W_PREVIEW)]
     gpu.state.depth_test_set('LESS_EQUAL')
     for obj in objs:
         try:

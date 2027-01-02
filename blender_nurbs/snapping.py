@@ -7,6 +7,11 @@ Targets, in order of preference when several are under the mouse:
           is (a disk's or a hole's centre); on a curved face it moves onto the
           face, unless the face wraps around it (a cylinder or a sphere: then
           the axis / centre point itself is kept)
+  int     where two curves or surface edges (or the lines drawn so far) cross:
+          found on the polylines near the mouse, then made exact on both
+          (each one's own closest point, a secant Newton on their tangents);
+          only where they truly meet in 3D, not where they only seem to cross
+          in the view. A curve crossing itself counts too.
   cv      curve CVs, and the CVs of surfaces whose CV net is shown
   edge    the nearest point ON a surface edge or a curve, when no point above is
           near. Exact: the kernel's closest point on the edge, or the curve's own
@@ -51,8 +56,8 @@ from . import curvejoin, curvetools, geom, store
 
 SNAP_PX = 12.0
 TIE_PX = 1.5            # targets this close in rank count as overlapping: nearest the viewer wins
-BONUS = {"first": 4.0, "end": 4.0, "vertex": 4.0, "mid": 2.0, "center": 2.0, "cv": 0.0}
-LABELS = {"first": "Close", "end": "End", "mid": "Mid", "center": "Center", "cv": "CV",
+BONUS = {"first": 4.0, "end": 4.0, "vertex": 4.0, "int": 3.0, "mid": 2.0, "center": 2.0, "cv": 0.0}
+LABELS = {"first": "Close", "end": "End", "mid": "Mid", "center": "Center", "cv": "CV", "int": "Intersection",
           "edge": "Edge", "curve": "On Curve", "perp": "Perpendicular", "tan": "Tangent",
           "vertex": "Vertex", "face": "On Face", "line": "On Line",
           "ring": "Ring", "arc": "Arc", "axis": "Axis", "plane": "Face", "sphere": "Sphere"}
@@ -64,6 +69,9 @@ SHALLOW_COS = math.cos(math.radians(30.0))  # a neighbour bent less than this ..
 COMPARABLE = 0.25       # ... whose own flat part is at least this share of the face: a facet of a curved surface
 FLAT_MAX_LOOPS = 4_000_000      # a denser mesh (a scan) gives no face planes: it would stall the first hover
 CURVE_PER = 32          # samples per Bezier span for the on-curve search
+CROSS_SEGS = 48         # at most this many polyline pieces near the mouse are tested for crossings
+CROSS_GAP = 0.1         # pieces passing within this share of their length are tried (then made exact)
+CROSS_TOL = 1e-7        # ... and cross when both curves meet within this much of their size
 CENTER_ACC = 1e-6       # kernel centroid accuracy (1e-3 left a disk's centre 4e-6 off)
 _CENTERS = {}           # session_uid -> (rev, {face index: local centre or None})
 _FACES = {}             # (session_uid, rev, edge index) -> [(k, face key, local outline polylines)]
@@ -643,6 +651,7 @@ class Targets:
         self._meshes = []       # MeshTarget
         self._surfaces = []     # SurfaceTarget: NURBS objects' faces, for flat_face
         self.mesh_elements = lambda: MESH_ELEMENTS      # which mesh elements snap (read on every move)
+        self._cross = {}        # (line, piece, line, piece) -> exact crossing or None
 
     def mesh(self, target):
         self._meshes.append(target)
@@ -789,6 +798,17 @@ class Targets:
         self.C = np.array([f[0] for f in self._faces], float).reshape(-1, 8, 3)
         return self
 
+    def projected(self, view):
+        """(a, za, oka, b, zb, okb): the curve / edge pieces' ends on screen,
+        kept while the view stays the same (mouse moves don't re-project them)."""
+        key = (view.PM.tobytes(), view.VM.tobytes(), tuple(view.half))
+        hit = getattr(self, "_proj", None)
+        if hit is None or hit[0] != key:
+            a, za, oka = view.project(self.A)
+            b, zb, okb = view.project(self.B)
+            hit = self._proj = (key, (a, za, oka, b, zb, okb))
+        return hit[1]
+
     @property
     def counts(self):
         return {k: self.kinds.count(k) for k in set(self.kinds)} | {"lines": len(self._lines),
@@ -851,6 +871,11 @@ class Targets:
                 if okc[0] and dc <= SNAP_PX:
                     cands.append((dc - BONUS["center"], z[0], np.asarray(c, float), "center", None, None,
                                   self._faces[f][2]))
+        for X, src, owner in self.crossings(view, mouse, segs, seg_refine):
+            q, z, okx = view.project(X)
+            dx = float(np.linalg.norm(q[0] - mouse))
+            if okx[0] and dx <= SNAP_PX:
+                cands.append((dx - BONUS["int"], z[0], X, "int", None, src, owner))
         mesh = self._mesh_near(view, mouse) if self._meshes else None
         if mesh is not None and len(mesh["P"]):
             xy, z, ok = view.project(mesh["P"])
@@ -871,8 +896,11 @@ class Targets:
                 + (((SA, SB, "line"),) if len(SA) else ()):
             if not len(A):
                 continue
-            a, za, oka = view.project(A)
-            b, zb, okb = view.project(B)
+            if curves is True:
+                a, za, oka, b, zb, okb = self.projected(view)
+            else:
+                a, za, oka = view.project(A)
+                b, zb, okb = view.project(B)
             dv = b - a
             L2 = np.maximum((dv * dv).sum(axis=1), 1e-18)
             s = np.clip(((mouse - a) * dv).sum(axis=1) / L2, 0.0, 1.0)
@@ -908,6 +936,133 @@ class Targets:
         if sf is not None:
             return out(sf[0], "face", None, sf[1], sf[1][0])
         return None
+
+    def crossings(self, view, mouse, segs=(), seg_refine=()):
+        """[(world point, src or None, owner)] where two curves / surface edges,
+        or the lines drawn so far (segs, seg_refine as in pick_info), truly
+        cross within SNAP_PX of the mouse, nearest the mouse first."""
+        mouse = np.asarray(mouse, float)
+        nl = len(self.A)
+        SA = np.array([a for a, _ in segs], float).reshape(-1, 3)
+        SB = np.array([b for _, b in segs], float).reshape(-1, 3)
+        A, B = np.vstack([self.A, SA]), np.vstack([self.B, SB])
+        if len(A) < 2:
+            return []
+        a, _, oka, b, _, okb = self.projected(view)
+        if len(SA):
+            sa, _, oksa = view.project(SA)
+            sb, _, oksb = view.project(SB)
+            a, oka, b, okb = np.vstack([a, sa]), np.r_[oka, oksa], np.vstack([b, sb]), np.r_[okb, oksb]
+        dv = b - a
+        s = np.clip(((mouse - a) * dv).sum(axis=1) / np.maximum((dv * dv).sum(axis=1), 1e-18), 0.0, 1.0)
+        dist = np.linalg.norm(a + s[:, None] * dv - mouse, axis=1)
+        near = np.flatnonzero(oka & okb & (dist <= SNAP_PX))
+        if len(near) < 2:
+            return []
+        near = near[np.argsort(dist[near])[:CROSS_SEGS]]
+        # which curve each piece is on, and its index on it: a drawn line is its own, a
+        # drawn arc's chords (one refine for all) one curve -- its chords meet at their joints
+        d_line, d_piece = np.zeros(len(segs), int), np.zeros(len(segs), int)
+        for q in range(len(segs)):
+            if q and seg_refine[q] is not None and seg_refine[q] is seg_refine[q - 1]:
+                d_line[q], d_piece[q] = d_line[q - 1], d_piece[q - 1] + 1
+            else:
+                d_line[q] = -1 - q
+        dq = np.maximum(near - nl, 0)
+        line = np.where(near < nl, self.owner[np.minimum(near, max(nl - 1, 0))] if nl else -1,
+                        d_line[dq] if len(segs) else -1)
+        piece = np.where(near < nl, self.seg[np.minimum(near, max(nl - 1, 0))] if nl else 0,
+                         d_piece[dq] if len(segs) else 0)
+        i, j = np.triu_indices(len(near), 1)
+        # the same curve: pieces side by side (or across a closed curve's seam) meet at their joint
+        same = line[i] == line[j]
+        adj = same & (np.abs(piece[i] - piece[j]) <= 1)
+        for k in np.flatnonzero(same & ~adj):
+            ln = int(line[i[k]])
+            if ln >= 0:
+                W = self._lines[ln][0]
+                if {int(piece[i[k]]), int(piece[j[k]])} == {0, len(W) - 2} \
+                        and np.linalg.norm(W[0] - W[-1]) <= 1e-9 * (float(np.ptp(W, axis=0).max()) or 1.0):
+                    adj[k] = True
+        keep = ~adj
+        i, j = i[keep], j[keep]
+        if not len(i):
+            return []
+        # closest points of the 3D pieces
+        P0, d0 = A[near[i]], B[near[i]] - A[near[i]]
+        P1, d1 = A[near[j]], B[near[j]] - A[near[j]]
+        r = P0 - P1
+        aa, bb, cc = (d0 * d0).sum(1), (d0 * d1).sum(1), (d1 * d1).sum(1)
+        dd, ee = (d0 * r).sum(1), (d1 * r).sum(1)
+        den = aa * cc - bb * bb
+        ok = den > 1e-12 * aa * cc
+        den = np.where(ok, den, 1.0)
+        t0 = np.clip((bb * ee - cc * dd) / den, 0.0, 1.0)
+        t1 = np.clip((bb * t0 + ee) / np.maximum(cc, 1e-300), 0.0, 1.0)
+        t0 = np.clip((bb * t1 - dd) / np.maximum(aa, 1e-300), 0.0, 1.0)
+        Q0, Q1 = P0 + t0[:, None] * d0, P1 + t1[:, None] * d1
+        gap = np.linalg.norm(Q0 - Q1, axis=1)
+        L = np.sqrt(np.maximum(aa, cc))
+        cand = np.flatnonzero(ok & (gap <= CROSS_GAP * L))
+        if not len(cand):
+            return []
+        xy, _, okx = view.project(0.5 * (Q0[cand] + Q1[cand]))
+        dm = np.linalg.norm(xy - mouse, axis=1)
+        cand = cand[okx & (dm <= 2 * SNAP_PX)]
+        cand = cand[np.argsort(dm[okx & (dm <= 2 * SNAP_PX)])][:4]
+        out = []
+        for k in cand:
+            ends = []
+            for g, t in ((near[i[k]], t0[k]), (near[j[k]], t1[k])):
+                ends.append(self._cross_side(int(g), nl, segs, seg_refine))
+            key = None
+            if ends[0][3] is not None and ends[1][3] is not None:
+                key = (ends[0][3], ends[1][3])
+            if key is not None and key in self._cross:
+                X = self._cross[key]
+            else:
+                X = _exact_crossing(ends[0][0], ends[1][0], 0.5 * (Q0[k] + Q1[k]), d0[k], d1[k],
+                                    max(ends[0][2], ends[1][2]))
+                if key is not None:
+                    self._cross[key] = X
+            if X is None:
+                continue
+            if any(np.linalg.norm(X - o[0]) <= 1e-9 * (1.0 + np.linalg.norm(X)) for o in out):
+                continue
+            src = ends[0][1] or ends[1][1]
+            owner = next((e[4] for e in ends if e[4] is not None), None)
+            out.append((X, src, owner))
+        return out
+
+    def _cross_side(self, g, nl, segs, seg_refine):
+        """(closest(point) -> exact point on it, src, size, cache key, owner)
+        of polyline piece g (a curve's / edge's piece, or a drawn line)."""
+        if g < nl:
+            ln, pc = int(self.owner[g]), int(self.seg[g])
+            W, refine, kind, src, meta = self._lines[ln]
+            size = float(np.ptp(W, axis=0).max()) or 1.0
+            near_fn = meta.get("near")
+            if near_fn is not None:
+                closest = lambda X, f=near_fn, pc=pc: np.asarray(f(X, pc), float)
+            elif meta.get("closest") is not None:
+                closest = lambda X, f=meta["closest"]: np.asarray(f(X), float)
+            else:
+                def closest(X, W=W, refine=refine, pc=pc):
+                    a, b = W[pc], W[pc + 1]
+                    t = float(np.clip((X - a) @ (b - a) / max(float((b - a) @ (b - a)), 1e-300), 0.0, 1.0))
+                    return np.asarray(refine(pc, t), float)
+            ob = meta.get("obj")
+            return closest, src, size, (ln, pc), (ob.name if ob is not None else (src[0] if src else None))
+        a, b = (np.asarray(x, float) for x in segs[g - nl])
+        onto = seg_refine[g - nl]
+
+        def closest(X, a=a, b=b, onto=onto):
+            if onto is not None:
+                return np.asarray(onto(np.asarray(X, float)), float)
+            t = float(np.clip((X - a) @ (b - a) / max(float((b - a) @ (b - a)), 1e-300), 0.0, 1.0))
+            return a + t * (b - a)
+        key = ("drawn",) + tuple(np.round(np.r_[a, b], 12)) + (("arc",) if onto is not None else ())
+        return closest, None, float(np.linalg.norm(b - a)) or 1.0, key, None
 
     def surface_face(self, view, mouse):
         """With face snapping on (O): (the point of the NURBS face under the
@@ -1017,6 +1172,52 @@ class Targets:
         return out
 
 
+def _line_pair(qa, ta, qb, tb):
+    """Middle of the closest points of the lines qa + s ta and qb + t tb, or None (parallel)."""
+    w = qa - qb
+    a, b, c = float(ta @ ta), float(ta @ tb), float(tb @ tb)
+    d, e = float(ta @ w), float(tb @ w)
+    den = a * c - b * b
+    if den <= 1e-14 * a * c:
+        return None
+    s = (b * e - c * d) / den
+    t = (a * e - b * d) / den
+    return 0.5 * (qa + s * ta + qb + t * tb)
+
+
+def _exact_crossing(ca, cb, X, ta, tb, size, rounds=24):
+    """Where the curves with exact closest-point functions ca, cb meet, started
+    at X with the pieces' directions ta, tb: each round the curves' tangent
+    lines through their points nearest X cross at the next X (the tangents
+    from the last step, a secant Newton). The point, or None when they don't
+    meet (within CROSS_TOL of size) near X."""
+    ta = np.asarray(ta, float) / (np.linalg.norm(ta) or 1.0)
+    tb = np.asarray(tb, float) / (np.linalg.norm(tb) or 1.0)
+    X0 = np.asarray(X, float)
+    try:
+        qa, qb = ca(X0), cb(X0)
+        for _ in range(rounds):
+            if np.linalg.norm(qa - qb) <= 1e-13 * size:
+                break
+            Xn = _line_pair(qa, ta, qb, tb)
+            if Xn is None or np.linalg.norm(Xn - X0) > 2.0 * size:
+                return None
+            na, nb = ca(Xn), cb(Xn)
+            for q, nq, which in ((qa, na, 0), (qb, nb, 1)):
+                step = nq - q
+                if np.linalg.norm(step) > 1e-9 * size:
+                    if which == 0:
+                        ta = step / np.linalg.norm(step)
+                    else:
+                        tb = step / np.linalg.norm(step)
+            qa, qb = na, nb
+    except Exception:
+        return None
+    if np.linalg.norm(qa - qb) > CROSS_TOL * size:
+        return None
+    return 0.5 * (qa + qb)
+
+
 # --------------------------------------------------------------------------
 # Curves (Blender splines): ends, CVs, the middle, any point on the curve
 # --------------------------------------------------------------------------
@@ -1112,10 +1313,13 @@ def add_curve(T, obj):
         def closest(P, X=X, g=g, spans=spans):
             i = int(np.argmin(np.linalg.norm(X - P, axis=1)))
             return closest_on_spans(spans, np.asarray(P, float), g[i], 1.5 / CURVE_PER)
+        def near(P, i, g=g, spans=spans):         # the closest point around piece i (a crossing of itself)
+            return closest_on_spans(spans, np.asarray(P, float), 0.5 * (g[i] + g[i + 1]), 2.5 / CURVE_PER,
+                                    rounds=24)
         hw = None if closed else _half_way(X)
         mid = None if hw is None else refine(*hw)
         T.line(X, refine, "curve", (obj.name, ref, "NEAREST"),
-               {"obj": obj, "spline": si, "closest": closest, "mid": mid})
+               {"obj": obj, "spline": si, "closest": closest, "near": near, "mid": mid})
         if mid is not None:
             T.point(mid, "mid", None, (obj.name, ref, "NEAREST"))
         ci = circle_frame(X)

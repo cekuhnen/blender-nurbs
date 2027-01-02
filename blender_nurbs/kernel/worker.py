@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _nproto_kernel as sm  # noqa: E402
 from harden import harden  # noqa: E402
 from natext import extend_curve, extend_grid  # noqa: E402
+from polymesh import mesh_arrays  # noqa: E402
 
 harden(sm)               # end-of-range curve evaluation that every kernel build accepts
 
@@ -72,6 +73,15 @@ def to_local(b, x):
 
 def world_brep(job, key):
     return to_world(load(job["breps"][key]), job.get("xforms", {}).get(key))
+
+
+def _world_copy(job, key):
+    """world_brep, read from its file once per job: the caller's own copy (it may be cut, moved or consumed)."""
+    kept = job.setdefault("_loaded", {})
+    at = (job["breps"][key], json.dumps(job.get("xforms", {}).get(key)))
+    if at not in kept:
+        kept[at] = world_brep(job, key)
+    return kept[at].copy()
 
 
 def curve(d):
@@ -235,12 +245,12 @@ class SurfaceCutter:
     def __init__(self, job, key, brep=None):
         np = _np()
         self.job, self.key, self.brep = job, key, brep    # brep: the cutter extended to reach across
-        arr = self._brep().tessellate(chord_height_tolerance=0.0005).to_numpy_arrays()
+        arr, _ = mesh_arrays(sm, self._brep(), chord_height_tolerance=0.0005)
         self.P = arr["points"].astype(float)
         self.N = arr["normals"].astype(float)
 
     def _brep(self):
-        return self.brep.copy() if self.brep is not None else world_brep(self.job, self.key)
+        return self.brep.copy() if self.brep is not None else _world_copy(self.job, self.key)
 
     def split(self, b, ref):
         return sm.boolean_with_options(b, self._brep(), operation=sm.BooleanOp.UNION,
@@ -255,18 +265,140 @@ class SurfaceCutter:
         return bool(np.dot(p - self.P[i], self.N[i]) < 0)
 
 
+class _OnEdges:
+    """Is a point within tol of one of these edges, each taken as a polyline of n points? Only edges whose
+    box the point is in are looked at, and an edge is sampled only when the two samples round the point's
+    foot on it do not already settle it (a body with hundreds of edges asks about thousands of points)."""
+
+    def __init__(self, edges, n, tol):
+        np = _np()
+        self.n, self.tol = n, tol
+        self.edges, self.polys = [], []       # polys: None until sampled
+        lo, hi = [], []
+        for e in edges:
+            P = None
+            try:
+                a, z = e.bounding_box()
+            except Exception:
+                P = _edge_poly(e, n)
+                if len(P) < 2:
+                    continue
+                a, z = np.min(P, axis=0), np.max(P, axis=0)
+            self.edges.append(e)
+            self.polys.append(None if P is None else np.asarray(P, float))
+            lo.append(a)
+            hi.append(z)
+        pad = 1.001 * tol
+        self.lo = np.array(lo, float).reshape(-1, 3) - pad
+        self.hi = np.array(hi, float).reshape(-1, 3) + pad
+        self._twins = None
+
+    def _chord(self, i, t, pt):
+        """Is pt within tol of the polyline's segment round parameter t of edge i?"""
+        e, m = self.edges[i], self.n - 1
+        try:
+            t0, t1 = e.parameter_range()
+            if not t1 > t0:
+                return False
+            k = min(max(int((t - t0) / (t1 - t0) * m), 0), m - 1)
+            ax, ay, az = e.point_at(t0 + (t1 - t0) * k / m)
+            bx, by, bz = e.point_at(t0 + (t1 - t0) * (k + 1) / m)
+        except Exception:                     # (left to the sampled polyline)
+            return False
+        dx, dy, dz = bx - ax, by - ay, bz - az
+        rx, ry, rz = pt[0] - ax, pt[1] - ay, pt[2] - az
+        f = min(max((rx * dx + ry * dy + rz * dz) / max(dx * dx + dy * dy + dz * dz, 1e-30), 0.0), 1.0)
+        rx, ry, rz = rx - f * dx, ry - f * dy, rz - f * dz
+        return rx * rx + ry * ry + rz * rz <= self.tol * self.tol
+
+    def __call__(self, pt):
+        np = _np()
+        pt = np.asarray(pt, float)
+        near = np.nonzero(((self.lo <= pt) & (pt <= self.hi)).all(axis=1))[0].tolist()
+        q = tuple(pt.tolist())
+        for i in near:
+            if self.polys[i] is None:
+                try:
+                    _, t, d = self.edges[i].closest_point(q)
+                    if d <= self.tol and self._chord(i, t, q):
+                        return True
+                except Exception:
+                    pass
+        for i in near:
+            P = self.polys[i]
+            if P is None:
+                P = self.polys[i] = np.asarray(_edge_poly(self.edges[i], self.n), float).reshape(-1, 3)
+            if len(P) > 1 and _poly_dist(pt, P) <= self.tol:
+                return True
+        return False
+
+    def _twin(self, e):
+        """The index of the edge that e is an untouched copy of (None: none found)."""
+        def key(x):
+            t0, t1 = x.parameter_range()
+            return (t0, t1) + tuple(round(v / self.tol) for v in x.point_at(0.5 * (t0 + t1)))
+        try:
+            if self._twins is None:
+                self._twins = {key(x): i for i, x in enumerate(self.edges)}
+            return self._twins.get(key(e))
+        except Exception:
+            return None
+
+    def along(self, e, n, also=None):
+        """Are all of e's n sample points but the two ends on these edges (or also(point))? False without any."""
+        pts = _edge_poly(e, n)[1:-1]
+        if not pts:
+            return False
+        i = self._twin(e)
+        t0, t1 = e.parameter_range() if i is not None else (0.0, 0.0)
+        for k, p in enumerate(pts, 1):
+            if i is not None and self._chord(i, t0 + (t1 - t0) * k / (n - 1), p):
+                continue
+            if not (self(p) or (also is not None and also(p))):
+                return False
+        return True
+
+
+class _Nearest:
+    """The face (or edge) nearest to a point, as min() over every one's closest_point gives it (the first of
+    equals): they are asked in the order of their boxes' distance, up to the one whose box is farther than
+    the nearest found."""
+
+    def __init__(self, faces):
+        np = _np()
+        self.faces = faces
+        box = np.array([f.bounding_box() for f in faces], float).reshape(-1, 2, 3)
+        self.lo, self.hi = box[:, 0], box[:, 1]
+        self.slack = 1e-9 * (float(np.abs(box).max()) if len(box) else 0.0)
+
+    def __call__(self, p):
+        """(index, distance)"""
+        np = _np()
+        q = np.asarray(p, float)
+        gap = np.linalg.norm(np.maximum(np.maximum(self.lo - q, q - self.hi), 0.0), axis=1) - self.slack
+        q = tuple(q.tolist())
+        best = None
+        for i in np.argsort(gap, kind="stable").tolist():
+            if best is not None and gap[i] > best[0]:
+                break
+            d = self.faces[i].closest_point(q)[-1]
+            if best is None or (d, i) < best:
+                best = (d, i)
+        return best[1], best[0]
+
+
 def _regions(job, cutters):
     """Fresh split target + face groups (faces joined across ORIGINAL edges such
     as the seam of a revolve), the picked group and each group's side vector."""
     np = _np()
     ref = tuple(job["ref_point"])
-    original = world_brep(job, "target")
-    orig_polys = [np.array(p) for p in (_edge_poly(e, 48) for e in original.edges()) if len(p)]
+    original = _world_copy(job, "target")
     bb = original.bounding_box()
     size = float(np.linalg.norm(np.array(bb[1]) - np.array(bb[0]))) or 1.0
     tol = 1e-5 * size
+    on_original = _OnEdges(original.edges(), 48, 10 * tol)
 
-    b = world_brep(job, "target")
+    b = _world_copy(job, "target")
     for c in cutters:
         b = c.split(b, ref)
         if b is None or b.face_count() == 0:
@@ -279,15 +411,6 @@ def _regions(job, cutters):
             parent[i] = parent[parent[i]]
             i = parent[i]
         return i
-
-    def on_original(pt):
-        for P in orig_polys:
-            seg = P[1:] - P[:-1]
-            t = np.clip(np.einsum("ij,ij->i", pt - P[:-1], seg)
-                        / np.maximum(np.einsum("ij,ij->i", seg, seg), 1e-30), 0, 1)
-            if np.min(np.linalg.norm(P[:-1] + seg * t[:, None] - pt, axis=1)) <= tol * 10:
-                return True
-        return False
 
     # faces sharing an edge that runs ALONG an original edge (e.g. the seam of a
     # revolve) belong to the same region; a cut edge that merely crosses an
@@ -304,8 +427,7 @@ def _regions(job, cutters):
     for k, (e, fs) in shared.items():
         if len(fs) < 2:
             continue
-        pts = _edge_poly(e, 9)[1:-1]
-        if pts and all(on_original(np.array(p)) for p in pts):
+        if on_original.along(e, 9):
             fs = sorted(fs)
             for j in fs[1:]:
                 parent[find(j)] = find(fs[0])
@@ -313,11 +435,11 @@ def _regions(job, cutters):
     for i in range(len(faces)):
         groups.setdefault(find(i), []).append(i)
     groups = list(groups.values())
-    picked_face = min(range(len(faces)), key=lambda i: faces[i].closest_point(ref)[1])
+    picked_face = _Nearest(faces)(ref)[0]
     picked = next(gi for gi, g in enumerate(groups) if picked_face in g)
     sides = []
     for g in groups:
-        f = max((faces[i] for i in g), key=lambda fc: fc.area(1e-3))
+        f = _largest((faces[i] for i in g), 1e-3)
         p = _inner_point(f)          # not on an edge, where the side is ambiguous
         sides.append(tuple(c.inside(p) for c in cutters))
     return b, faces, groups, picked, sides
@@ -328,7 +450,9 @@ def _near_edges(brep, tol, skip=()):
     out)? Sampled finely: a 48-point polyline sags off a curved edge by more
     than tol."""
     skip = set(skip)
-    return _near_polys([p for p in (_edge_poly(e, 400) for e in brep.edges() if e not in skip) if len(p)], tol)
+    on = _OnEdges([e for e in brep.edges() if e not in skip], 400, tol)
+    on.brep = brep                # (sampled when asked: the body must last, and stay where it is)
+    return on
 
 
 def _near_polys(polys, tol):
@@ -347,25 +471,26 @@ def _near_polys(polys, tol):
     return on
 
 
-def _rejoin_runs(lp, segs, original, tol):
+def _rejoin_runs(lp, segs, original, tol, known):
     """The loop lp (indices into segs: (edge, forward, start, end)) with runs
     of consecutive pieces of ONE original edge -- split where a cut crossed
     it, at a point that is no vertex of the original -- given back as that
     edge's own curve over their range (a curve in place of the indices).
-    Plain indices for everything else. Open original edges only."""
+    Plain indices for everything else. Open original edges only. known: an
+    empty dict, the same one for every loop on this original."""
     np = _np()
-    oedges = original.edges()
-    overts = [np.array(e.point_at(t), float) for e in oedges for t in e.parameter_range()]
+    if not known:
+        known["edges"] = original.edges()
+        known["ends"] = np.array([e.point_at(t) for e in known["edges"] for t in e.parameter_range()], float)
+    oedges, overts = known["edges"], known["ends"]
 
     def owner(j):
         e = segs[j][0]
         t0, t1 = e.parameter_range()
         best = None
         for f in (0.25, 0.5, 0.75):
-            q = tuple(map(float, e.point_at(t0 + f * (t1 - t0))))
-            ds = [oe.closest_point(q)[2] for oe in oedges]
-            k = int(np.argmin(ds))
-            if ds[k] > 10 * tol or (best is not None and k != best):
+            k, d = known["nearest"](e.point_at(t0 + f * (t1 - t0)))
+            if d > 10 * tol or (best is not None and k != best):
                 return None
             best = k
         oe = oedges[best]
@@ -375,9 +500,11 @@ def _rejoin_runs(lp, segs, original, tol):
         return best
 
     def joint(p):
-        return not any(np.linalg.norm(p - v) <= 10 * tol for v in overts)
+        return not (len(overts) and np.min(np.linalg.norm(overts - p, axis=1)) <= 10 * tol)
 
     try:
+        if "nearest" not in known:
+            known["nearest"] = _Nearest(oedges)
         own = [owner(j) for j in lp]
     except Exception:
         return list(lp)
@@ -443,38 +570,39 @@ def heal_cut_seams(b, original, skip_edges=(), keep=None):
     from trimext import brep_tol
     btol = brep_tol(1e-5, size)      # not the kernel's 0.01: stitched below, short edges stay apart
     on_original = _near_edges(original, 10 * tol, skip_edges)
-    if keep is not None:          # cut edges that stay (Imprint): they count as original
-        on_old, on_keep = on_original, _near_polys(keep, 10 * tol)
-        on_original = lambda pt: on_old(pt) or on_keep(pt)  # noqa: E731
+    on_keep = _near_polys(keep, 10 * tol) if keep is not None else None    # cut edges that stay (Imprint)
 
     def key(e):
         m = _edge_mid(e)
         return None if m is None else tuple(round(float(v) / tol) for v in m)
 
     faces = b.faces()
-    skeys = []
-    for f in faces:
-        try:
-            skeys.append(_surface_key(f.surface()))
-        except Exception:
-            skeys.append(None)
+    skeys = {}
+
+    def skey(i):
+        if i not in skeys:
+            try:
+                skeys[i] = _surface_key(faces[i].surface())
+            except Exception:
+                skeys[i] = None
+        return skeys[i]
     ofaces = original.faces()
-    okeys = {}
+    nearest, okeys = [], {}
 
     def origin(i):
         """Index of the original face piece i lies on (None: none clearly)."""
         if i not in okeys:
             try:
-                p = tuple(map(float, _inner_point(faces[i])))
-                ds = [of.closest_point(p)[1] for of in ofaces]
-                j = int(np.argmin(ds))
-                okeys[i] = j if ds[j] <= 10 * tol else None
+                if not nearest:
+                    nearest.append(_Nearest(ofaces))
+                j, d = nearest[0](_inner_point(faces[i]))
+                okeys[i] = j if d <= 10 * tol else None
             except Exception:
                 okeys[i] = None
         return okeys[i]
 
     def same_surface(i, j):
-        if skeys[i] is not None and skeys[i] == skeys[j]:
+        if skey(i) is not None and skey(i) == skey(j):
             return True
         return origin(i) is not None and origin(i) == origin(j)
 
@@ -497,11 +625,12 @@ def heal_cut_seams(b, original, skip_edges=(), keep=None):
             i = parent[i]
         return i
     for k, us in uses.items():
-        if len(us) != 2 or us[0][1] == us[1][1] or not same_surface(us[0][0], us[1][0]):
+        if len(us) != 2 or us[0][1] == us[1][1]:
             continue
-        pts = _edge_poly(edge_of[k], 7)[1:-1]
-        if pts and all(on_original(np.array(p)) for p in pts):
+        if on_original.along(edge_of[k], 7, on_keep):
             continue                               # an original edge: the seam of a revolve
+        if not same_surface(us[0][0], us[1][0]):   # (last: the costly test, left to the few cut edges)
+            continue
         seams.add(k)
         parent[find(us[0][0])] = find(us[1][0])
     if not seams:
@@ -509,7 +638,7 @@ def heal_cut_seams(b, original, skip_edges=(), keep=None):
     clusters = {}
     for i in range(len(faces)):
         clusters.setdefault(find(i), []).append(i)
-    merged, drop = [], []
+    merged, drop, known = [], [], {}
     for members in clusters.values():
         if not any(k in seams for k, us in uses.items() if us[0][0] in members):
             continue
@@ -582,7 +711,7 @@ def heal_cut_seams(b, original, skip_edges=(), keep=None):
                 curves, sizes = [], []
                 for lp in loops_try:
                     n0 = len(curves)
-                    for item in _rejoin_runs(lp, segs, original, tol):
+                    for item in _rejoin_runs(lp, segs, original, tol, known):
                         if not isinstance(item, int):    # a piece of an original edge, rejoined
                             curves.append(item)
                             continue
@@ -595,7 +724,7 @@ def heal_cut_seams(b, original, skip_edges=(), keep=None):
                             Pc, Wt = Pc[::-1], (list(Wt)[::-1] if Wt else None)
                         curves.append(ext.curve_from_cvs(d["degree"], Pc, U, list(Wt) if Wt else None))
                     sizes.append(len(curves) - n0)
-                one = len({skeys[i] for i in members}) == 1 and skeys[members[0]] is not None
+                one = len({skey(i) for i in members}) == 1 and skey(members[0]) is not None
                 carrier = faces[members[0]].surface() if one else ofaces[origin(members[0])].surface()
                 sd = ext.surface_cvs(carrier)
                 surf = ext.surface_from_cvs(sd["degree_u"], sd["degree_v"], list(sd["points"]), list(sd["knots_u"]),
@@ -671,6 +800,7 @@ def job_trim(job):
         side rule of the clicked one."""
         np = _np()
         owner = {i: gi for gi, g in enumerate(groups) for i in g}
+        nearest = _Nearest(faces)
         label, by_side = {}, {}
         none = tuple(None for _ in sides[picked])
         for mk in marks:
@@ -678,9 +808,7 @@ def job_trim(job):
             side = tuple(mk[2]) if len(mk) > 2 and mk[2] is not None else None
             if side is not None and side != none:
                 by_side[side] = by_side.get(side, False) or keep
-            q = tuple(float(x) for x in pt)
-            fi = min(range(len(faces)), key=lambda i: faces[i].closest_point(q)[1])
-            gi = owner[fi]
+            gi = owner[nearest(pt)[0]]
             if side is not None and sides[gi] != side:
                 continue           # the cut changed (Cut flipped): that point now lies in another kind of region
             label.setdefault(gi, keep)
@@ -717,7 +845,7 @@ def job_trim(job):
             drop = [f for i, f in enumerate(faces) if not any(i in groups[gi] for gi in out_g)]
             if drop:
                 ext.delete_faces(b, drop)
-            results[act] = heal_cut_seams(b, world_brep(job, "target"))
+            results[act] = heal_cut_seams(b, _world_copy(job, "target"))
             continue
         sel = chosen(groups, picked, sides)
         info["selected"] = len(sel)
@@ -734,7 +862,7 @@ def job_trim(job):
                 raise RuntimeError("that would remove the whole surface")
         if drop:
             ext.delete_faces(b, drop)
-        results[act] = heal_cut_seams(b, world_brep(job, "target"))
+        results[act] = heal_cut_seams(b, _world_copy(job, "target"))
     out = {"info": info, "extended": job.get("extended", [])}
     for act, b in results.items():
         save(to_local(b, job.get("xforms", {}).get("target")), job["out"][act])
@@ -742,12 +870,20 @@ def job_trim(job):
     return out
 
 
-def _foot(surf, q):
+def _foot_seeds(surf):
+    """The 17 x 17 points a foot on surf is looked for from: (u values, v values, points)."""
+    np = _np()
+    gu, gv = (np.linspace(a, b, 17) for a, b in (surf.u_domain(), surf.v_domain()))
+    return gu, gv, np.array([surf.evaluate(u, v) for u in gu for v in gv], float)
+
+
+def _foot(surf, q, seeds=None):
+    """(u, v) of the point of surf nearest q. seeds: _foot_seeds(surf), for many points on one surface."""
     np = _np()
     (u0, u1), (v0, v1) = surf.u_domain(), surf.v_domain()
-    best = min(((np.linalg.norm(np.array(surf.evaluate(u, v)) - q), u, v)
-                for u in np.linspace(u0, u1, 17) for v in np.linspace(v0, v1, 17)))
-    _, u, v = best
+    gu, gv, G = seeds or _foot_seeds(surf)
+    k = int(np.argmin(((G - q) ** 2).sum(axis=1)))
+    u, v = gu[k // 17], gv[k % 17]
     for _ in range(40):
         pt, su, sv = surf.derivatives(u, v)
         r = np.array(pt) - q
@@ -777,13 +913,17 @@ def _normal_sheet(d, base, h):
     W = np.array(d["weights"], float) if d.get("weights") else np.ones(len(P))
     c = curve(d)
     faces = base.faces()
+    surfs = {}                                      # face index -> (surface, its seeds)
     N = []
     for i in range(len(P)):
         g = sum(U[i + 1:i + p + 1]) / p
         q = np.array(c.evaluate(g), float)
-        f = min(faces, key=lambda fc: fc.closest_point(tuple(q))[1])
-        s = f.surface()
-        u, v = _foot(s, q)
+        k = min(range(len(faces)), key=lambda j: faces[j].closest_point(tuple(q))[1]) if len(faces) > 1 else 0
+        if k not in surfs:
+            s = faces[k].surface()
+            surfs[k] = (s, _foot_seeds(s))
+        s, seeds = surfs[k]
+        u, v = _foot(s, q, seeds)
         _, su, sv = s.derivatives(u, v)
         n = np.cross(su, sv)
         N.append(n / (np.linalg.norm(n) or 1.0))
@@ -1220,15 +1360,17 @@ def _poly_dist(q, P):
     return float(np.min(np.linalg.norm(P[:-1] + seg * t[:, None] - q, axis=1)))
 
 
-def _free_ends(target, cutter, edge_polys, tol):
+def _free_ends(target, cutter, edge_polys, tol, curves=None):
     """End points of the intersection curves of target and cutter that lie
     inside the target (not on one of its edges): where the cut stops short
-    and the cutter has to go on. None when they do not intersect at all."""
+    and the cutter has to go on. None when they do not intersect at all.
+    curves: their intersection curves, when known."""
     np = _np()
-    try:
-        curves = sm.intersect_breps(target, cutter)[0]
-    except Exception:
-        return None
+    if curves is None:
+        try:
+            curves = sm.intersect_breps(target, cutter)[0]
+        except Exception:
+            return None
     if not curves:
         return None
     tips = []
@@ -1274,15 +1416,16 @@ def _target_size(target):
     return float(np.linalg.norm(hi - lo)) or 1.0
 
 
-def extended_surface_cutter(target, cutter):
+def extended_surface_cutter(target, cutter, met=None):
     """The cutting surface, extended at the boundaries where its cut stops
     inside the target until the cut reaches the target's edges (or the
     longest extension tried). A cutter that already cuts across, or that is
-    not a single surface, comes back as it is. Returns (brep, edges extended)."""
+    not a single surface, comes back as it is. met: the intersection curves
+    of the two, when known. Returns (brep, edges extended)."""
     size = _target_size(target)
     tol = 1e-3 * size
     polys = _edge_polys(target)
-    ends = _free_ends(target, cutter, polys, tol)
+    ends = _free_ends(target, cutter, polys, tol, met)
     if not ends or cutter.face_count() != 1:
         return cutter, []
     s0 = cutter.faces()[0].surface()      # a trimmed cutter: its whole surface first
@@ -1462,7 +1605,7 @@ class PullCutter(SurfaceCutter):
         self.sheets = pull_sheets(target, data)
         P, N = [], []
         for sh in self.sheets:
-            arr = sh.tessellate(chord_height_tolerance=0.0005).to_numpy_arrays()
+            arr, _ = mesh_arrays(sm, sh, chord_height_tolerance=0.0005)
             P.append(arr["points"].astype(float))
             N.append(arr["normals"].astype(float))
         self.P, self.N = np.concatenate(P), np.concatenate(N)
@@ -1506,7 +1649,7 @@ def build_cutters(job, strict):
     across (job['extended'] lists what was). strict: a cutting surface that
     misses the target is an error (Trim), else it is left out (Split)."""
     extend = job.get("extend", False)
-    target = world_brep(job, "target")
+    target = _world_copy(job, "target")
     cutters, extended = [], []
     for i, c in enumerate(job.get("curves", [])):
         if _pulled(target, c):
@@ -1529,8 +1672,9 @@ def build_cutters(job, strict):
                 extended.append({"curve": i, "ends": ends})
         cutters.append(CurveCutter(c, direction, job.get("reach", "BOTH")))
     for key in job.get("cutter_breps", []):
-        cut = world_brep(job, key)
-        if not sm.intersect_breps(target, cut)[0]:
+        cut = _world_copy(job, key)
+        met = sm.intersect_breps(target, cut)[0]
+        if not met:
             if strict:
                 raise RuntimeError("cutter surface does not intersect the target")
             continue
@@ -1542,7 +1686,7 @@ def build_cutters(job, strict):
             else:
                 brep = None
         elif extend:
-            brep, edges = extended_surface_cutter(target, cut)
+            brep, edges = extended_surface_cutter(target, cut, met)
             if edges:
                 extended.append({"surface": key, "edges": edges})
             else:
@@ -1562,17 +1706,19 @@ def _inner_point(f, n=13):
         surf = f.surface()
         E = [np.array(p) for p in (_edge_poly(e, 64) for e in f.edges()) if len(p)]
         E = np.vstack(E) if E else None
-        best, best_d = None, -1.0
-        for u in np.linspace(u0, u1, n + 2)[1:-1]:
-            for v in np.linspace(v0, v1, n + 2)[1:-1]:
-                if f.classify_uv(float(u), float(v)) != "inside":
-                    continue
-                p = np.array(surf.evaluate(float(u), float(v)))
-                d = float(np.min(np.linalg.norm(E - p, axis=1))) if E is not None else 0.0
-                if d > best_d:
-                    best, best_d = p, d
-        if best is not None:
-            return best
+        at = [(float(u), float(v)) for u in np.linspace(u0, u1, n + 2)[1:-1] for v in np.linspace(v0, v1, n + 2)[1:-1]]
+        if E is None:
+            at = [uv for uv in at if f.classify_uv(*uv) == "inside"]
+            if at:
+                return np.array(surf.evaluate(*at[0]))
+        else:
+            # every point's distance first, then the trim test from the farthest on: it is asked a few times
+            P = np.array([surf.evaluate(*uv) for uv in at], float)
+            d = np.concatenate([np.min(np.linalg.norm(E[None] - p[:, None], axis=2), axis=1)
+                                for p in np.array_split(P, max(1, len(P) * len(E) // 200000))])
+            for i in np.argsort(-d, kind="stable").tolist():
+                if f.classify_uv(*at[i]) == "inside":
+                    return P[i]
     except Exception:
         pass
     return np.array(f.interior_point())
@@ -1826,6 +1972,100 @@ def _solid_cells(b, caps, size):
     return result
 
 
+ROUGH_ACC = 0.1          # a few per cent off at most, where 1e-3 took up to 100 times as long
+ROUGH_SHARE = 0.85       # rough areas nearer than this to the largest are measured again properly
+
+
+def _largest(faces, *acc):
+    """The face of the largest area(*acc). Most are ruled out by a rough area."""
+    faces = list(faces)
+    if len(faces) > 1:
+        rough = [f.area(ROUGH_ACC) for f in faces]
+        top = max(rough)
+        faces = [f for f, a in zip(faces, rough) if a >= ROUGH_SHARE * top]
+    return faces[0] if len(faces) == 1 else max(faces, key=lambda f: f.area(*acc))
+
+
+def _reach(f, n=17):
+    """At least a face's area, nearly always: that of its surface over a grid of points, as far as the grid's cells
+    reach into the face's box (the trims only take away)."""
+    np = _np()
+    srf = f.surface()
+    (u0, u1), (v0, v1) = srf.u_domain(), srf.v_domain()
+    P = np.array([[srf.evaluate(u, v) for v in np.linspace(v0, v1, n).tolist()]
+                  for u in np.linspace(u0, u1, n).tolist()], float).reshape(n, n, 3)
+    A, B, C, D = P[:-1, :-1], P[1:, :-1], P[1:, 1:], P[:-1, 1:]
+    area = np.linalg.norm(np.cross(B - A, C - A), axis=2) + np.linalg.norm(np.cross(C - A, D - A), axis=2)
+    Q = np.stack([A, B, C, D])
+    lo, hi = Q.min(axis=0), Q.max(axis=0)
+    pad = 0.1 * np.linalg.norm(hi - lo, axis=2)[..., None]              # (a cell bulges out of its corners' box)
+    a, b = (np.array(x, float) for x in f.bounding_box())
+    inside = np.all((lo - pad <= b) & (hi + pad >= a), axis=2)
+    return 0.55 * float(area[inside].sum())                             # (a half, and a tenth more for the bends)
+
+
+def _fill_trims(b, faces):
+    """Have the kernel make the UV trim curves the faces lack (stitching and booleans leave them out). Measuring a face
+    does that, and they are saved with the body. Which faces lack any is found on a copy: classify_uv makes them too,
+    much faster, but fits them a little otherwise."""
+    left = ext.count_missing_uv_trims(b)
+    if not left:
+        return
+    probe = b.copy()
+    rest = []
+    for f, p in zip(b.faces(), probe.faces()):
+        if not any(f == g for g in faces):
+            continue
+        try:                               # (nothing is made for a point outside the surface's range)
+            (u0, u1), (v0, v1) = p.surface().u_domain(), p.surface().v_domain()
+            p.classify_uv(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+        except Exception:
+            pass
+        now = ext.count_missing_uv_trims(probe)
+        if now < left:
+            f.area(10.0)                   # (the roughest measure: the trims are the same)
+        else:
+            rest.append(f)
+        left = now
+        if not left:
+            return
+    def points(f):
+        d = ext.surface_cvs(f.surface())
+        return d["count_u"] * d["count_v"]
+
+    # some are still missing (flat faces' mostly): the faces they could be of, the simplest first, until none is
+    for f in sorted(rest, key=points):
+        if not ext.count_missing_uv_trims(b):
+            return
+        f.area(10.0)
+
+
+def _widest(b, faces=None):
+    """max(faces, key=area()) of a B-rep, asking the kernel for few areas (several ms each on a free-form face): in
+    the order of what they could have at most, until none that is left could have more. faces: of b, all by default."""
+    faces = list(b.faces() if faces is None else faces)
+    try:
+        _fill_trims(b, faces)
+        reach = [_reach(f) for f in faces]
+    except Exception:
+        return max(faces, key=lambda f: f.area())
+    best = None                            # (area, first place): of equal ones the first, as max does
+    for i in sorted(range(len(faces)), key=lambda i: -reach[i]):
+        if best is not None and reach[i] < best[0]:
+            break
+        a = faces[i].area()
+        if best is None or a > best[0] or (a == best[0] and i < best[1]):
+            best = a, i
+    return faces[best[1]]
+
+
+def _areas_to_sort(parts):
+    """The parts' areas, good enough to sort them by: rough, those near another's measured again properly."""
+    rough = [p.area(ROUGH_ACC) for p in parts]
+    return [p.area() if any(j != i and min(a, o) >= ROUGH_SHARE * max(a, o) for j, o in enumerate(rough)) else a
+            for i, (p, a) in enumerate(zip(parts, rough))]
+
+
 def _cell_brep(b, caps, cell, tol):
     """One piece of a split solid: its faces of b and of the caps stitched
     into a closed body."""
@@ -1845,15 +2085,17 @@ def _cell_brep(b, caps, cell, tol):
     res = sm.stitch_advanced(part, tol, squeeze_small_edges=False, making_manifold_solid=True)
     out = res[0]
     try:
-        sm.unify_normals(out, max(out.faces(), key=lambda f: f.area()), 100)
+        sm.unify_normals(out, _largest(out.faces()), 100)
     except Exception:
         pass
     try:
         h = sm.heal_brep(out)
-        if h is not None and h.is_manifold_solid() and abs(h.volume(1e-6)) > 0:
-            out = h
+        # (before the save in any case: volume() also gives edges the trim curves the kernel left out)
+        if h is not None and h.is_manifold_solid() and abs(h.volume(ROUGH_ACC)) > 0:
+            return h
     except Exception:
         pass
+    _volume(out, ROUGH_ACC)
     return out
 
 
@@ -1896,22 +2138,17 @@ def _job_split_solid(job, cutters, solid):
         save(to_local(part, x), job["out"]["KEEP"] if "KEEP" in job.get("out", {})
              else os.path.join(job["out_dir"], "out_KEEP.sm"))
         return {"regions": len(cells), "solid": True, "closed": bool(part.is_manifold_solid())}
-    areas, points, closed, volumes = [], [], [], []
+    parts, points, closed = [], [], []
     for gi, cell in enumerate(cells):
         part = _cell_brep(b, caps, cell, tol)
-        f = max(part.faces(), key=lambda fc: fc.area(1e-3))
-        points.append([float(v) for v in _inner_point(f)])
-        ok = bool(part.is_manifold_solid())
-        closed.append(ok)
-        try:
-            volumes.append(abs(float(part.volume(1e-6))) if ok else 0.0)
-        except Exception:
-            volumes.append(0.0)
-        areas.append(part.area())
+        points.append([float(v) for v in _inner_point(_largest(part.faces(), 1e-3))])
+        closed.append(bool(part.is_manifold_solid()))
+        parts.append(part)
+    areas = _areas_to_sort(parts)
+    for gi, part in enumerate(parts):
         save(to_local(part, x), os.path.join(job["out_dir"], f"out_region{gi}.sm"))
     return {"regions": len(cells), "areas": areas, "extended": job.get("extended", []), "points": points,
-            "sides": [[None] * len(cutters) for _ in cells], "picked": 0, "solid": True, "closed": closed,
-            "volumes": volumes}
+            "sides": [[None] * len(cutters) for _ in cells], "picked": 0, "solid": True, "closed": closed}
 
 
 def job_split(job):
@@ -1941,7 +2178,7 @@ def job_split(job):
     x = job.get("xforms", {}).get("target")
     areas, points = [], []
     for g in groups:   # a point inside each region (world), the one its side is judged at
-        f = max((faces[i] for i in g), key=lambda fc: fc.area(1e-3))
+        f = _largest((faces[i] for i in g), 1e-3)
         points.append([float(v) for v in _inner_point(f)])
     for gi, g in enumerate(groups):
         part = b.copy()
@@ -1989,7 +2226,7 @@ def job_join(job):
     # consistent face orientation (stitched sheets can come in flipped; the
     # fillet then cannot tell which side of an edge is outside)
     try:
-        start = max(b.faces(), key=lambda f: f.area())
+        start = _widest(b)
         sm.unify_normals(b, start, 100)
     except Exception:
         pass
@@ -2003,7 +2240,7 @@ def job_join(job):
         # region yet; healing turns it into a real solid with a volume
         try:
             h = sm.heal_brep(b)
-            v = h.volume(1e-6) if h is not None else 0.0
+            v = h.volume(REPORT_ACC) if h is not None else 0.0
             if h is not None and abs(v) > 0:
                 b, volume = h, abs(v)
         except Exception:
@@ -2017,13 +2254,17 @@ def _edge_copy(e):
     """A fresh exact copy of edge e's curve over its own range (the cap faces
     adopt the curves they are given, so never the brep's own). The range is cut
     out by knot insertion when the edge uses only part of its curve."""
+    return _curve_span(e.curve(), *e.parameter_range())
+
+
+def _curve_span(c, t0, t1):
+    """An exact copy of curve c between its parameters t0 < t1 (knot insertion)."""
     np = _np()
-    d = ext.curve_cvs(e.curve())
+    d = ext.curve_cvs(c)
     p, U = int(d["degree"]), [float(k) for k in d["knots"]]
     P = np.array(d["points"], float)
     w = np.array(d["weights"], float) if d.get("weights") else np.ones(len(P))
     Pw = [np.append(x * wi, wi) for x, wi in zip(P, w)]
-    t0, t1 = e.parameter_range()
     span = (U[-1] - U[0]) or 1.0
     eps = 1e-12 * span
     for t, keep_left in ((t1, True), (t0, False)):    # cut the far end first: t0's knots stay put
@@ -2186,6 +2427,12 @@ def _capped(walls, tol):
     return b, len(planes)
 
 
+# Volume accuracies (relative). The kernel's time grows steeply with it on curved bodies: 1e-6 was nearly all
+# of a boolean's or a capped extrude's time (220 of 223 ms).
+REPORT_ACC = 1e-4        # a volume shown to four digits
+SIGN_ACC = 1e-3          # only whether there is an inside, and on which side
+
+
 def _volume(b, accuracy=1e-6):
     try:
         return float(b.volume(accuracy))
@@ -2207,10 +2454,9 @@ def _mesh_volume(b):
     try:
         lo, hi = (np.array(v, float) for v in b.bounding_box())
         size = float(np.linalg.norm(hi - lo)) or 1.0
-        pb, fails = b.tessellate(chord_height_tolerance=0.02 * size, curve_angle_tolerance_deg=45.0,
-                                 surface_angle_tolerance_deg=45.0, max_edge_length=0.0,
-                                 allow_partial=True, return_failures=True)
-        a = pb.to_numpy_arrays()
+        a, fails = mesh_arrays(sm, b, chord_height_tolerance=0.02 * size, curve_angle_tolerance_deg=45.0,
+                               surface_angle_tolerance_deg=45.0, max_edge_length=0.0,
+                               allow_partial=True, return_failures=True)
         P, f = np.asarray(a["points"], float), np.asarray(a["faces"])
         if not fails and len(f) and len(f) % 4 == 0 and np.all(f[0::4] == 3):
             T = f.reshape(-1, 4)[:, 1:]
@@ -2239,12 +2485,12 @@ def job_cap_solid(job):
     tol = 1e-6 * (float(np.linalg.norm(hi - lo)) or 1.0)
     def build(ws):
         b, caps = _capped(ws, tol)
-        v = _volume(b)
+        v = _volume(b, SIGN_ACC)
         if abs(v) <= 0:               # no inside region yet: the healer makes one
             try:
                 h = sm.heal_brep(b)
                 if h is not None and h.face_count() and h.is_manifold_solid():
-                    b, v = h, _volume(h)
+                    b, v = h, _volume(h, SIGN_ACC)
             except Exception:
                 pass
         return b, caps, v
@@ -2450,7 +2696,7 @@ def _swept_solid(sheet, start, vec, tol):
         pass
     if not b.is_manifold_solid():
         raise RuntimeError("the swept face does not close into a solid")
-    if _volume(b) < 0:
+    if _volume(b, SIGN_ACC) < 0:
         b = sm.heal_brep(b) or b
     return b, (b0, b1, walls)
 
@@ -6470,10 +6716,16 @@ def job_boolean(job):
                 raise RuntimeError(f"nothing left: {names.get(k, k)} encloses the whole body")
             raise RuntimeError(f"the boolean with {names.get(k, k)} gave an empty result")
         res = out
+    # the trim curves in the faces' (u, v) that the boolean left out of the result's edges, before the save. The
+    # volume makes them too, but takes up to ten times as long, and only the message without history shows it.
+    volume = 0.0
     try:
-        volume = abs(float(res.volume(1e-6)))
+        if job.get("volume", True):
+            volume = abs(float(res.volume(REPORT_ACC)))
+        else:
+            _fill_trims(res, res.faces())
     except Exception:
-        volume = 0.0
+        pass
     save(to_local(res, job.get("xforms", {}).get(job.get("into"))), job["out"]["result"])
     return {"faces": res.face_count(), "volume": volume}
 
@@ -6603,13 +6855,13 @@ def job_boundary_fill(job):
                                "around the one you want")
         raise RuntimeError(f"the pieces do not close up ({n_open} open edges)")
     try:
-        sm.unify_normals(b, max(b.faces(), key=lambda f: f.area()), 100)
+        sm.unify_normals(b, _widest(b), 100)
     except Exception:
         pass
     volume = 0.0
     try:
         h = sm.heal_brep(b)
-        v = h.volume(1e-6) if h is not None else 0.0
+        v = h.volume(REPORT_ACC) if h is not None else 0.0
         if h is not None and abs(v) > 0:
             b, volume = h, abs(v)
     except Exception:
@@ -6630,7 +6882,8 @@ def job_unjoin(job):
         pf = part.faces()
         ext.delete_faces(part, [f for j, f in enumerate(pf) if j != i])
         save(part, os.path.join(job["out_dir"], f"out_face{i}.sm"))
-        areas.append(part.area())
+        if job.get("areas", True):
+            areas.append(part.area())
     return {"faces": n, "areas": areas}
 
 
@@ -6921,7 +7174,7 @@ def _section_edge_fillet(b, sel, chord, shape, soft=None, setback=None):
         if _shared_edges(r) - before < 2 * len(fillets):
             raise RuntimeError("the chord fillet did not stitch to both faces")
         try:
-            sm.unify_normals(r, max(r.faces(), key=lambda fc: fc.area()), 100)
+            sm.unify_normals(r, _widest(r), 100)
         except Exception:
             pass
         r = _healed_if_rejected(r)
@@ -7206,6 +7459,38 @@ def _exact_tool_fillets(b, sel, r):
     return x
 
 
+def _rim_fillet(b, sel, r):
+    """(b with its rim sel filleted exactly at radius r, None), where sel is
+    one face's whole outline and free-form patches joined by tangent seams
+    are beside it (a cut through a SubD to BREP body), or (None, why not):
+    None when it is not such a rim, else what keeps the ball from rolling
+    round (rimfillet.NoFit). The kernel fails there on many radii that fit
+    (SM_ERR 1001), and its result is kinked by 5-35 deg."""
+    np = _np()
+    if len(sel) < 2 or any(len(e.faces()) != 2 for e in sel):
+        return None, None
+
+    def free_form(f):
+        s = f.surface()
+        if s.is_planar():
+            return False
+        w = ext.surface_cvs(s).get("weights")
+        return not w or max(w) - min(w) <= 1e-9 * max(w)
+    if not any(free_form(f) for e in sel for f in e.faces()):
+        return None, None                      # (planes, cylinders, ...: the kernel is exact there)
+    import rimfillet
+    lo, hi = (np.array(v, float) for v in b.bounding_box())
+    size = float(np.linalg.norm(hi - lo)) or 1.0
+    try:
+        return rimfillet.build(sys.modules[__name__], b, sel, float(r), size)[0], None
+    except rimfillet.NotARim:
+        return None, None
+    except rimfillet.NoFit as exc:
+        return None, str(exc)
+    except Exception:
+        return None, None
+
+
 def _edge_fillet_out(job, b_ring, r, n_edges, exact=False):
     """job_edge_fillet's result for a finished fillet r (saved)."""
     new_faces = []
@@ -7213,13 +7498,585 @@ def _edge_fillet_out(job, b_ring, r, n_edges, exact=False):
         on_in = _input_test(b_ring)
         for f in r.faces():
             if not on_in(f):
-                q = f.interior_point()
+                try:
+                    q = f.interior_point()
+                except Exception:             # (a sliver)
+                    continue
                 new_faces.append([float(q.x), float(q.y), float(q.z)] if hasattr(q, "x") else [float(x) for x in q])
     except Exception:
         new_faces = []
     save(to_local(r, job.get("xforms", {}).get("target")), job["out"]["result"])
     return {"edges": n_edges, "faces": r.face_count(), "solid": _is_solid(r), "new_faces": new_faces,
             "rings": [], "rims_only": False, "exact": exact}
+
+
+def _open_end_cut(S, pa, pb, rim_pts, tol):
+    """A curve on the surface S from pa to pb (both on it): where S meets the
+    plane of the open rim near them (rim_pts, when they lie in a plane), else
+    the straight line between their uv points."""
+    np = _np()
+    uv = []
+    for p in (pa, pb):
+        _, uvs, _ = sm.surface_closest_point(S, tuple(map(float, p)))
+        uv.append(np.array(_uvxy(uvs[0]), float))
+    ev = lambda w: np.array(sm.evaluate_surface_point(S, float(w[0]), float(w[1])), float)
+    plane = None
+    Q = np.vstack([rim_pts, pa, pb]) if len(rim_pts) else np.array([pa, pb])
+    if len(Q) >= 4:
+        c = Q.mean(axis=0)
+        _, sv, vt = np.linalg.svd(Q - c)
+        if sv[2] < 1e-3 * max(sv[0], 1e-300) * np.sqrt(len(Q)):
+            plane = (c, vt[2])
+    dc = uv[1] - uv[0]
+    m = np.array([-dc[1], dc[0]])
+    (u0, u1), (v0, v1) = S.u_domain(), S.v_domain()
+    pts = [np.array(pa, float)]
+    for t in np.linspace(0.0, 1.0, 17)[1:-1]:
+        w = uv[0] + t * dc
+        if plane is not None:            # slide across the chord in uv onto the rim's plane
+            c, n = plane
+            g = lambda s: float(n @ (ev(w + s * m) - c))
+            s0, s1 = 0.0, 1e-3
+            g0, g1 = g(s0), g(s1)
+            for _ in range(30):
+                if abs(g1) < tol or abs(g1 - g0) < 1e-300:
+                    break
+                s0, s1, g0 = s1, s1 - g1 * (s1 - s0) / (g1 - g0), g1
+                g1 = g(s1)
+            if abs(g1) < 1e2 * tol:
+                w = w + s1 * m
+        w = np.array([min(max(w[0], u0), u1), min(max(w[1], v0), v1)])
+        pts.append(ev(w))
+    pts.append(np.array(pb, float))
+    return sm.create_curve_interp_points([tuple(map(float, p)) for p in pts])
+
+
+def _trim_open_ends(before, r, size):
+    """r with each fillet face cut back at the input's open rim: where a
+    fillet runs out at a boundary of an open sheet the kernel carries it on
+    past the rim, along the edge's continuation (12.7 m below a tube's open
+    end, Proto_nurbs-01.blend), while the faces beside it stop there. Each run
+    of the fillet face's open edges that leaves the rim is replaced by one
+    curve on its surface between the run's ends. r itself when there is none
+    (or it can't be done)."""
+    np = _np()
+    tol = 1e-6 * size
+    rim = [e for e in before.edges() if len(e.faces()) == 1]
+    if not rim:
+        return r
+
+    def off_rim(p):
+        p = tuple(map(float, p))
+        return min(float(e.closest_point(p)[2]) for e in rim) > 1e3 * tol
+
+    def ends(e):
+        t0, t1 = e.parameter_range()
+        return np.array(e.point_at(t0), float), np.array(e.point_at(t1), float)
+
+    try:
+        on_in = _input_test(before)
+        c = r.copy()
+        bad = [e for e in c.edges() if len(e.faces()) == 1 and not on_in(e.faces()[0])
+               and any(off_rim(p) for p in ends(e))]
+        if not bad:
+            return r
+        is_bad = lambda x: any(x == y for y in bad)
+        faces = []
+        for e in bad:
+            if not any(e.faces()[0] == f for f in faces):
+                faces.append(e.faces()[0])
+        rim_pts = np.array([e.point_at(t) for e in rim for t in np.linspace(*e.parameter_range(), 9)], float)
+        built = []
+        for f in faces:
+            S = f.surface()
+            loops = []
+            for loop in f.boundary_loops():
+                loop = list(loop)
+                k = next((i for i in range(len(loop)) if is_bad(loop[i - 1][0]) and not is_bad(loop[i][0])), 0)
+                loop = loop[k:] + loop[:k]          # from the edge after the run left out: one chain
+                good = [_edge_copy(x) for x, _ in loop if not is_bad(x) and x.length() > tol]
+                if len(good) > 1:          # the first curve turned to run on into the next (_chain goes from its end)
+                    e0 = np.array(good[0].end_point(), float)
+                    if min(float(np.linalg.norm(e0 - np.array(p(), float)))
+                           for p in (good[1].start_point, good[1].end_point)) > 1e3 * tol:
+                        good[0] = _reversed_curve(good[0])
+                if len(good) == len(loop):
+                    ch = _chain(good, 1e3 * tol)
+                else:
+                    ch = _chain(good, 1e3 * tol)
+                    if ch is None:
+                        return r
+                    pa = np.array(ch[-1].end_point(), float)      # the run left out: from the chain's
+                    pb = np.array(ch[0].start_point(), float)     # end back to its start
+                    near = rim_pts[np.linalg.norm(rim_pts - 0.5 * (pa + pb), axis=1)
+                                   < 3.0 * float(np.linalg.norm(pb - pa)) + 1e2 * tol]
+                    ch = ch + [_open_end_cut(S, pa, pb, near, tol)]
+                if ch is None:
+                    return r
+                loops.append(ch)
+            srf = ext.surface_from_cvs(*_srf_tuple(ext.surface_cvs(S)))
+            srf = _cut_to_curves(srf, [x for l in loops for x in l])
+            built.append(ext.trim_surface_with_3d_curves_tol(srf, [len(l) for l in loops],
+                                                            [x for l in loops for x in l], 10 * tol, 1e2 * tol))
+        n = c.face_count()
+        ext.delete_faces(c, faces)
+        for nb in built:
+            ext.append_brep(c, nb)
+        c = sm.stitch_advanced(c, 10 * tol, squeeze_small_edges=False, making_manifold_solid=False)[0]
+        if c.face_count() != n:
+            return r
+        lo, hi = (np.array(v, float) for v in c.bounding_box())
+        lo0, hi0 = (np.array(v, float) for v in r.bounding_box())
+        return c if float(np.max(hi - lo)) <= float(np.max(hi0 - lo0)) else r
+    except Exception:
+        return r
+
+
+def _chain_order(sel, tol):
+    """The edges sel with each run of edges joined end to end listed in its
+    order along the run, from one end (runs in order of first appearance;
+    a run that branches keeps the order given). The kernel's fillet fails
+    (SM_ERR 1001) on a tangent chain given out of order: a click on its
+    middle edge picks [middle, one side, other side] (Proto_nurbs-01.blend)."""
+    np = _np()
+    n = len(sel)
+    if n < 3:
+        return sel
+    ends = []
+    for e in sel:
+        t0, t1 = e.parameter_range()
+        ends.append((np.array(e.point_at(t0), float), np.array(e.point_at(t1), float)))
+    adj = [[] for _ in range(n)]          # (other edge, which end of mine, which end of its)
+    for i in range(n):
+        for j in range(i + 1, n):
+            for a in (0, 1):
+                for b in (0, 1):
+                    if float(np.linalg.norm(ends[i][a] - ends[j][b])) <= tol:
+                        adj[i].append((j, a, b))
+                        adj[j].append((i, b, a))
+    out, seen = [], set()
+    for i0 in range(n):
+        if i0 in seen:
+            continue
+        comp, todo = {i0}, [i0]
+        while todo:
+            for j, _, _ in adj[todo.pop()]:
+                if j not in comp:
+                    comp.add(j)
+                    todo.append(j)
+        seen |= comp
+        order = sorted(comp)
+        # a simple run: no end shared by more than two edges
+        simple = all(sum(1 for _, a, _ in adj[i] if a == k) <= 1 for i in comp for k in (0, 1))
+        if simple and len(comp) > 2:
+            start = next((i for i in order if len({a for _, a, _ in adj[i]}) < 2), order[0])
+            run, prev = [start], None
+            while True:
+                nxt = [j for j, _, _ in adj[run[-1]] if j != prev and j not in run]
+                if not nxt:
+                    break
+                prev = run[-1]
+                run.append(nxt[0])
+            if len(run) == len(comp):
+                order = run
+        out.extend(order if simple else [i for i in range(n) if i in comp])
+    return [sel[i] for i in out]
+
+
+class _SpineLine:
+    """A straight piece carrying a fillet's crossing on past a chain's end
+    (for secfillet's Crossing: parameter_range and evaluate)."""
+
+    def __init__(self, p, q):
+        np = _np()
+        self.p, self.q = np.asarray(p, float), np.asarray(q, float)
+
+    def parameter_range(self):
+        return (0.0, 1.0)
+
+    def evaluate(self, t):
+        return tuple(float(x) for x in self.p + t * (self.q - self.p))
+
+
+class _FaceSet:
+    """Several faces answering closest_point as one (secfillet's on_faces)."""
+
+    def __init__(self, faces):
+        self.faces = list(faces)
+
+    def closest_point(self, q):
+        return min((f.closest_point(q) for f in self.faces), key=lambda x: x[1])
+
+
+def _seam_chain_layout(b, sel, tol):
+    """(vertices along the chain, side P face indices, side Q face indices,
+    [(kind, face index) at the chain's first and last vertex]) for an open
+    chain of edges whose faces run on across tangent seams (bend under
+    TANGENT_DEG) on each side: P and Q are all faces joined to the first
+    edge's two faces by such seams. An end is ("rim", None) on an open
+    sheet's boundary, ("face", i) against the one other face i there. None
+    when the chain isn't like that (closed, branching, crossed by a seam at
+    an end, ending at a corner of more faces)."""
+    np = _np()
+    faces = b.faces()
+    keys = [_face_key(f) for f in faces]
+    idx = lambda f: keys.index(_face_key(f))
+    ends = []
+    for e in sel:
+        t0, t1 = e.parameter_range()
+        ends.append((np.array(e.point_at(t0), float), np.array(e.point_at(t1), float)))
+    verts = list(ends[0])
+    if len(sel) > 1 and min(float(np.linalg.norm(ends[0][0] - q)) for q in ends[1]) <= tol:
+        verts.reverse()
+    for a, c in ends[1:]:
+        if float(np.linalg.norm(a - verts[-1])) <= tol:
+            verts.append(c)
+        elif float(np.linalg.norm(c - verts[-1])) <= tol:
+            verts.append(a)
+        else:
+            return None
+    if float(np.linalg.norm(verts[0] - verts[-1])) <= tol:
+        return None
+    smooth = lambda e: len(e.faces()) == 2 and _edge_max_bend(e) < TANGENT_DEG
+
+    def side(i0):
+        out, todo = [i0], [i0]
+        while todo:
+            for e in faces[todo.pop()].edges():
+                if smooth(e):
+                    for g in e.faces():
+                        j = idx(g)
+                        if j not in out:
+                            out.append(j)
+                            todo.append(j)
+        return out
+    f0 = [idx(f) for f in sel[0].faces()]
+    P, Q = side(f0[0]), side(f0[1])
+    if set(P) & set(Q):
+        return None
+    for e in sel:
+        a, c = (idx(f) for f in e.faces())
+        if not ((a in P and c in Q) or (a in Q and c in P)):
+            return None
+    kinds = []
+    for v in (verts[0], verts[-1]):
+        at = []
+        for e in b.edges():
+            if any(e == x for x in sel):
+                continue
+            t0, t1 = e.parameter_range()
+            if min(float(np.linalg.norm(np.array(e.point_at(t), float) - v)) for t in (t0, t1)) <= tol:
+                at.append(e)
+        if any(smooth(e) for e in at):
+            return None
+        others = {idx(g) for e in at for g in e.faces()} - set(P) - set(Q)
+        if at and all(len(e.faces()) == 1 for e in at):
+            kinds.append(("rim", None))
+        elif len(others) == 1:
+            kinds.append(("face", others.pop()))
+        else:
+            return None
+    return verts, P, Q, kinds
+
+
+def _meet_curve(S, G, end_u, tol, n=17):
+    """The curve where the fillet surface S (u along, v across) meets the
+    surface G, nearest S's end u = end_u: per v, the first sign change of
+    the distance to G (along G's normal) walking in from that end, then
+    bisection; interpolated."""
+    np = _np()
+    import secfillet
+    (u0, u1), (v0, v1) = S.u_domain(), S.v_domain()
+
+    def g(u, v):
+        p = np.array(S.derivatives(u, v)[0], float)
+        _, uvs, _ = sm.surface_closest_point(G, tuple(map(float, p)))
+        q, gu, gv = (np.array(x, float) for x in G.derivatives(*secfillet._uv(G, uvs[0])))
+        nn = np.cross(gu, gv)
+        return float((p - q) @ (nn / (np.linalg.norm(nn) or 1.0))), p
+    pts = []
+    us = np.linspace(end_u, u0 + u1 - end_u, 201)
+    for v in np.linspace(v0, v1, n):
+        prev, hit = None, None
+        for a in us:
+            ga, _ = g(a, v)
+            if prev is not None and (ga > 0) != (prev[1] > 0):
+                lo, hi, glo = prev[0], a, prev[1]
+                for _ in range(60):
+                    m = 0.5 * (lo + hi)
+                    gm, hit = g(m, v)
+                    if (gm > 0) == (glo > 0):
+                        lo, glo = m, gm
+                    else:
+                        hi = m
+                    if abs(gm) < 1e-3 * tol:
+                        break
+                break
+            prev = (a, ga)
+        if hit is None:
+            raise RuntimeError("the fillet does not reach the face at its end")
+        pts.append(hit)
+    return sm.create_curve_interp_points([tuple(map(float, q)) for q in pts])
+
+
+def _rim_crossing(c, rim, tol):
+    """(parameter, point) where curve c passes nearest the edges rim, by
+    sampling and golden section; raises when it does not reach them."""
+    np = _np()
+    t0, t1 = c.parameter_range()
+    f = lambda t: min(float(e.closest_point(tuple(map(float, c.evaluate(t))))[2]) for e in rim)
+    ts = np.linspace(t0, t1, 401)
+    i = int(np.argmin([f(t) for t in ts]))
+    a, z = ts[max(i - 1, 0)], ts[min(i + 1, len(ts) - 1)]
+    k = 0.5 * (3.0 - 5.0 ** 0.5)
+    for _ in range(60):
+        x1, x2 = a + k * (z - a), z - k * (z - a)
+        if f(x1) < f(x2):
+            z = x2
+        else:
+            a = x1
+    t = 0.5 * (a + z)
+    if f(t) > 1e2 * tol:
+        raise RuntimeError("the fillet does not reach the open rim")
+    return t, np.array(c.evaluate(t), float)
+
+
+def _seam_strip(b, sel, r, layout, size):
+    """(strip brep: the fillet surface trimmed exactly to its ends, the
+    untrimmed fillet brep, rails {"a": edge, "b": edge} of the untrimmed one,
+    end cut curves [first end, last end]) for _seam_chain_fillet; raises
+    RuntimeError when the ball leaves the faces beside the chain."""
+    np = _np()
+    import secfillet
+    verts, P, Q, kinds = layout
+    tol = 1e-6 * size
+    faces = b.faces()
+
+    def side(ids, dist):
+        part = b.copy()
+        ext.delete_faces(part, [f for j, f in enumerate(part.faces()) if j not in ids])
+        ss = []
+        for f in part.faces():
+            c = _surface_continued(f.surface(), dist, tol)
+            ss.append(c if c is not None else _surface_copy(f.surface()))
+        ext.replace_face_surfaces_keep_uv(part, ss)
+        return part
+    strip = None
+    for reach in (3.0, 2.0, 1.25):        # the crossing carried on past each end by reach r
+        d = reach * r
+        curves = [_EdgeCurve(e) for e in sel]
+        for v, e in ((verts[0], sel[0]), (verts[-1], sel[-1])):
+            t0, t1 = e.parameter_range()
+            h = 1e-6 * (t1 - t0)
+            if float(np.linalg.norm(np.array(e.point_at(t0), float) - v)) < float(np.linalg.norm(np.array(e.point_at(t1), float) - v)):
+                tng = np.array(e.point_at(t0), float) - np.array(e.point_at(t0 + h), float)
+            else:
+                tng = np.array(e.point_at(t1), float) - np.array(e.point_at(t1 - h), float)
+            curves.append(_SpineLine(v, v + d * tng / (np.linalg.norm(tng) or 1.0)))
+        A, B = side(P, 2.0 * d), side(Q, 2.0 * d)
+        try:
+            strip, _info = secfillet.build(sm, A, B, None, None, r, r, shape="CIRCULAR", curves=curves,
+                                           on_faces=(_FaceSet(A.faces()), _FaceSet(B.faces())))
+            break
+        except RuntimeError as exc:
+            last = exc
+    if strip is None:
+        raise last
+    S = strip.faces()[0].surface()
+    (u0, u1), (v0, v1) = S.u_domain(), S.v_domain()
+    rails = {k: min(strip.edges(), key=lambda e: min(f.closest_point(tuple(mid(e)))[1] for f in base.faces()))
+             for k, base in (("a", A), ("b", B))}
+    rc = {k: _edge_copy(e) for k, e in rails.items()}
+    rim = [e for e in b.edges() if len(e.faces()) == 1]
+    cuts, params = [], {"a": [], "b": []}
+    for v, (kind, fe) in zip((verts[0], verts[-1]), kinds):
+        end_u = min((u0, u1), key=lambda uu: float(np.linalg.norm(np.array(S.derivatives(uu, 0.5 * (v0 + v1))[0], float) - v)))
+        if kind == "rim":
+            near = [e for e in rim if e.closest_point(tuple(map(float, v)))[2] < 4.0 * r + 1e-3 * size]
+            ta, pa = _rim_crossing(rc["a"], near, tol)
+            tb, pb = _rim_crossing(rc["b"], near, tol)
+            pts = np.array([e.point_at(t) for e in near for t in np.linspace(*e.parameter_range(), 9)], float)
+            cut = _open_end_cut(S, pa, pb, pts, tol)
+        else:
+            G = _surface_continued(faces[fe].surface(), 2.0 * r, tol) or _surface_copy(faces[fe].surface())
+            cut = _meet_curve(S, G, end_u, tol)
+            c0, c1 = cut.parameter_range()
+            ends = [np.array(cut.evaluate(c0), float), np.array(cut.evaluate(c1), float)]
+            ta = tb = None
+            for k in ("a", "b"):
+                p = min(ends, key=lambda q: sm.curve_closest_point(rc[k], tuple(map(float, q)))[2])
+                t = float(sm.curve_closest_point(rc[k], tuple(map(float, p)))[1])
+                ta, tb = (t, tb) if k == "a" else (ta, t)
+        params["a"].append(ta)
+        params["b"].append(tb)
+        cuts.append(cut)
+    spans = {k: _curve_span(rc[k], min(params[k]), max(params[k])) for k in ("a", "b")}
+    # the ball must stay on the faces beside the chain all along it
+    off = 0.0
+    for k, ids in (("a", P), ("b", Q)):
+        c = spans[k]
+        for t in np.linspace(*c.parameter_range(), 65):
+            q = tuple(map(float, c.evaluate(t)))
+            off = max(off, min(faces[j].closest_point(q)[1] for j in ids))
+    if off > 1e-4 * size:
+        raise RuntimeError("off")
+    loop = _chain([spans["a"], cuts[1], spans["b"], cuts[0]], 1e2 * tol)
+    if loop is None:
+        raise RuntimeError("the fillet's ends do not meet its rails")
+    srf = _cut_to_curves(ext.surface_from_cvs(*_srf_tuple(ext.surface_cvs(S))), loop)
+    trimmed = ext.trim_surface_with_3d_curves_tol(srf, [len(loop)], loop, 10 * tol, 1e2 * tol)
+    return trimmed, strip, rails, cuts
+
+
+def _face_end_piece(face, v, cut, tol):
+    """The face (a brep of it alone) with its corner at v cut off along the
+    curve cut, whose ends lie on the face's two edges at v: rebuilt from its
+    own surface and exact pieces of its edges."""
+    np = _np()
+    c0, c1 = cut.parameter_range()
+    ends = [np.array(cut.evaluate(c0), float), np.array(cut.evaluate(c1), float)]
+    loops = []
+    for loop in face.boundary_loops():
+        out, hit = [], 0
+        for e, _ in loop:
+            t0, t1 = e.parameter_range()
+            p0, p1 = np.array(e.point_at(t0), float), np.array(e.point_at(t1), float)
+            if min(float(np.linalg.norm(p0 - v)), float(np.linalg.norm(p1 - v))) <= 1e3 * tol:
+                q = min(ends, key=lambda x: float(e.closest_point(tuple(map(float, x)))[2]))
+                tq = float(sm.curve_closest_point(e.curve(), tuple(map(float, q)))[1])
+                far = t1 if float(np.linalg.norm(p0 - v)) < float(np.linalg.norm(p1 - v)) else t0
+                out.append(_curve_span(e.curve(), min(tq, far), max(tq, far)))
+                hit += 1
+            elif e.length() > tol:
+                out.append(_edge_copy(e))
+        if hit == 2:
+            out.append(cut)
+        elif hit:
+            raise RuntimeError("the fillet's end face has no corner there")
+        ch = _chain(out, 1e2 * tol)
+        if ch is None:
+            raise RuntimeError("the fillet's end face could not be cut")
+        loops.append(ch)
+    srf = _surface_copy(face.surface())
+    return ext.trim_surface_with_3d_curves_tol(srf, [len(l) for l in loops], [x for l in loops for x in l],
+                                               10 * tol, 1e2 * tol)
+
+
+def _seam_chain_fillet(b, sel, r):
+    """b with the open chain of edges sel filleted at radius r by a rolling
+    ball (exact circular sections, secfillet) that runs on across tangent
+    seams: the faces on each side of the chain are taken as one surface,
+    the ball's feet changing face where a rail crosses a seam (seams cross
+    the chain slanted, so not where the edges join). The kernel's fillet
+    fails (SM_ERR 1001) on such chains at every radius: a bent tube of
+    joined lofts, its corner chains crossed by the lofts' seams
+    (fillet_open_end.sm.gz). One strip, tangent to the faces along both
+    rails; it stops at an open sheet's rim (cut in the rim's plane) or
+    against the one face at the chain's end (that face cut along the strip).
+    None when the chain isn't like that (_seam_chain_layout); RuntimeError
+    when the ball leaves the faces beside the chain (a radius too large for
+    them) or the pieces don't stitch."""
+    np = _np()
+    import math
+    import os
+    import tempfile
+    lo, hi = (np.array(v) for v in b.bounding_box())
+    size = float(np.linalg.norm(hi - lo)) or 1.0
+    tol = 1e-6 * size
+    if not sel:
+        return None
+    layout = _seam_chain_layout(b, sel, 1e-5 * size)
+    if layout is None:
+        return None
+    verts, P, Q, kinds = layout
+    try:
+        strip_t, strip, rails, cuts = _seam_strip(b, sel, r, layout, size)
+    except RuntimeError as exc:
+        if str(exc) != "off":
+            raise
+        lo_r, hi_r = 0.0, r                # the largest radius that stays on the faces
+        for _ in range(5):
+            m = 0.5 * (lo_r + hi_r)
+            try:
+                _seam_strip(b, sel, m, layout, size)
+                lo_r = m
+            except RuntimeError:
+                hi_r = m
+        fit = ""
+        if lo_r > 0:                       # 3 digits, rounded down
+            step = 10.0 ** (math.floor(math.log10(lo_r)) - 2)
+            fit = f" (fits up to about {math.floor(lo_r / step) * step:.10g})"
+        raise RuntimeError("at this radius the fillet runs over the next edge beside it: the faces along "
+                           f"the chain are too narrow{fit}")
+    faces = b.faces()
+    keys = [_face_key(f) for f in faces]
+    tmp = []
+
+    def temp(brep=None):
+        fd, path = tempfile.mkstemp(suffix=".sm")
+        os.close(fd)
+        if brep is not None:
+            save(brep, path)
+        tmp.append(path)
+        return path
+
+    def alone(i):
+        part = b.copy()
+        ext.delete_faces(part, [f for j, f in enumerate(part.faces()) if j != i])
+        return part
+    try:
+        pieces = {}
+        h = max(0.25 * r, 1e-4)
+        for key, ids in (("a", P), ("b", Q)):
+            rl = rails[key]
+            pts = [np.array(rl.point_at(t), float) for t in np.linspace(*rl.parameter_range(), 200)]
+            base = b.copy()
+            ext.delete_faces(base, [f for j, f in enumerate(base.faces()) if j not in ids])
+            sheet = None
+            for i in ids:
+                f = faces[i]
+                if min(f.closest_point(tuple(map(float, p)))[1] for p in pts) > 1e2 * tol:
+                    continue                  # the rail doesn't cross this face
+                ce = [e for e in f.edges() if any(e == x for x in sel)]
+                if not ce:
+                    raise RuntimeError("a fillet rail crosses a face away from the edges")
+                m = np.array(mid(ce[0]), float)
+                q = min(pts, key=lambda p: float(np.linalg.norm(p - m)))
+                ref = f.closest_point(tuple(map(float, m + 0.3 * (q - m))))[0]
+                if sheet is None:
+                    sheet = _rail_sheet(rl, base, h)
+                out = temp()
+                job_trim({"breps": {"target": temp(alone(i)), "sheet": temp(sheet)}, "xforms": {"target": None},
+                          "cutter_breps": ["sheet"], "ref_point": [float(x) for x in ref], "action": "DELETE",
+                          "scope": "PICKED", "direction": [0.0, 0.0, 1.0], "out": {"DELETE": out}, "extend": True})
+                pieces[i] = load(out)
+        for v, (kind, fe), cut in zip((verts[0], verts[-1]), kinds, cuts):
+            if kind == "face":
+                pieces[fe] = _face_end_piece(alone(fe).faces()[0], v, cut, tol)
+        involved = sorted(pieces)
+        parts = [pieces[i] for i in involved] + [strip_t]
+        rest = b.copy()
+        ext.delete_faces(rest, [f for j, f in enumerate(rest.faces()) if j in involved])
+        if rest.face_count():
+            parts.insert(0, rest)
+        open0 = sum(1 for e in b.edges() if len(e.faces()) == 1)
+        merged = sm.merge_breps(parts, operation=sm.BooleanOp.MERGE)
+        res = sm.stitch_advanced(merged, max(1e-5, 2e-4 * size), squeeze_small_edges=False,
+                                 making_manifold_solid=False)[0]
+        open1 = sum(1 for e in res.edges() if len(e.faces()) == 1)
+        if open1 != open0 + sum(1 for k, _ in kinds if k == "rim"):
+            raise RuntimeError("the fillet did not stitch to the faces beside it")
+        try:
+            sm.unify_normals(res, _widest(res), 100)
+        except Exception:
+            pass
+    finally:
+        for path in tmp:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    return res
 
 
 def job_edge_fillet(job):
@@ -7229,6 +8086,8 @@ def job_edge_fillet(job):
     out = _edge_fillet_job(job)
     if job.get("_skipped_tangent") and isinstance(out, dict):
         out["skipped_tangent"] = job["_skipped_tangent"]
+    if job.get("_rims") is not None and isinstance(out, dict):
+        out["rims"] = job["_rims"]            # whole rims among the picks, world (steps.store_rims)
     return out
 
 
@@ -7287,6 +8146,89 @@ class _EdgeMatch:
         return i, di, (min(rest) if rest else float("inf"))
 
 
+def _follow_rims(job, b, edges, took, size):
+    """The edges the picks mean, from those their points took (one each): the
+    picks that were a whole smooth rim (job["rims"]) take the whole rim it has
+    become, wherever seams cross it by now (rimpick). With none kept yet and
+    the picks on their edges, job["_rims"] are the rims among them, for the
+    step to keep."""
+    import rimpick
+    far = job.get("_pick_far")
+    try:
+        if job.get("rims"):
+            return rimpick.follow(sm, b, edges, job["rims"], took, far, size)
+        if far is None or all(d <= 1e-4 for d, _ in far):
+            job["_rims"] = rimpick.rims_among(b, edges, took)
+    except Exception as exc:
+        print("rims:", exc, file=sys.stderr)
+    return list(dict.fromkeys(took))
+
+
+def _rim_fillet_merged(b, sel, r):
+    """_rim_fillet after the tangent seams that meet the rim's vertices are
+    removed where their faces are pieces of one surface (an exact merge: the
+    shape stays). A joined Loft Rails body has its band split wherever a wall
+    seam meets it, so at every joint of the rim between band and walls two
+    tangent seams cross at once: no one face runs along the rim, and the
+    kernel fails from a radius of about 0.02 (SM_ERR 1001) and kinks its
+    corners by up to 13 deg where it gets through (Test_fillet_ClassA-
+    ProtoNurbs.blend, 0.8 m wide). Merged, the band is one face round the
+    body and the ball rolls round it. (None, None) when no seam can go or it
+    is still no such rim, else as _rim_fillet."""
+    np = _np()
+    import mergefaces
+    lo, hi = (np.array(v, float) for v in b.bounding_box())
+    size = float(np.linalg.norm(hi - lo)) or 1.0
+    verts = []
+    for e in sel:
+        t0, t1 = e.parameter_range()
+        verts += [np.array(e.point_at(t0), float), np.array(e.point_at(t1), float)]
+    verts = np.array(verts)
+    seams = []
+    for e in b.edges():
+        if any(e == x for x in sel) or len(e.faces()) != 2:
+            continue
+        t0, t1 = e.parameter_range()
+        if min(float(np.linalg.norm(verts - np.array(e.point_at(t), float), axis=1).min())
+               for t in (t0, t1)) > 1e-5 * size or _edge_max_bend(e) >= TANGENT_DEG:
+            continue
+        m = _edge_mid(e)
+        if m is not None:
+            seams.append([float(c) for c in m])
+    if not seams:
+        return None, None
+    try:
+        merged, _ = mergefaces.merge(sm, b.copy(), picked=seams, vertices=False)
+        if merged is not None:
+            try:                                     # (rimfillet copies edges by their CVs: no lines)
+                for e in merged.edges():
+                    ext.curve_cvs(e.curve())
+            except ValueError:
+                merged = sm.turn_to_nurbs(merged)
+    except Exception:
+        return None, None
+    if merged is None:
+        return None, None
+    # the rim on the merged body: the edges that lie along the picked ones
+    # (a fixed number of points per edge, distances point by point)
+    segs = []
+    for e in sel:
+        P = np.array(_edge_poly(e, 200), float)
+        segs.append((P[:-1], P[1:] - P[:-1]))
+
+    def off(p):
+        best = np.inf
+        for A, D in segs:
+            t = np.clip(np.einsum("ij,ij->i", p - A, D) / np.maximum(np.einsum("ij,ij->i", D, D), 1e-300), 0.0, 1.0)
+            best = min(best, float(np.linalg.norm(A + D * t[:, None] - p, axis=1).min()))
+        return best
+    chain = [e for e in merged.edges()
+             if len(e.faces()) == 2 and all(off(np.array(p, float)) <= 1e-4 * size for p in _edge_poly(e, 7)[1:-1])]
+    if len(chain) < 2:
+        return None, None
+    return _rim_fillet(merged, chain, r)
+
+
 def _edge_fillet_job(job):
     np = _np()
     b = world_brep(job, "target")
@@ -7302,9 +8244,9 @@ def _edge_fillet_job(job):
     # history rebuilds: upstream edits move the edges, so match more loosely
     tol = (0.08 if job.get("loose") else 1e-3) * (float(np.linalg.norm(hi - lo)) or 1.0)
     shared_idx = [i for i, e in enumerate(edges) if len(e.faces()) == 2]
-    picked = []
     size = float(np.linalg.norm(hi - lo)) or 1.0
     match = _EdgeMatch(edges, mids, shared_idx, size) if job.get("loose") and shared_idx else None
+    took = []                                 # the edge each point took
     for m in job["edge_mids"]:
         d = np.linalg.norm(mids - np.array(m), axis=1)
         if match is not None:     # history rebuild: the edge that CAN be filleted nearest the point
@@ -7318,8 +8260,8 @@ def _edge_fillet_job(job):
             raise RuntimeError("an edge could not be found again (did the object change?)")
         if len(edges[i].faces()) != 2:
             raise RuntimeError("only edges shared by two faces can be filleted -- Join the surfaces first")
-        if i not in picked:
-            picked.append(i)
+        took.append(i)
+    picked = _follow_rims(job, b, edges, took, size)
     sel = [edges[i] for i in picked]
     # an edge where the faces meet tangent (a fillet's or blend's seam) has no
     # corner to round off: the kernel only says SM_ERR_INVALID_INPUT there
@@ -7331,6 +8273,7 @@ def _edge_fillet_job(job):
                                   "edit that fillet's step, or Remove Fillets first)"))
         sel = [e for e in sel if all(e is not x for x in smooth)]
         job["_skipped_tangent"] = len(smooth)
+    sel = _chain_order(sel, 1e-5 * size)
     if job.get("shape") == "SOFT":
         return _soft_edge_fillet(job, b, b_ring, sel)
     xsect = {"CHAMFER": 0, "CIRCULAR": 1, "BLEND": 2}[job.get("shape", "CIRCULAR")]
@@ -7407,10 +8350,15 @@ def _edge_fillet_job(job):
                                              continuity=int(job.get("continuity", 1)))
         return sm.fillet_edges(bb, ss, radius=r0, xsect_type=xsect, continuity=int(job.get("continuity", 1)),
                                thumbweight=float(job.get("thumbweight", 1.0)))
-    sel_mids = [_edge_mid(e) for e in sel]
+    sel_mids, no_fit = [_edge_mid(e) for e in sel], None
     if (xsect == 1 and (r1 is None or abs(float(r1) - r0) <= 1e-12) and chord_info is None
             and not job.get("class_a") and job.get("exact", True)):
         x = _exact_tool_fillets(b, sel, r0)       # edges of one curved face: exact rolling-ball fillets
+        if x is not None:
+            return _edge_fillet_out(job, b_ring, x, len(sel), exact=True)
+        x, no_fit = _rim_fillet(b, sel, r0)       # a whole rim across tangent seams (a cut SubD body)
+        if x is None and no_fit is None:          # ... seams on both sides (a joined Loft Rails band)
+            x, no_fit = _rim_fillet_merged(b, sel, r0)
         if x is not None:
             return _edge_fillet_out(job, b_ring, x, len(sel), exact=True)
     first = None
@@ -7420,11 +8368,40 @@ def _edge_fillet_job(job):
         if "SM_ERR" not in str(exc):
             raise
         r, first = None, exc
+    if (r is None or r.face_count() == 0) and len(sel) > 1:
+        # the kernel takes a chain one way round and not the other ([13, 4, 26] works,
+        # [26, 4, 13] fails on Proto_nurbs-01.blend): the edges in reverse, on a fresh copy
+        # (a failed fillet may leave its input changed)
+        try:
+            bb = b_ring.copy()
+            es = bb.edges()
+            em = np.array([_edge_mid(e) if _edge_mid(e) is not None else [np.inf] * 3 for e in es], float)
+            ss = [es[int(np.argmin(np.linalg.norm(em - np.array(m, float), axis=1)))] for m in reversed(sel_mids)]
+            r = call(bb, ss)
+        except Exception as exc:
+            if "SM_ERR" not in str(exc):
+                raise
+            r = None
     if r is None or r.face_count() == 0:
         # again with the faces round the fillets' ends continued past the picked edges' vertices
         size = float(np.linalg.norm(hi - lo)) or 1.0
         rmax = max(r0, float(r1) if r1 is not None else 0.0)
-        r = _fillet_on_continued(b_ring, sel_mids, call, (2.0 * rmax, 4.0 * rmax, rmax, 0.1 * size), 1e-6 * size)
+        try:
+            r = _fillet_on_continued(b_ring, sel_mids, call, (2.0 * rmax, 4.0 * rmax, rmax, 0.1 * size),
+                                     1e-6 * size)
+        except Exception as exc:
+            if "SM_ERR" not in str(exc):
+                raise
+            r, first = None, first or exc
+        if ((r is None or r.face_count() == 0) and xsect == 1 and chord_info is None
+                and (r1 is None or abs(float(r1) - r0) <= 1e-12)):
+            # a chain crossed by tangent seams (joined lofts): our own rolling ball across them
+            bs = b_ring.copy()
+            x = _seam_chain_fillet(bs, _edges_at_mids(bs, sel_mids, 1e-6 * size), r0)
+            if x is not None:
+                r = x
+        if no_fit and (r is None or r.face_count() == 0):
+            raise RuntimeError(f"no fillet of this radius on the rim: {no_fit}. Try a smaller radius")
         if r is None and first is not None:
             raise first
     if r is None or r.face_count() == 0:
@@ -7432,6 +8409,8 @@ def _edge_fillet_job(job):
     r = _fix_coiled_faces(b_ring, _fix_ring_faces(b_ring, r))
     if _is_solid(b_ring) and not _is_solid(r):  # the kernel's corner slivers on a curved face: closed
         r = _drop_ears(r, float(np.linalg.norm(hi - lo)) or 1.0)
+    if not _is_solid(b_ring):                   # fillets carried on past an open sheet's rim: cut back
+        r = _trim_open_ends(b_ring, r, size)
     rings = []
     if r1 is None or abs(float(r1) - r0) <= 1e-12:
         # rims (Class-A or not): one smooth ring each; Class-A leaves them be
@@ -7646,7 +8625,7 @@ def _fix_ring_faces(before, r):
             st = sm.stitch_advanced(out.copy(), tol, squeeze_small_edges=False, making_manifold_solid=False)[0]
             if _open_edge_count(st) <= before_open and st.face_count() == r.face_count():
                 try:
-                    sm.unify_normals(st, max(st.faces(), key=lambda f: f.area()), 100)
+                    sm.unify_normals(st, _widest(st), 100)
                 except Exception:
                     pass
                 return st
@@ -7714,7 +8693,7 @@ def _fix_coiled_faces(before, r):
             if st.face_count() == r.face_count() and _open_edge_count(st) <= open_before \
                     and (bool(st.is_manifold_solid()) or not solid):
                 try:
-                    sm.unify_normals(st, max(st.faces(), key=lambda fc: fc.area()), 100)
+                    sm.unify_normals(st, _widest(st), 100)
                 except Exception:
                     pass
                 return st
@@ -7937,7 +8916,7 @@ def _smooth_rings(before, r, xsect, radius):
             if _open_edge_count(st) <= open0 and st.face_count() == r.face_count():
                 try:      # agree with the original faces (the new one may face either way)
                     base = [f for f in st.faces() if on_input(f)] or st.faces()
-                    sm.unify_normals(st, max(base, key=lambda f: f.area()), 100)
+                    sm.unify_normals(st, _widest(st, base), 100)
                 except Exception:
                     pass
                 return st, [desc for _, _, desc in new]
@@ -8147,48 +9126,282 @@ def _from_origin(r, c):
     return sm.translate(r, c) if r is not None and max(abs(v) for v in c) > 0.0 else r
 
 
+def _sheet_space(job):
+    """(b, k, mirrored) for a job that goes along the target's normals: the
+    target where its world size is k times its own. A placement that scales
+    every axis alike (mirrored or not) leaves b in the object's own space:
+    moving it there and back is wasted, and a mirrored B-rep has its normals
+    turned over (the wall went to the other side than the preview showed) and
+    a procedural offset surface refitted (1 mm off on a 1.8 m part). Else b is
+    in world space, k = None."""
+    x = job.get("xforms", {}).get("target")
+    if x is None:
+        return load(job["breps"]["target"]), 1.0, False
+    a = [abs(float(v)) for v in x["scale"]]
+    mirrored = x["scale"][0] * x["scale"][1] * x["scale"][2] < 0
+    if max(a) - min(a) <= 1e-6 * max(a):
+        return load(job["breps"]["target"]), sum(a) / 3.0, mirrored
+    return world_brep(job, "target"), None, mirrored
+
+
+def _is_solid(b):
+    try:
+        return bool(b.is_manifold_solid())
+    except Exception:
+        return False
+
+
+def _along_normals(job, d, k, mirrored, solid):
+    """The kernel's distance for the world distance d along the normals
+    Blender shows. by_normal missing: made before mirrored sheets were put
+    right, a rebuild keeps the side it had."""
+    if solid or not mirrored:
+        return d / (k or 1.0)
+    if k is None:
+        return -d if job.get("by_normal") else d
+    return (d if job.get("by_normal") else -d) / k
+
+
+def _to_world_point(p, x):
+    np = _np()
+    p = np.array(p, float)
+    if is_identity(x):
+        return p
+    p = p * np.array(x["scale"], float)
+    ax, a = np.array(x["axis"], float), np.radians(float(x["angle"]))
+    ax = ax / (np.linalg.norm(ax) or 1.0)
+    return (p * np.cos(a) + np.cross(ax, p) * np.sin(a) + ax * (ax @ p) * (1.0 - np.cos(a))
+            + np.array(x["loc"], float))
+
+
+def _smooth_sheet(b):
+    """Does every edge between two faces of b run on tangentially (or is b one
+    face)? Its offset then needs no extending to close its corners."""
+    np = _np()
+    sin_t = np.sin(np.radians(SHELL_TANGENT_DEG))
+    for e in b.edges():
+        fs = list(e.faces())
+        if len(fs) < 2 or (len(fs) == 2 and fs[0] == fs[1]):
+            continue
+        if len(fs) > 2:
+            return False
+        t0, t1 = e.parameter_range()
+        for s in (0.02, 0.25, 0.5, 0.75, 0.98):
+            p = e.point_at(t0 + s * (t1 - t0))
+            nA, nB = _face_normal(fs[0], p), _face_normal(fs[1], p)
+            if float(np.linalg.norm(np.cross(nA, nB))) >= sin_t or float(nA @ nB) <= 0:
+                return False
+    return True
+
+
+def _tightest(b, side):
+    """(radius, point): the tightest radius of the faces of b that bend
+    towards the side their normals point to (side > 0) or the other one;
+    (inf, None) if none does. An offset to that side folds over past it."""
+    np = _np()
+    lo, hi = (np.array(v, float) for v in b.bounding_box())
+    size = float(np.linalg.norm(hi - lo)) or 1.0
+    faces = [F for F in b.faces() if not F.surface().is_planar()]
+    n = 33 if len(faces) <= 4 else 17 if len(faces) <= 20 else 9
+    best = (0.0, None)
+    for F in faces:
+        srf = F.surface()
+        dom = [tuple(map(float, srf.u_domain())), tuple(map(float, srf.v_domain()))]
+        try:
+            cv = ext.surface_cvs(srf)
+            K = [cv["knots_u"], cv["knots_v"]]
+        except Exception:                    # an offset surface: no knots of its own
+            K = [[], []]
+        spans, h = [], []
+        for (a, z), ks in zip(dom, K):
+            spans.append(np.array([a] + sorted({float(x) for x in ks if a < float(x) < z}) + [z]))
+            h.append(1e-5 * (z - a))
+
+        def bend(u, v):
+            """(curvature towards side, point) at (u, v), the differences
+            taken inside its knot span (across a crease they mean nothing)."""
+            uv = []
+            for x, br, g in zip((u, v), spans, h):
+                i = min(max(int(np.searchsorted(br, x, side="right")) - 1, 0), len(br) - 2)
+                g = min(g, 0.2 * (br[i + 1] - br[i]))
+                uv.append((min(max(x, br[i] + 1.5 * g), br[i + 1] - 1.5 * g), g))
+            (u, gu), (v, gv) = uv
+
+            def at(u, v):
+                D = np.array(srf.derivatives(float(u), float(v)), float)
+                m = np.cross(D[1], D[2])
+                ln = float(np.linalg.norm(m))
+                if ln <= 1e-9 * np.linalg.norm(D[1]) * np.linalg.norm(D[2]) or ln <= 1e-14 * size * size:
+                    raise ZeroDivisionError              # a pole
+                return D, m / ln
+            try:
+                D, m = at(u, v)
+                nu = (at(u + gu, v)[1] - at(u - gu, v)[1]) / (2.0 * gu)
+                nv = (at(u, v + gv)[1] - at(u, v - gv)[1]) / (2.0 * gv)
+                I = np.array([[D[1] @ D[1], D[1] @ D[2]], [D[1] @ D[2], D[2] @ D[2]]])
+                II = -np.array([[D[1] @ nu, D[1] @ nv], [D[2] @ nu, D[2] @ nv]])
+                k = np.linalg.eigvals(np.linalg.solve(I, II)).real * sg
+            except Exception:
+                return 0.0, None
+            return float(k.max()), D[0]
+
+        try:
+            um, vm = (0.5 * (a + z) for a, z in dom)
+            sg = 1.0 if float(np.dot(srf.normal(um, vm), F.outward_normal_at_uv(um, vm))) > 0 else -1.0
+        except Exception:
+            sg = 1.0
+        sg *= 1.0 if side > 0 else -1.0
+        got = []
+        axes = []
+        for (a, z), br in zip(dom, spans):       # the ends, the spans' ends and an even spread
+            br = br if len(br) <= n else br[::len(br) // n + 1]
+            g = 2e-5 * (z - a)
+            axes.append(np.unique(np.clip(np.concatenate([np.linspace(a, z, n), br - g, br + g]), a, z)))
+        for u in axes[0]:
+            for v in axes[1]:
+                k, p = bend(u, v)
+                if k > 0.0:
+                    got.append((k, u, v, p))
+        for e in F.edges():                      # a trim can cut close past the grid's points
+            t0, t1 = e.parameter_range()
+            for t in np.linspace(t0, t1, n):
+                try:
+                    _, uvs, _ = sm.surface_closest_point(srf, tuple(map(float, e.point_at(float(t)))))
+                    u, v = _uvxy(uvs[0])
+                except Exception:
+                    continue
+                k, p = bend(u, v)
+                if k > 0.0:
+                    got.append((k, u, v, p))
+        got.sort(key=lambda g: -g[0])
+        on = lambda p: F.closest_point(tuple(map(float, p)))[1] <= 1e-6 * size
+        for k, u, v, p in got:
+            if k <= best[0]:
+                break
+            if not on(p):
+                continue                         # trimmed away
+            du, dv = ((z - a) / (n - 1) for a, z in dom)
+            for _ in range(3):                   # closer in round the worst one
+                for uu in np.clip(np.linspace(u - du, u + du, 7), *dom[0]):
+                    for vv in np.clip(np.linspace(v - dv, v + dv, 7), *dom[1]):
+                        k2, p2 = bend(uu, vv)
+                        if k2 > k and on(p2):
+                            k, u, v, p = k2, uu, vv, p2
+                du, dv = du / 3.0, dv / 3.0
+            best = (k, p)
+            break
+    return (1.0 / best[0], best[1]) if best[0] > 1e-9 / size else (float("inf"), None)
+
+
+def _too_tight(job, b, k, sides):
+    """Why b's offsets by the kernel's distances `sides` can't be made: the
+    first past the tightest radius on its side ("" if none is). Lengths and
+    points are written {len:..} and {at:..}; Blender's side puts them in the
+    scene's units (jobs._in_units)."""
+    for d in sides:
+        r, p = _tightest(b, d)
+        if abs(d) >= 0.999 * r:
+            f = k or 1.0
+            q = _to_world_point(p, job.get("xforms", {}).get("target")) if k is not None else p
+            return (f"too thick for this side: the surface's tightest radius there is {{len:{r * f:.9g}}}, at "
+                    f"{{at:{q[0]:.9g},{q[1]:.9g},{q[2]:.9g}}}, and it would go {{len:{abs(d) * f:.9g}}} that way "
+                    "and fold over. Stay below that radius, or go to the other side")
+    return ""
+
+
+def _within(b, r, t):
+    """No point of r farther than t from the sheet b (300 of its mesh's
+    points)? An offset that ran wild goes much farther."""
+    np = _np()
+    lo, hi = (np.array(v, float) for v in b.bounding_box())
+    size = float(np.linalg.norm(hi - lo)) or 1.0
+    V = np.asarray(mesh_arrays(sm, r)[0]["points"], float).reshape(-1, 3)
+    far = np.linalg.norm(np.maximum(np.maximum(lo - V, V - hi), 0.0), axis=1)      # off the sheet's box
+    V = np.concatenate([V[::max(1, len(V) // 300)], V[np.argsort(-far)[:8]]])
+    F = list(b.faces())
+    return all(min(f.closest_point(tuple(map(float, p)))[1] for f in F) <= 1.01 * t + 1e-5 * size for p in V)
+
+
+def _sheet_offset(b, d, smooth):
+    """b offset by d. A smooth sheet's isn't extended past its edges (an
+    extended free-form surface can swing far out and drag the face along)."""
+    if smooth:
+        try:
+            r = sm.offset_brep(b.copy(), d, extended_offset=False, self_intersection=True)
+            if r is not None and r.face_count():
+                return r
+        except Exception:
+            pass
+    return sm.offset_brep(b, d, extended_offset=True, self_intersection=True)
+
+
 def job_offset(job):
     """Offset every face of a (joined) sheet or solid by `distance` along its
-    normals; corners between faces extended until they meet. World space in,
-    local space of the target out (the distance is a world distance)."""
-    b = world_brep(job, "target")
+    normals; corners between faces extended until they meet. Local space of
+    the target out (the distance is a world distance)."""
+    b, k, mirrored = _sheet_space(job)
     d = float(job["distance"])
     if abs(d) <= 0:
         raise RuntimeError("the distance is zero")
+    solid = _is_solid(b)
+    d = _along_normals(job, d, k, mirrored, solid)
     c = _to_origin(b)
-    r = _from_origin(sm.offset_brep(b, d, extended_offset=True, self_intersection=True), c)
+    why = "no offset (the distance may be bigger than a concave radius)"
+    try:
+        r = _sheet_offset(b, d, not solid and _smooth_sheet(b))
+    except Exception as exc:
+        r, why = None, str(exc)
     if r is None or r.face_count() == 0:
-        raise RuntimeError("no offset (the distance may be bigger than a concave radius)")
-    save(to_local(r, job.get("xforms", {}).get("target")), job["out"]["result"])
+        raise RuntimeError(why)
+    r = _from_origin(r, c)
+    save(r if k is not None else to_local(r, job["xforms"]["target"]), job["out"]["result"])
     return {"faces": r.face_count()}
 
 
 def job_thicken(job):
     """A closed solid from a (joined) sheet: the sheet, its offset by
-    `distance` and the side walls between them. symmetric: half each way."""
-    b = world_brep(job, "target")
+    `distance` and the side walls between them. symmetric: half each way.
+    Refused where a smooth sheet bends tighter than the wall is thick: the
+    kernel gives a folded solid, an open one, an error or never returns."""
+    b, k, mirrored = _sheet_space(job)
     d = float(job["distance"])
     if abs(d) <= 0:
         raise RuntimeError("the thickness is zero")
-    try:
-        solid = bool(b.is_manifold_solid())
-    except Exception:
-        solid = False
-    if solid:
+    if _is_solid(b):
         raise RuntimeError("this is already a closed solid -- Thicken works on open surfaces (use Offset)")
+    d = _along_normals(job, d, k, mirrored, False)
+    sides = (-0.5 * d, 0.5 * d) if job.get("symmetric") else (d,)
+    smooth = _smooth_sheet(b)
+    if smooth:
+        why = _too_tight(job, b, k, sides)
+        if why:
+            raise RuntimeError(why)
+    sheet = b.copy()
     c = _to_origin(b)
-    if job.get("symmetric"):
-        b = sm.offset_brep(b, -0.5 * d, extended_offset=True, self_intersection=True)
-    r = _from_origin(sm.shell_brep(b, d, extended_offset=True, self_intersection=True, create_solid=True), c)
-    if r is None or r.face_count() == 0:
-        raise RuntimeError("no solid (the thickness may be bigger than a concave radius)")
-    volume = 0.0
-    try:
-        if r.is_manifold_solid():
-            volume = abs(r.volume(1e-6))
-    except Exception:
-        pass
-    save(to_local(r, job.get("xforms", {}).get("target")), job["out"]["result"])
+    r, loose, err = None, None, None
+    for extended in ((False, True) if smooth else (True,)):      # only a crease needs its offsets extended
+        try:
+            s = _sheet_offset(b.copy(), sides[0], smooth) if job.get("symmetric") else b.copy()
+            r = sm.shell_brep(s, d, extended_offset=extended, self_intersection=True, create_solid=True)
+        except Exception as exc:
+            r, err = None, err or exc
+            continue
+        if r is None or r.face_count() == 0:
+            r = None
+            continue
+        r = _from_origin(r, c)
+        if _is_solid(r) and (not smooth or _within(sheet, r, max(abs(x) for x in sides))):
+            break
+        loose, r = r, None
+    if r is None:
+        why = "" if smooth else _too_tight(job, sheet, k, sides)
+        if why:
+            raise RuntimeError(why)
+        if loose is None or smooth:
+            raise err or RuntimeError("the kernel could not close the wall into a solid")
+        r = loose                                # a creased sheet's open result, as before
+    volume = abs(r.volume(REPORT_ACC)) * (k or 1.0) ** 3 if _is_solid(r) else 0.0
+    save(r if k is not None else to_local(r, job["xforms"]["target"]), job["out"]["result"])
     return {"faces": r.face_count(), "volume": volume}
 
 
@@ -8930,7 +10143,7 @@ def job_mesh_to_brep(job):
             if plain.is_manifold_solid() or _open_edges(plain) < _open_edges(body):
                 body = plain
         try:
-            sm.unify_normals(body, max(body.faces(), key=lambda f: f.area()), 100)
+            sm.unify_normals(body, _widest(body), 100)
         except Exception:
             pass
         if body.is_manifold_solid():
@@ -9022,7 +10235,83 @@ def job_subd_solve(job):
     return {"faces": len(nets)}
 
 
-JOBS = {"subd_solve": job_subd_solve, "retarget": job_retarget, "edge_fillet": job_edge_fillet, "trim": job_trim, "untrim_region": job_untrim_region, "untrim_preview": job_untrim_preview, "fillet": job_fillet, "split": job_split, "join": job_join, "unjoin": job_unjoin, "boolean": job_boolean, "push_pull": job_push_pull, "rotate_face": job_rotate_face, "move_face": job_move_face, "replace_face": job_replace_face, "extrude_face": job_extrude_face,
+_STORE = [None]
+
+
+class _NeedsBlender(BaseException):
+    """Meshing came to something only Blender has. (No Exception: the meshing code gets round those in its own way,
+    and the mesh would not be the one Blender makes.)"""
+
+
+def _store():
+    """The add-on's store module, for its meshing (kernel_mesh and what that calls use no Blender): imported in a
+    package of its own with this process's kernel, beside stand-ins for bpy and mathutils that only say so when
+    something does use them."""
+    if _STORE[0] is None:
+        import importlib
+        import types
+        here = os.path.dirname(os.path.abspath(__file__))
+
+        def absent(name):
+            def __getattr__(attr):
+                if attr.startswith("__"):
+                    raise AttributeError(attr)
+                raise _NeedsBlender(f"{name}.{attr}")
+            return __getattr__
+
+        class Absent:
+            def __new__(cls, *args, **kw):
+                raise _NeedsBlender("mathutils")
+        for name in ("bpy", "mathutils"):
+            m = types.ModuleType(name)
+            m.__getattr__ = absent(name)
+            sys.modules[name] = m
+        sys.modules["mathutils"].Matrix = sys.modules["mathutils"].Vector = Absent
+        pack, kern = types.ModuleType("nproto_addon"), types.ModuleType("nproto_addon.kernel")
+        pack.__path__, kern.__path__ = [os.path.dirname(here)], [here]
+        kern.sm, kern.ext, kern.load = sm, ext, lambda: sm
+        pack.kernel = kern
+        sys.modules[pack.__name__], sys.modules[kern.__name__] = pack, kern
+        _STORE[0] = importlib.import_module("nproto_addon.store")
+    return _STORE[0]
+
+
+def job_mesh(job):
+    """What importmesh needs of a B-rep: the overlay's data as JSON (saved to job["disp"], if asked for), the display mesh and
+    what it is remembered by (arrays, saved to job["mesh"])."""
+    import contextlib
+    import io
+    np = _np()
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(said):
+            store = _store()
+            brep = load(job["brep"])
+            if "disp" in job:
+                with open(job["disp"], "w") as f:
+                    json.dump(store._display_data(brep), f)
+            with open(job["brep"]) as f:
+                rest, nums = store._shape(f.read())
+            entry = store.kernel_mesh(brep, job["settings"], job.get("refine", True))
+    except _NeedsBlender as exc:
+        raise RuntimeError(f"needs Blender ({exc})")
+    if entry is None:
+        raise RuntimeError("the mesh is not all triangles")
+    pts, nrm, tris, loop_n, took = entry
+    arrays = {"nums": nums, "pts": pts, "nrm": nrm, "tris": tris}
+    if loop_n is not None:
+        arrays["loop_n"] = loop_n
+    np.savez(job["mesh"], **arrays)
+    return {"took": took, "rest": rest.hex(), "said": said.getvalue()}
+
+
+def job_measure(job):
+    """What a body measures (measurebg)."""
+    from massprops import measures
+    return measures(load(job["brep"]), 1e-6)
+
+
+JOBS = {"mesh": job_mesh, "measure": job_measure, "subd_solve": job_subd_solve, "retarget": job_retarget, "edge_fillet": job_edge_fillet, "trim": job_trim, "untrim_region": job_untrim_region, "untrim_preview": job_untrim_preview, "fillet": job_fillet, "split": job_split, "join": job_join, "unjoin": job_unjoin, "boolean": job_boolean, "push_pull": job_push_pull, "rotate_face": job_rotate_face, "move_face": job_move_face, "replace_face": job_replace_face, "extrude_face": job_extrude_face,
         "flip": job_flip, "cap_solid": job_cap_solid, "boundary_fill": job_boundary_fill, "offset": job_offset, "thicken": job_thicken, "shell": job_shell, "remove_fillets": job_remove_fillets, "merge_faces": job_merge_faces, "remove_faces": job_remove_faces,
         "mesh_to_brep": job_mesh_to_brep, "face_cvs": job_face_cvs, "imprint": job_imprint}
 

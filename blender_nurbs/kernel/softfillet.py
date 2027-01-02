@@ -292,3 +292,40 @@ def peak_radius(cvs, n=161):
             kb = k(b)[0]
     kmax = max(float(ks[i]), float(ka), float(kb))
     return 1.0 / kmax if kmax > 0 else float("inf")
+
+
+def peak_radii(secs, n=161):
+    """peak_radius of every section (equal CV counts) at once: the same samples and the same search, each step
+    for all sections together."""
+    P = np.asarray(secs, float)                                  # (s, m + 1, 3)
+    m = P.shape[1] - 1
+    D1 = m * np.diff(P, axis=1)
+    D2 = (m - 1) * np.diff(D1, axis=1)
+
+    def k(B1, B2):
+        d1, d2 = np.einsum("skm,smc->skc", B1, D1), np.einsum("skm,smc->skc", B2, D2)
+        cx = d1[..., 1] * d2[..., 2] - d1[..., 2] * d2[..., 1]
+        cy = d1[..., 2] * d2[..., 0] - d1[..., 0] * d2[..., 2]
+        cz = d1[..., 0] * d2[..., 1] - d1[..., 1] * d2[..., 0]
+        return np.sqrt(cx * cx + cy * cy + cz * cz) / np.sqrt((d1 * d1).sum(-1)) ** 3
+
+    def at(u):                                                   # one u per section
+        return k(_bern(m - 1, u)[:, None, :], _bern(m - 2, u)[:, None, :])[:, 0]
+    u = np.linspace(0.0, 1.0, n)
+    s = len(P)
+    ks = k(np.broadcast_to(_bern(m - 1, u), (s, n, m)), np.broadcast_to(_bern(m - 2, u), (s, n, m - 1)))
+    i = np.argmax(ks, axis=1)
+    lo, hi = u[np.maximum(i - 1, 0)], u[np.minimum(i + 1, n - 1)]
+    gr = 0.5 * (math.sqrt(5.0) - 1.0)
+    a, b = hi - gr * (hi - lo), lo + gr * (hi - lo)
+    ka, kb = at(a), at(b)
+    for _ in range(40):
+        w = ka > kb
+        lo, hi = np.where(w, lo, a), np.where(w, b, hi)
+        a2 = np.where(w, hi - gr * (hi - lo), b)
+        b2 = np.where(w, a, lo + gr * (hi - lo))
+        x = at(np.where(w, a2, b2))
+        ka, kb = np.where(w, x, kb), np.where(w, ka, x)
+        a, b = a2, b2
+    top = np.maximum(np.maximum(ks[np.arange(s), i], ka), kb)
+    return [1.0 / float(q) if q > 0 else float("inf") for q in top]

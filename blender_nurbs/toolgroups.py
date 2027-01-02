@@ -59,6 +59,9 @@ GROUPS = (
             (_t("nproto.draw_polygon", "Polygon", 'SEQ_CHROMA_SCOPE'), _t("nproto.draw_slot", "Slot", 'MESH_CAPSULE'),
              _t("nproto.draw_helix", "Helix", 'FORCE_VORTEX')),
             (_t("nproto.draw_profile", "Profile", 'MESH_CIRCLE'),),
+            # the opt-in constrained sketch: with the tools that draw into it
+            (_t("nproto.sketch_constrain", "Constrain", 'CON_KINEMATIC'),
+             _t("nproto.sketch_edit", "Relations", 'RESTRICT_SELECT_OFF')),
         )),
         ("Between Curves", (
             (_t("nproto.blend_curve", icon='IPO_EASE_IN_OUT', needs=EDGES),
@@ -108,7 +111,8 @@ GROUPS = (
     ("CURVE_EDIT", "Curve Edit", (                         # in Surface Edit's order: shape, trim, join
         ("Shape", (
             (_t("nproto.rebuild_curve", "Rebuild Curve", 'FILE_REFRESH'),
-             _t("nproto.extend_curve", "Extend Curve", 'FORWARD')),
+             _t("nproto.smooth_curve", "Smooth Curve", 'MOD_SMOOTH')),
+            (_t("nproto.extend_curve", "Extend Curve", 'FORWARD'),),
             (_t("nproto.align_curve", icon='SNAP_MIDPOINT'),),
         ), {CURVE}),
         ("Trim and Split", (
@@ -124,7 +128,9 @@ GROUPS = (
             MenuOnly((_t("nproto.edit_cvs", "Edit CVs (Tab)", 'EDITMODE_HLT'),)),
         )),
         ("Shape", (
-            (_t("nproto.rebuild_surface", icon='MOD_REMESH'), _t("nproto.extend", icon='FULLSCREEN_ENTER')),
+            (_t("nproto.rebuild_surface", icon='MOD_REMESH'),
+             _t("nproto.smooth_surface", "Smooth Surface", 'MOD_SMOOTH')),
+            (_t("nproto.extend", icon='FULLSCREEN_ENTER'),),
             (_t("nproto.surface_align", icon='SNAP_EDGE'), _t("nproto.match_surface", icon='SNAP_FACE')),
             (_t("nproto.refit_trim", icon='MOD_LATTICE'), _t("nproto.merge_patches", icon='MESH_GRID')),
             (("nproto.deform", "Twist", 'FORCE_VORTEX', {"kind": "TWIST"}, frozenset(EDGES)),   # in place, along an
@@ -135,10 +141,11 @@ GROUPS = (
         ("Trim and Split", (
             (_t("nproto.trim", icon='MOD_BOOLEAN', needs=EDGES), _t("nproto.split", icon='MOD_EDGESPLIT', needs=EDGES)),
             (_t("nproto.untrim", icon='LOOP_BACK'), _t("nproto.untrim_region", icon='SELECT_SUBTRACT')),
-            (_t("nproto.detach_iso", icon='UV_EDGESEL'),),
+            (_t("nproto.detach_iso", icon='UV_EDGESEL'), _t("nproto.split_bezier", "Bezier Patches", 'UV_FACESEL')),
         ), {NURBS}),
         ("Join", (
             (_t("nproto.join", icon='AUTOMERGE_ON'), _t("nproto.unjoin", icon='AUTOMERGE_OFF')),
+            (_t("nproto.duplicate_faces", icon='DUPLICATE'),),
             (_t("nproto.remove_edges", icon='EDGESEL'),
              ("nproto.remove_edges", "Remove Redundant Edges", 'X', {"all_edges": True})),
         ), {NURBS}),

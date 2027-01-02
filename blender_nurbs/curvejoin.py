@@ -24,12 +24,26 @@ per spline. Pieces are written in the lowest degree that holds them exactly.
 
 import json
 
+import functools
+
 import numpy as np
 
 from . import features, geom
 
 LAST_INFO = {}
-MAX_DEGREE = 5          # Blender NURBS splines: order <= 6
+
+
+def _blender_max_degree(cap=7):
+    """Highest curve degree a Blender NURBS spline holds, up to cap: order
+    (= degree + 1) was capped at 6 for years; Blender 5.2 allows up to 64."""
+    try:
+        import bpy
+        return max(5, min(cap, int(bpy.types.Spline.bl_rna.properties["order_u"].hard_max) - 1))
+    except Exception:
+        return 5
+
+
+MAX_DEGREE = _blender_max_degree()   # 7 where Blender allows it, else 5
 CORNER_DEG = 1.0        # Unjoin: a tangent break above this is a corner
 PROP_JOINTS = "nproto_joints"
 
@@ -141,13 +155,17 @@ def _cart(s):
     return s[:, :3] / s[:, 3:4]
 
 
+@functools.lru_cache(maxsize=256)
+def _bernstein(p, ts):
+    """Bernstein polynomials of degree p at the parameters whose bytes ts are (one row each; not to be changed).
+    Remembered: most curves are sampled at the same few sets of parameters."""
+    from math import comb
+    return np.array([[comb(p, i) * t ** i * (1 - t) ** (p - i) for i in range(p + 1)] for t in np.frombuffer(ts)])
+
+
 def eval_span(seg, ts):
     """Points on a rational Bezier span at parameters ts in [0, 1]."""
-    from math import comb
-    p = len(seg) - 1
-    ts = np.asarray(ts, float)
-    B = np.array([[comb(p, i) * t ** i * (1 - t) ** (p - i) for i in range(p + 1)] for t in ts])
-    H = B @ seg
+    H = _bernstein(len(seg) - 1, np.asarray(ts, float).tobytes()) @ seg
     return H[:, :3] / H[:, 3:4]
 
 

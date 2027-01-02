@@ -184,6 +184,7 @@ from bpy_extras import view3d_utils  # noqa: E402
 from mathutils import Matrix, Vector  # noqa: E402
 
 from . import draw, hints, linesolve  # noqa: E402
+from .curvejoin import MAX_DEGREE  # noqa: E402
 from .drawtools import (MOUSE_SHAPE, REFRESH_KEYS, SNAP_PX, SketchMixin, _select_new, arc_points,  # noqa: E402
                         parse_length, parse_number, tangent_arc)
 
@@ -496,7 +497,9 @@ class _ShapeTool(SketchMixin):
         for k in self.PARAMS:                               # the redo panel's values
             params[k] = getattr(self, k)
         obj = place_primitive(context, d["name"], d["op"], params, Matrix(d["matrix"]))
-        _select_new(context, [obj])
+        from . import sketchui
+        if not sketchui.take_object(context, self, obj):    # into the constrained sketch being worked on
+            _select_new(context, [obj])
         return {'FINISHED'}
 
     def _make(self, context, kind):
@@ -516,7 +519,9 @@ class _ShapeTool(SketchMixin):
             params = primitive_params("prim_circle", radius=float(self.radius), elliptic=False,
                                       **circle_degree(getattr(self, "ctype", "EXACT"), getattr(self, "spans_u", 8)))
             obj = place_primitive(context, "NURBS Circle", "prim_circle", params, Matrix(d["matrix"]))
-        _select_new(context, [obj])
+        from . import sketchui
+        if not sketchui.take_object(context, self, obj):    # into the constrained sketch being worked on
+            _select_new(context, [obj])
         return {'FINISHED'}
 
 
@@ -1292,7 +1297,7 @@ def helix_outline(r, h, turns, taper=0.0, left=False, k=240):
 
 HELIX_MODES = [("CENTER", "Centre", "The centre, the start (its radius), then the height"),
                ("AROUND", "Around", "Click a circle or circular edge: its centre, radius and axis; then the height")]
-REAL_SNAPS = {"first", "end", "mid", "center", "cv", "vertex", "edge", "curve", "line", "face"}
+REAL_SNAPS = {"first", "end", "mid", "center", "cv", "vertex", "int", "edge", "curve", "line", "face"}
 
 
 class NPROTO_OT_draw_helix(_TwoStep, bpy.types.Operator):
@@ -1726,7 +1731,8 @@ class NPROTO_OT_draw_box(_TwoStep, bpy.types.Operator):
     width: FloatProperty(name="Width", default=1.0, min=1e-6, unit='LENGTH')
     depth: FloatProperty(name="Depth", default=1.0, min=1e-6, unit='LENGTH')
     height: FloatProperty(name="Height", default=1.0, min=1e-6, unit='LENGTH')
-    degree: IntProperty(name="Degree", default=1, min=1, max=5, description="Degree of each side (1: flat, fewest CVs)")
+    degree: IntProperty(name="Degree", default=1, min=1, max=MAX_DEGREE,
+                       description="Degree of each side (1: flat, fewest CVs)")
     spans_u: IntProperty(name="Spans", default=1, min=1, max=32, description="Spans across each side")
     data: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 

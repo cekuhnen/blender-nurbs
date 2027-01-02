@@ -1,10 +1,12 @@
 """Viewport overlay: B-rep edges, CV nets, and pick highlights."""
 
+import time
+
 import bpy
 import gpu
 import numpy as np
 from gpu_extras.batch import batch_for_shader
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 from . import store
 
@@ -101,7 +103,7 @@ def _edge_bias(ctx, obj, chord):
     corners = [M @ Vector(c) for c in obj.bound_box]
     lo = Vector([min(c[i] for c in corners) for i in range(3)])
     hi = Vector([max(c[i] for c in corners) for i in range(3)])
-    amount = 1.5 * chord * ((hi - lo).length or 1.0) + 1e-5
+    amount = 1.5 * chord * store.chord_scale(obj) * ((hi - lo).length or 1.0) + 1e-5
     region = ctx.region
     h = max(region.height, 1) if region is not None else 1000
     # one pixel's world size: 2 / (winmat[1][1] * height), times the distance in perspective
@@ -125,6 +127,191 @@ def pull_toward_viewer(W, bias):
         ln = np.linalg.norm(D, axis=1, keepdims=True)
         return W + D / np.where(ln > 0, ln, 1.0) * np.maximum(amount, px * ln)
     return W + np.asarray(vdir, np.float64) * max(amount, px)
+
+
+_edge_batches = {}      # object session_uid -> (the display data drawn, its line pairs (n, 3) float32, batch)
+EDGE_PULL_MAX = 0.02    # the pull as one matrix: by no more than this share of a point's distance
+
+
+def _edge_pairs(obj, d):
+    """(line pairs (n, 3) float32 in object space, their GPU batch) of obj's edges as its display data d has
+    them: made once per display data, not on every redraw (the edges of a body with a thousand of them took
+    50 ms a redraw as Python lists)."""
+    hit = _edge_batches.get(obj.session_uid)
+    if hit is not None and hit[0] is d:
+        return hit[1], hit[2]
+    segs = []
+    for pl in d.get("edges", []):
+        A = np.asarray(pl, np.float32).reshape(-1, 3)
+        if len(A) > 1:
+            segs.append(np.stack([A[:-1], A[1:]], axis=1).reshape(-1, 3))
+    P = np.ascontiguousarray(np.concatenate(segs), np.float32) if segs else np.zeros((0, 3), np.float32)
+    batch = batch_for_shader(gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR'), 'LINES', {"pos": P}) if len(P) else None
+    if len(_edge_batches) > 4096:           # (objects long gone)
+        _edge_batches.clear()
+    _edge_batches[obj.session_uid] = (d, P, batch)
+    return P, batch
+
+
+def _pull_matrix(obj, bias):
+    """The pull toward the viewer (pull_toward_viewer) as one matrix, or None where no matrix gives it. In an
+    orthographic view it is a shift. In perspective the pixel pull (px times a point's distance) is a scaling
+    about the eye; the chord pull is a fixed length, so only where the pixel pull is the larger one at every
+    point of obj: wherever the eye is at least amount / px from its bounding box."""
+    eye, vdir, amount, px = bias
+    if eye is None:
+        return Matrix.Translation(Vector(vdir) * max(amount, px))
+    M = obj.matrix_world
+    C = np.array([M @ Vector(c) for c in obj.bound_box], float)
+    gap = np.maximum(np.maximum(C.min(axis=0) - np.array(eye), np.array(eye) - C.max(axis=0)), 0.0)
+    if px > EDGE_PULL_MAX or px * float(np.linalg.norm(gap)) < amount:
+        return None
+    return Matrix.Translation(eye) @ Matrix.Scale(1.0 - px, 4) @ Matrix.Translation(-Vector(eye))
+
+
+def _draw_edges(ctx, obj, d, chord, color, width):
+    """obj's edges (display data d), pulled toward the viewer as _edge_bias says: its batch as it is, placed
+    by one matrix; only seen from close up (the chord pull counts) or clipped by a section each point is
+    moved on its own."""
+    from . import sections as _sx
+    bias = _edge_bias(ctx, obj, chord)
+    planes = _sx.clip_planes(obj)
+    if planes:
+        _draw_lines(_sx.keep_segments(_lines_from_polylines(d.get("edges", []), obj.matrix_world, bias), planes),
+                    color, width)
+        return
+    P, batch = _edge_pairs(obj, d)
+    if batch is None:
+        return
+    T = _pull_matrix(obj, bias) if bias is not None else None
+    if bias is not None and T is None:
+        _draw_lines(_world_biased(P, obj.matrix_world, bias), color, width)
+        return
+    sh = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+    region = bpy.context.region
+    gpu.matrix.push()
+    try:
+        gpu.matrix.multiply_matrix(T @ obj.matrix_world if T is not None else obj.matrix_world)
+        sh.uniform_float("viewportSize", (region.width, region.height))
+        sh.uniform_float("lineWidth", width)
+        sh.uniform_float("color", color)
+        batch.draw(sh)
+    finally:
+        gpu.matrix.pop()
+
+
+# -- many bodies at once --------------------------------------------------------
+# An assembly of 500 parts drawn body by body is 500 matrices, batches and shader calls a redraw. So the edges of all
+# bodies that look alike (picked or not) and stand still go into one batch in world space.
+GROUP_OVER = 16         # bodies of one look, at least, for a batch of their own
+MOVING = 0.5            # s since its last change that a body is drawn on its own (a drag would remake the batch)
+_edge_state = {}        # object session_uid -> [display data, matrix, time it changed, world points for the batch]
+_edge_groups = {}       # look -> {"key", "hold", "batch", "lo", "hi" (n, 3), "amount" (n,)}
+
+
+def _group_points(d, M):
+    """The line pairs of display data d in world space; a straight edge as one line."""
+    segs = []
+    for pl in d.get("edges", []):
+        A = np.asarray(pl, float).reshape(-1, 3)
+        if len(A) < 2:
+            continue
+        c = A[-1] - A[0]
+        L2 = float(c @ c)
+        if L2 > 0.0:
+            q = A - A[0]
+            off = q - np.outer(q @ c / L2, c)
+            if float(np.einsum("ij,ij->i", off, off).max()) <= 1e-14 * L2:
+                A = A[[0, -1]]
+        segs.append(np.stack([A[:-1], A[1:]], axis=1).reshape(-1, 3))
+    if not segs:
+        return np.zeros((0, 3), np.float32)
+    T = np.array(M, float)
+    return (np.concatenate(segs) @ T[:3, :3].T + T[:3, 3]).astype(np.float32)
+
+
+def _edge_group(look, members, chord):
+    """The batch of members [(object, display data, state)], made again only when one of them changed."""
+    scale = np.array([store.chord_scale(o) for o, _, _ in members])
+    key = [(o.session_uid, st[2]) for o, _, st in members], chord, scale.tolist()
+    g = _edge_groups.get(look)
+    if g is not None and g["key"] == key:
+        return g
+    pts, lo, hi = [], [], []
+    for o, d, st in members:
+        if st[3] is None:
+            st[3] = _group_points(d, st[1])
+        pts.append(st[3])
+        C = np.array([st[1] @ Vector(c) for c in o.bound_box], float)
+        lo.append(C.min(axis=0))
+        hi.append(C.max(axis=0))
+    lo, hi = np.array(lo), np.array(hi)
+    size = np.linalg.norm(hi - lo, axis=1)
+    P = np.concatenate(pts)
+    batch = batch_for_shader(gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR'), 'LINES', {"pos": P}) if len(P) else None
+    g = _edge_groups[look] = {"key": key, "batch": batch, "lo": lo, "hi": hi,
+                              "amount": 1.5 * chord * scale * np.where(size > 0.0, size, 1.0) + 1e-5}      # (as _edge_bias)
+    return g
+
+
+def _draw_all_edges(ctx, items, chord):
+    """The edges of items [(object, display data, look)]; look: (colour, width)."""
+    from . import sections as _sx
+    now = time.monotonic()
+    looks, alone = {}, []
+    if len(_edge_state) > 4096 + 2 * len(items):        # (objects long gone)
+        _edge_state.clear()
+        _edge_groups.clear()
+    for obj, d, look in items:
+        M = obj.matrix_world
+        st = _edge_state.get(obj.session_uid)
+        if st is None:
+            st = _edge_state[obj.session_uid] = [d, M.copy(), 0.0, None]
+        elif st[0] is not d or st[1] != M:
+            st[:] = d, M.copy(), now, None
+        if now - st[2] < MOVING or obj.modifiers and _sx.clip_planes(obj):
+            alone.append((obj, d, look))
+        else:
+            looks.setdefault(look, []).append((obj, d, st))
+    rv3d = ctx.region_data
+    for look in [k for k in _edge_groups if k not in looks]:
+        del _edge_groups[look]
+    for look, members in looks.items():
+        bias = _edge_bias(ctx, members[0][0], 0.0) if rv3d is not None and len(members) >= GROUP_OVER else None
+        if bias is None or bias[0] is not None and bias[3] > EDGE_PULL_MAX:
+            _edge_groups.pop(look, None)
+            alone += [(o, d, look) for o, d, _ in members]
+            continue
+        g = _edge_group(look, members, chord)
+        eye, vdir, _, px = bias
+        if eye is None:
+            T, near = Matrix.Translation(Vector(vdir) * px), g["amount"] > px
+        else:
+            T = Matrix.Translation(eye) @ Matrix.Scale(1.0 - px, 4) @ Matrix.Translation(-Vector(eye))
+            e = np.array(eye)
+            gap = np.linalg.norm(np.maximum(np.maximum(g["lo"] - e, e - g["hi"]), 0.0), axis=1)
+            near = px * gap < g["amount"]
+        if g["batch"] is not None:
+            _draw_batch(g["batch"], T, *look)
+        # seen from close up a body's own chord pull is the larger one (_pull_matrix): drawn on its own as well,
+        # on the very same pixels
+        alone += [(members[i][0], members[i][1], look) for i in np.nonzero(near)[0].tolist()]
+    for obj, d, look in alone:
+        _draw_edges(ctx, obj, d, chord, *look)
+
+
+def _draw_batch(batch, T, color, width):
+    sh = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+    region = bpy.context.region
+    gpu.matrix.push()
+    try:
+        gpu.matrix.multiply_matrix(T)
+        sh.uniform_float("viewportSize", (region.width, region.height))
+        sh.uniform_float("lineWidth", width)
+        sh.uniform_float("color", color)
+        batch.draw(sh)
+    finally:
+        gpu.matrix.pop()
 
 
 def _pos(coords):
@@ -357,12 +544,13 @@ def curve_cage(obj):
 
 
 _CURVE_PREVIEW_OPS = ("NPROTO_OT_blend_curve", "nproto.blend_curve", "NPROTO_OT_align_curve", "nproto.align_curve",
-                      "NPROTO_OT_draw_curve", "nproto.draw_curve")
+                      "NPROTO_OT_draw_curve", "nproto.draw_curve", "NPROTO_OT_rebuild_curve", "nproto.rebuild_curve",
+                      "NPROTO_OT_smooth_curve", "nproto.smooth_curve")
 
 
 def curve_panel(ctx):
     """The properties of the curve tool whose F9 panel is up (Blend / Align /
-    CV Curve was the last operator), else None. Their Show CVs / Show Comb
+    CV Curve / Rebuild Curve was the last operator), else None. Their Show CVs / Show Comb
     switches draw the curve it made (selected) like Analyze does."""
     ops = ctx.window_manager.operators
     return ops[-1].properties if ops and ops[-1].bl_idname in _CURVE_PREVIEW_OPS else None
@@ -415,7 +603,8 @@ def draw_curve_show(layout, op):
     row.prop(op, "show_comb", toggle=True, icon='IPO_ELASTIC')
 
 
-_PREVIEW_OPS = ("NPROTO_OT_rebuild_surface", "nproto.rebuild_surface", "NPROTO_OT_square", "nproto.square",
+_PREVIEW_OPS = ("NPROTO_OT_rebuild_surface", "nproto.rebuild_surface", "NPROTO_OT_smooth_surface",
+                "nproto.smooth_surface", "NPROTO_OT_square", "nproto.square",
                 "NPROTO_OT_refit_trim", "nproto.refit_trim",
                 "NPROTO_OT_merge_patches", "nproto.merge_patches")
 
@@ -469,7 +658,7 @@ def _rebuild_step_open(obj):
         raw = json.loads(obj["nproto_stack"])
     except ValueError:
         return False
-    return k < len(raw) and raw[k]["op"] in ("rebuild_surface", "refit_trim") and not raw[k]["params"].get("_off")
+    return k < len(raw) and raw[k]["op"] in ("rebuild_surface", "refit_trim", "smooth_cvs") and not raw[k]["params"].get("_off")
 
 
 def cv_net_shown(ctx, obj):
@@ -530,6 +719,11 @@ def _draw():
     gpu.state.depth_mask_set(False)
     try:
         _draw_overlays()
+        from . import sketchui
+        try:
+            sketchui.draw_view(bpy.context)            # constrained sketches: state colours, origin and axes
+        except Exception as exc:
+            print("NURBS sketch overlay:", exc)
     finally:
         gpu.state.depth_mask_set(mask)
 
@@ -559,31 +753,29 @@ def _draw_overlays():
             print("NURBS scan deviation:", exc)
     _draw_merge_devmap(ctx)
     chord = store.tess_settings(ctx)[0]
-    curves = []
+    from . import subsel as _ss
+    curves, nurbs, edges = [], [], []
     for obj in ctx.visible_objects:
         if obj.type == 'CURVE':
             curves.append(obj)
             continue
         if not store.is_nurbs(obj):
             continue
-        d = store.display(obj)
-        M = obj.matrix_world
-        sel = obj.select_get()
+        nurbs.append(obj)
         if show_edges:
-            from . import sections as _sx
-            from . import subsel as _ss
+            sel = obj.select_get()
             hot = sel and not _ss.get(obj)[1]      # a body with picked faces / edges: only those light up
-            _draw_lines(_sx.keep_segments(_lines_from_polylines(d.get("edges", []), M, _edge_bias(ctx, obj, chord)),
-                                          _sx.clip_planes(obj)),
-                        COL_EDGE_SEL if hot else COL_EDGE, 2.0 if sel else 1.5)
-        if show_spans:
+            edges.append((obj, store.shown(obj), (COL_EDGE_SEL if hot else COL_EDGE, 2.0 if sel else 1.5)))
+    _draw_all_edges(ctx, edges, chord)
+    for obj in nurbs if show_spans or show_cvs else ():
+        d, M, sel = store.shown(obj), obj.matrix_world, obj.select_get()
+        if show_spans and not store.waits(obj, store.W_PREVIEW):
             S = span_lines(obj)
             if len(S):
                 _draw_lines(_world_biased(S, M, _edge_bias(ctx, obj, chord)),
                             COL_SPAN_SEL if sel else COL_SPAN, 1.0)
         if show_cvs and sel:
             gpu.state.depth_test_set('NONE')
-            from . import subsel as _ss
             only = _ss.faces_shown(obj)          # picked faces (Face mode): only their nets
             for k, net in enumerate(d.get("nets", [])):
                 if only is not None and net.get("f", k) not in only:
@@ -630,6 +822,11 @@ def _draw_overlays():
 
     if v is not None:
         diagnostics.draw_combs(ctx, _draw_lines)
+        from . import curvetools
+        try:
+            curvetools.draw_deviation(ctx, _draw_lines)     # Rebuild Curve's F9 panel: deviation comb
+        except Exception as exc:
+            print("NURBS rebuild deviation:", exc)
         from . import contcheck
         try:
             contcheck.draw_view(ctx, _draw_lines)
@@ -900,6 +1097,11 @@ def _draw_px():
     except Exception as exc:
         print("NURBS key hints:", exc)
     _draw_paused(ctx, region)
+    from . import curvetools
+    try:
+        curvetools.draw_deviation_labels(ctx, region, rv3d)
+    except Exception as exc:
+        print("NURBS rebuild deviation label:", exc)
     _draw_face_points(region, rv3d)
     _draw_snap_label(region, rv3d)
     try:
@@ -915,6 +1117,11 @@ def _draw_px():
         measureinfo.draw_px(ctx, region, rv3d, _box)        # after the key hints: it keeps clear of them
     except Exception as exc:
         print("NURBS selection readout:", exc)
+    from . import sketchui
+    try:
+        sketchui.draw_px(ctx, region, rv3d, _box)           # a constrained sketch's relation glyphs
+    except Exception as exc:
+        print("NURBS sketch glyphs:", exc)
     from . import contcheck
     try:
         contcheck.draw_px(ctx, region, rv3d, _box)

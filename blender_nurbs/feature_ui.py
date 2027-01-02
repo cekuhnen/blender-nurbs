@@ -11,19 +11,21 @@ from bpy.props import FloatVectorProperty, BoolProperty, CollectionProperty, Enu
 from mathutils import Matrix
 
 from . import features, primitives, store
+from .curvejoin import MAX_DEGREE
 from .kernel import load as load_kernel
 from .ops import AXIS_ITEMS, BLEND_MODES as _BLEND_MODES, CONT_ITEMS, LOFT_CONT_ITEMS, REVOLVE_AXIS_ITEMS
 
 _syncing = [False]
 
-DEGREE_ITEMS = [("0", "Exact", "Rational, exact circles / spheres"), ("1", "1", ""), ("2", "2", ""),
-                ("3", "3", ""), ("4", "4", ""), ("5", "5", "")]
+DEGREE_ITEMS = [("0", "Exact", "Rational, exact circles / spheres")] + [(str(d), str(d), "")
+                                                                      for d in range(1, MAX_DEGREE + 1)]
 DIR_ITEMS = [("NORMAL", "Curve Normal", "")] + AXIS_ITEMS + [("VECTOR", "Vector", "")]
 
 # which settings each feature shows (in this order)
 FIELDS = {
     "loft": ["closed", "cont_a", "tan_a", "cur_a", "cont_b", "tan_b", "cur_b", "auto_align", "flip_b", "ruled", "samples",
              "a_from", "a_to", "b_from", "b_to", "edges_a", "edges_b", "fit", "span_degree", "span_faces", "cont_ra", "tan_ra", "cont_rb", "tan_rb", "corner_ease", "even_net",
+             "rebuild", "rb_degree_u", "rb_degree_v", "rb_spans_u", "rb_spans_v", "rb_tolerance",
              "flip_normal", "caps"],
     "blend_curve": ["cont_a", "bc_mode_a", "bc_on_a", "bc_at_a", "w_a", "c_a", "d_a", "flip_a",
                     "cont_b", "bc_mode_b", "bc_on_b", "bc_at_b", "w_b", "c_b", "d_b", "flip_b"],
@@ -31,6 +33,7 @@ FIELDS = {
     "extrude_face": ["distance", "direction", "dir_vec", "tilt", "tilt_azimuth", "draft", "draft_flip", "symmetric"],
     "revolve": ["angle", "axis", "pivot", "seam_angle", "axis_point", "axis_dir", "caps"],
     "offset": ["distance"],
+    "extension": ["extend_type", "distance"],
     "unroll": ["ur_place", "ur_relax"],
     "flow": ["fw_rigid", "fw_fold", "fw_flip_u", "fw_flip_v", "fw_swap"],
     "emboss": ["em_op", "em_mode", "em_height", "em_overlap", "em_far", "fw_flip_u", "fw_flip_v", "fw_swap"],
@@ -77,7 +80,8 @@ FIELDS = {
 
 # what a feature made before a setting existed was built with (shown when its history lacks it)
 MISSING = {"fl_corner": "OPEN", "bc_mode_a": "EDGE", "bc_mode_b": "EDGE", "bc_on_a": False, "bc_on_b": False,
-           "bc_at_a": 0.5, "bc_at_b": 0.5, "a_from": 0.0, "a_to": 1.0, "b_from": 0.0, "b_to": 1.0}
+           "bc_at_a": 0.5, "bc_at_b": 0.5, "a_from": 0.0, "a_to": 1.0, "b_from": 0.0, "b_to": 1.0,
+           **features.REBUILD_KEYS}
 LABELS = {"tan_a": "Tangent A", "tan_b": "Tangent B", "cur_a": "Curvature A", "cur_b": "Curvature B",
           "w_a": "Weight A", "w_b": "Weight B", "c_a": "Curvature A", "c_b": "Curvature B",
           "d_a": "Rate A", "d_b": "Rate B",
@@ -87,7 +91,7 @@ LABELS = {"tan_a": "Tangent A", "tan_b": "Tangent B", "cur_a": "Curvature A", "c
 PRETTY = {"patch": "Patch", "dome": "Dome", "square": "Square", "sweep": "Sweep", "pipe": "Pipe", "boundary": "Boundary", "iso_curve": "Iso Curve",
           "dup_edge": "Duplicate Edge", "project_curve": "Projected Curve", "intersect": "Intersection",
           "join": "Join", "split_region": "Split", "iso_detach": "Detach at Isoparm", "boolean": "Boolean", "boundary_fill": "Boundary Fill", "join_curves": "Join Curves", "offset_curve": "Offset Curve", "offset_on_surface": "Offset on Surface", "flange": "Flange", "network": "Curve Network", "rail_revolve": "Rail Revolve", "loft_rails": "Loft Rails", "surface_fillet": "Surface Fillet", "loft": "Loft", "blend_curve": "Blend Curve", "extrude": "Extrude", "extrude_face": "Extrude Face", "revolve": "Revolve",
-          "offset": "Offset", "thicken": "Thicken", "planar": "Planar", "perp_profile": "Profile",
+          "offset": "Offset", "extension": "Extension", "thicken": "Thicken", "planar": "Planar", "perp_profile": "Profile",
           "subd_to_brep": "SubD to BREP", "pattern": "Pattern", "unroll": "Unroll Surface",
           "flow": "Flow Along Surface", "emboss": "Emboss"}
 
@@ -431,6 +435,17 @@ class NprotoFeature(bpy.types.PropertyGroup):
     tan_rb: FloatProperty(name="Rail B Weight", min=0.05, soft_max=3.0, **_F())
     corner_ease: FloatProperty(name="Ease Corners", min=0.0, max=0.5, subtype='FACTOR', **_F())
     even_net: BoolProperty(name="Even Net", **_F())
+    rebuild: BoolProperty(name="Rebuild", description="Refit the loft to the degrees and spans below, its sides "
+                          "held G0 / G1 / G2 as set above", **_F())
+    rb_degree_u: IntProperty(name="Degree U", min=0, max=7, description="Across the loft (0: as it was built)", **_F())
+    rb_degree_v: IntProperty(name="Degree V", min=0, max=7, description="Along the sides (0: as it was built)", **_F())
+    rb_spans_u: IntProperty(name="Spans U", min=0, max=64, description="Across the loft (0: the fewest within "
+                            "Tolerance)", **_F())
+    rb_spans_v: IntProperty(name="Spans V", min=0, max=64, description="Along the sides (0: the fewest within "
+                            "Tolerance)", **_F())
+    rb_tolerance: FloatProperty(name="Tolerance", min=0.0, soft_max=0.1, precision=5, unit='LENGTH',
+                                description="Spans 0: how far the rebuilt loft may lie from the one built (0: 1e-4 "
+                                "of its size)", **_F())
     tan_a: FloatProperty(name="Tangent A", min=0.0, soft_max=3.0, **_F())
     tan_b: FloatProperty(name="Tangent B", min=0.0, soft_max=3.0, **_F())
     cur_a: FloatProperty(name="Curvature A", soft_min=-2.0, soft_max=2.0, **_F())
@@ -596,13 +611,15 @@ class NprotoFeature(bpy.types.PropertyGroup):
                                                    ("INTERSECTION", "Intersection", "")], **_F())
     jc_mode: EnumProperty(name="Mode", items=[("EXACT", "Exact", "Keep every piece's shape exactly"),
                                               ("REBUILD", "Rebuild", "Fit one clean uniform curve")], **_F())
-    jc_degree: IntProperty(name="Degree (Rebuild)", min=1, max=5, **_F())
+    jc_degree: IntProperty(name="Degree (Rebuild)", min=1, max=MAX_DEGREE, **_F())
     oc_mode: EnumProperty(name="Curves", items=[("INDIVIDUAL", "Individual", "Offset each curve on its own"),
                                                 ("JOINED", "Joined", "Chain touching curves, offset each chain")], **_F())
     oc_corner: EnumProperty(name="Corners", items=[("SHARP", "Sharp", ""), ("ROUND", "Round", ""),
                                                    ("CHAMFER", "Chamfer", "")], **_F())
     os_corner: EnumProperty(name="Corners", items=[("SHARP", "Sharp", ""), ("ROUND", "Round", ""),
                                                    ("CHAMFER", "Chamfer", "")], **_F())
+    extend_type: EnumProperty(name="Type", items=[("NATURAL", "Natural", "Continue the surface's own shape"),
+                                                  ("LINEAR", "Linear", "Straight on along its tangents (G1)")], **_F())
     fl_mode: EnumProperty(name="Mode", items=[("FLANGE", "Flange", ""), ("DRAFT", "Draft", "")], **_F())
     fl_corner: EnumProperty(name="Corners", items=[("MITRE", "Mitre", "Far edges run on (or back) to where they meet"),
                                                    ("BLEND", "Blend", "Round outside corners, inside ones mitred"),
@@ -837,6 +854,8 @@ def draw_feature(layout, context):
                 from . import history, subd_brep as _sdb
                 if _sdb.running(obj.name):
                     box.label(text="Solving in the background...", icon='SORTTIME')
+                if store.waits(obj, store.W_PREVIEW):
+                    box.label(text="Shown without its steps while you edit", icon='TIME')
                 if obj.name in history._g1:
                     box.label(text="G1 while you edit: G2 when the cage leaves Edit Mode", icon='TIME')
             if obj.get("nproto_feature_synced") != obj.get(features.PROP_HIST):
@@ -882,6 +901,16 @@ def draw_feature(layout, context):
                             r_.prop(pg, name[0] + "_to", text="To", slider=True)
                             continue
                         if name in ("a_to", "b_to"):
+                            continue
+                        if name == "rebuild":
+                            col.prop(pg, "rebuild")
+                            if pg.rebuild:
+                                from .ops import draw_loft_rebuild_fields
+                                draw_loft_rebuild_fields(col, pg)
+                                features.draw_loft_rebuild(col, context, features.LOFT_REBUILD.get(
+                                    features.rebuild_key(h["inputs"], h["params"])))
+                            continue
+                        if name.startswith("rb_"):
                             continue
                         if nr_ and name in ("edges_a", "edges_b", "fit", "span_degree", "cur_a",
                                             "cur_b", "auto_align", "flip_b", "ruled", "closed"):
@@ -938,7 +967,7 @@ def draw_feature(layout, context):
                     if op == "dome" and name == "dome_cvs" and pg.dome_layout != "DRAPED":
                         continue
                     if name in ("degree", "square_degree", "jc_mode", "bool_op", "lr_degree", "lr_mode", "pp_shape",
-                                "dome_cont", "dome_layout", "oc_mode", "oc_corner", "os_corner", "fl_mode", "fl_corner",
+                                "dome_cont", "dome_layout", "oc_mode", "oc_corner", "os_corner", "fl_mode", "fl_corner", "extend_type",
                                 "measure",
                                 "nw_cont", "rr_height", "em_op", "em_mode"):
                         col.row().prop(pg, name, expand=True)
@@ -1210,7 +1239,7 @@ ROUND_KINDS = {"ARC", "CIRCLE", "ELLIPSE", "CYLINDER", "CONE", "SPHERE", "TORUS"
 ROUND_TYPE_ITEMS = [("EXACT", "Exact", "Rational: true circles, arcs, cylinders, spheres (degree 2)", 0),
                     ("SMOOTH", "Smooth", "Not rational, degree 3 by default: even CVs to pull and blend "
                                          "(a close approximation)", 1)]
-SMOOTH_DEGREE_ITEMS = [(str(d), str(d), f"Degree {d}", d) for d in range(1, 6)]
+SMOOTH_DEGREE_ITEMS = [(str(d), str(d), f"Degree {d}", d) for d in range(1, MAX_DEGREE + 1)]
 
 
 def _get_round_type(self):
@@ -1229,7 +1258,7 @@ def _get_smooth_degree(self):
 
 
 def _set_smooth_degree(self, value):
-    self.degree = str(max(1, min(5, int(value))))
+    self.degree = str(max(1, min(MAX_DEGREE, int(value))))
 
 
 class NPROTO_OT_add_primitive(bpy.types.Operator):
