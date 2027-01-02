@@ -708,7 +708,7 @@ def build_iso_detach(inputs, p):
     return pieces[i]
 
 
-def apply(context, obj, cuts_u, cuts_v, op=None):
+def apply(context, obj, cuts_u, cuts_v, op=None, tag="detach"):
     """Detach obj (one face, untrimmed or trimmed) at the cuts. Returns the
     piece objects (with history: new objects following the hidden source;
     without: the first piece stays obj itself). A trimmed piece's Untrim
@@ -747,7 +747,7 @@ def apply(context, obj, cuts_u, cuts_v, op=None):
     for i in real:
         if not keep and i == real[0]:
             continue
-        o = store.new_object(context, f"{obj.name}_detach{i + 1}", geoms[i], M)
+        o = store.new_object(context, f"{obj.name}_{tag}{i + 1}", geoms[i], M)
         for m in obj.data.materials:
             o.data.materials.append(m)
         if keep:
@@ -758,6 +758,127 @@ def apply(context, obj, cuts_u, cuts_v, op=None):
     if keep:
         features.keep_inputs(context, [obj])
     return made
+
+
+# --------------------------------------------------------------------------
+# Split into Bezier Patches (Alias' NURBS to Bezier): cut at every span line
+# --------------------------------------------------------------------------
+
+def bezier_cuts(surf):
+    """(cuts_u, cuts_v) that leave only single-span pieces: every inner knot,
+    and the seam of a closed direction that has any (else the piece across it
+    would hold two spans). A direction of one span has no cuts."""
+    out = []
+    for d in "UV":
+        fr = _dir_fracs(surf, d)
+        out.append(fr if any(EPS < f < 1.0 - EPS for f in fr) else [])
+    return out[0], out[1]
+
+
+def bezier_text(text):
+    """A single-face brep's text as one body of Bezier patches, joined along
+    the span lines (the text itself when it has one span already)."""
+    from . import jobs, steps
+    sm, ext = _k()
+    brep = store.brep_from_text(text)
+    if brep.face_count() != 1:
+        raise ValueError("Split into Bezier Patches works on a single surface (Unjoin first)")
+    surf = brep.faces()[0].surface()
+    cu, cv = bezier_cuts(surf)
+    if not cu and not cv:
+        return text
+    if steps.natural_surface(brep) is not None:
+        geoms = detach(surf, cu, cv)
+    else:
+        geoms = [g for g, _ in detach_trimmed(brep, cu, cv) if g is not None]
+    if len(geoms) < 2:
+        return store.brep_to_text(store.to_brep(geoms[0])) if geoms else text
+    lo, hi = (np.array(c, float) for c in brep.bounding_box())
+    ident = steps.IDENT
+    objs = {f"s{i}": (store.brep_to_text(g if isinstance(g, sm.Brep) else store.to_brep(g)), ident)
+            for i, g in enumerate(geoms)}
+    _, breps = jobs.run("join", objs, ["joined"], order=list(objs), into="s0",
+                        tolerance=1e-6 * (float(np.linalg.norm(hi - lo)) or 1.0))
+    return breps["joined"]
+
+
+def _register_step():
+    from . import steps
+    steps.APPLY["split_bezier"] = lambda obj, text, inputs, p: bezier_text(text)
+    steps.LABEL["split_bezier"] = lambda p: "Bezier Patches"
+
+
+_register_step()
+
+
+class NPROTO_OT_split_bezier(bpy.types.Operator):
+    """Cut the selected surfaces at every span line into single-span (Bezier)
+    patches (exact: same shape, same degrees). A trimmed surface gives each
+    patch its share of the trim; patches the trim leaves nothing of are dropped"""
+    bl_idname = "nproto.split_bezier"
+    bl_label = "Split into Bezier Patches"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    result_as: EnumProperty(name="Result", default="SEPARATE", items=[
+        ("SEPARATE", "Separate", "One surface object per patch"),
+        ("JOINED", "Joined", "One body, a face per patch")])
+
+    def draw(self, context):
+        self.layout.row().prop(self, "result_as", expand=True)
+
+    def execute(self, context):
+        from .ops import _kernel_ok, _select_only
+        if not _kernel_ok(self):
+            return {'CANCELLED'}
+        objs = [o for o in context.selected_objects if store.is_nurbs(o)]
+        if not objs:
+            self.report({'WARNING'}, "Split into Bezier Patches: select NURBS surfaces")
+            return {'CANCELLED'}
+        made, n, single, skipped = [], 0, 0, []
+        for o in objs:
+            if not detachable(o):
+                skipped.append(o.name)
+                continue
+            cu, cv = bezier_cuts(store.get_surfaces(o)[0])
+            if not cu and not cv:
+                single += 1
+                continue
+            try:
+                if self.result_as == "JOINED":
+                    self._join(context, o)
+                    n += store.get_brep(o).face_count()
+                    made.append(o)
+                else:
+                    pieces = apply(context, o, cu, cv, self, tag="bezier")
+                    n += len(pieces)
+                    made += pieces
+            except Exception as exc:
+                self.report({'ERROR'}, f"{o.name}: {exc}")
+        if skipped:
+            self.report({'WARNING'}, f"{', '.join(skipped)}: several faces, only single surfaces can be split "
+                                     "(Unjoin first)")
+        if not made:
+            if single:
+                self.report({'INFO'}, "Already single-span: nothing to split")
+            return {'CANCELLED'}
+        _select_only(context, made)
+        self.report({'INFO'}, f"{n} Bezier patches from {len(objs) - len(skipped) - single} surface(s)")
+        return {'FINISHED'}
+
+    @staticmethod
+    def _join(context, o):
+        text = bezier_text(o[store.PROP_BREP])
+        if features.history_enabled(context):
+            features.push_step(o, "split_bezier", [], {})
+            try:
+                features.rebuild(o, context, force=True)
+            except Exception:
+                features.remove_step(o, len(features.stack(o)) - 1)
+                raise
+        else:
+            if features.has_history(o):
+                features.clear_history(o)
+            store.set_geometry_text(o, text, context)
 
 
 # --------------------------------------------------------------------------
@@ -1154,4 +1275,4 @@ class NPROTO_OT_detach_iso(bpy.types.Operator):
         return {'RUNNING_MODAL'}
 
 
-classes = (NPROTO_OT_detach_iso,)
+classes = (NPROTO_OT_detach_iso, NPROTO_OT_split_bezier)

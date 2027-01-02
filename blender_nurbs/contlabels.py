@@ -516,7 +516,7 @@ def has_labels(obj):
     if bool(h) and any(f'"op": "{op}"' in str(h) for op in OPS):
         return True
     st = str(obj.get(features.PROP_STACK, ""))
-    return any(f'"{op}"' in st for op in STACK_OPS)
+    return bool(st) and any(f'"{op}"' in st for op in STACK_OPS)
 
 
 def visible_label_objects(context):

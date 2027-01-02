@@ -378,7 +378,7 @@ _ex_s.scale = (1.5, 1.5, 1.5); ctx.view_layer.update()
 _ex_dev = []
 for _edge in ("U0", "U1", "V0", "V1"):
     for _d in (0.4, -0.3):
-        _x = _plain(_OpEx, inputs=json.dumps([[_ex_s.name, _edge]]), distance=_d)
+        _x = _plain(_OpEx, extend_type="NATURAL", new_object=False, inputs=json.dumps([[_ex_s.name, _edge]]), distance=_d)
         _ok = _x.drag_setup(ctx, None)
         _rows, _path = _x._strip()
         _h = _x.drag_handles()[0]
@@ -1495,6 +1495,7 @@ check("blend curve G3: degree 7; curvature, its rate and the torsion match at bo
 def settle():
     for _ in range(4):
         ctx.view_layer.update(); history._process()
+    history.settle_now()                # (what is built on rebuilt results waits for the settle timer)
 def A7(o): return store.get_brep(o).area(1e-7)
 def hole_center(o):
     b = store.get_brep(o)
@@ -1916,7 +1917,7 @@ check("extend trimmed: the trim edge is refused (why), the boundary piece taken"
       _ext.refusal(etr, f"E{_arc[0]}") == _ext.TRIM_EDGE and _ext.refusal(etr, _up) == ""
       and _ext.resolve(etr, _up)[0] == _xe, f"{_ext.refusal(etr, f'E{_arc[0]}')!r} {_ext.resolve(etr, _up)}")
 # the preview band spans only the picked piece (y 1..2) and lies on the result
-_x = _plain(_OpEx, inputs=json.dumps([[etr.name, _up]]), distance=1.0)
+_x = _plain(_OpEx, extend_type="NATURAL", new_object=False, inputs=json.dumps([[etr.name, _up]]), distance=1.0)
 _ok = _x.drag_setup(ctx, None)
 _rows, _path = _x._strip()
 _R = np.vstack(_rows)
@@ -5337,7 +5338,9 @@ for _op in set(_in_panels):
         getattr(bpy.ops.nproto, _op.split(".")[1]).get_rna_type()
     except Exception:
         _missing.append(_op)
-_not_tools = {"add_primitive", "cvs_cancel", "cvs_done", "click_continuity", "cycle_continuity", "loft_slide", "delete_history", "collect_inputs", "export_step",
+_not_tools = {"sketch_dim_drive", "sketch_dim_value", "sketch_remove_relation", "sketch_solve", "sketch_solve_together",   # the Constrained Sketch panel's own
+              "var_set", "var_remove", "sketch_reference",                                                              # the Variables panel's own
+              "add_primitive", "cvs_cancel", "cvs_done", "click_continuity", "cycle_continuity", "loft_slide", "delete_history", "collect_inputs", "export_step", "export_iges", "import_iges",
               "import_step", "open_step", "history_focus", "history_toggle_hide", "tree_step", "step_unfocus", "mute_step", "patch_add_guides",
               "patch_auto_corners", "patch_corner", "patch_remove_guide", "rebuild", "rebuild_waiting", "remove_step",
               "pipe_point_add", "pipe_point_remove",     # Pipe / Sweep points: Feature panel rows' buttons
@@ -5350,10 +5353,16 @@ _not_tools = {"add_primitive", "cvs_cancel", "cvs_done", "click_continuity", "cy
               "repick_step", "repick_finish",    # Re-pick: an open history step's button, Apply / Cancel
               "move", "rotate", "scale", "transform_hold",   # by Points: hold G / R / S (movetool keymap), no button
               "align_parts",    # Align Parts: Object > Transform and the NURBS Proto menu
+              "measure_selection",   # Measure over 50 bodies: the Analyze panel's Selection box
               "measure_copy",   # Copy Measurements: the Analyze panel's Selection box
               "measure_pin_remove", "measure_pin_clear", "measure_pin_copy", "measure_pin_selection", "measure_pin_comb",   # Analyze > Measurements
               "measure_to_field",                                                 # a number field's right-click menu
+              "annotate", "annot_style_add",   # Annotate and its style: the Analyze panel, under Measure
+              "annot_select", "annot_click", "annot_edit", "annot_move", "annot_restyle",   # Measurements: Select by Type, rows
+              "export_drawing",   # Export Drawing: File > Export and the Measurements header
               "delete_faces_key", "remove_edges_key", "remove_faces_key",   # X / Delete / Shift with picks (keymap)
+              "duplicate_faces_key",   # Shift+D with faces picked (keymap); the panel has Duplicate Faces
+              "mesh_detail",   # Mesh Detail of the selected bodies: the Display panel, under the quality
               "square"}     # Square: merged into Patch (Quad Sided); kept for older files, off the menus
 _all_tools = {"nproto." + n for n in dir(bpy.ops.nproto)
               if n not in _not_tools and not n.startswith("workplane_")}   # the Work Planes panel's own
@@ -5472,9 +5481,9 @@ check("UI: Active Object panel shows for a NURBS object, hides with nothing acti
       _side_err is None and _shown and _hidden and store.is_nurbs(_act), f"{_side_err} active={_act and _act.name}")
 _tog = ["show_edges", "show_cvs", "show_spans", "show_cont_labels", "show_fine_grid"]
 check("UI: Settings split -- Display (the five toggles, then the quality preset and the four tessellation "
-      "values right under them, no sub-panel), History; the toggles also sit as icons in the 3D view header",
+      "values right under them, no sub-panel, then Detail by Zoom), History; the toggles also sit as icons in the 3D view header",
       _side_err is None and [e["prop"] for e in _rest[1] if "prop" in e] == _tog + [
-          "display_quality", "chord_tolerance", "angle_tolerance", "edge_angle_tolerance", "max_edge_rel"]
+          "display_quality", "chord_tolerance", "angle_tolerance", "edge_angle_tolerance", "max_edge_rel", "zoom_detail"]
       and "construction_history" in [e.get("prop") for e in _rest[2]]
       and [e["prop"] for e in _hrec if e.get("prop") in _tog] == _tog
       and not hasattr(_ui, "VIEW3D_PT_nproto_tessellation"), str(_hrec))
@@ -9899,6 +9908,30 @@ _sdr["... its faces by star points: degree 6, 12 x 12 CVs, knots [0^7, .5^5, 1^7
     all(c_["degree_u"] == 6 and c_["degree_v"] == 6 and c_["count_u"] == 12 and c_["count_v"] == 12
         and np.allclose(c_["knots_u"], [0.0] * 7 + [0.5] * 5 + [1.0] * 7) for c_ in _cvs)
 print("   SubD cube:", s_, f"| measured G1 {_g1:.4f} deg, deviation {_dv * 1000:.3f} mm")
+def _dissolved_cube(cuts=0):
+    """A cube with the edge at one corner dissolved: its two ends keep two edges each (smooth two-edge points)."""
+    def build(b_):
+        _bmx.ops.create_cube(b_, size=1.0)
+        if cuts:
+            _bmx.ops.subdivide_edges(b_, edges=b_.edges[:], cuts=cuts, use_grid_fill=True)
+        corner_ = lambda v_: all(abs(abs(c_) - 0.5) < 1e-6 for c_ in v_.co)
+        e_ = next(e_ for e_ in b_.edges if corner_(e_.verts[0]) and (cuts or corner_(e_.verts[1])))
+        _bmx.ops.dissolve_edges(b_, edges=[e_], use_verts=False)
+    return build
+for nm_, cuts_, kw_ in (("G2", 0, {}), ("G1", 0, {"g2": False}), ("G2 degree 5, 3x3x3", 2, {"degree": 5})):
+    _o2 = _sd_obj("SD_Dissolved", _dissolved_cube(cuts_), levels=4)
+    _deg2 = np.bincount(np.array([e_.vertices[:] for e_ in _o2.data.edges]).ravel())
+    n_, s_, no_, b_ = _sd_run(_o2, reuse=False, **kw_)
+    _g1, _sh = _sd_seams(b_)
+    _dv = _sd_dev(_o2, b_)
+    _sdr[f"a cube with one edge dissolved (two points of two edges each), {nm_}: a closed solid, G1 within 0.01 "
+         f"degrees along every edge, also at those points (the faces' corners fold flat there, exactly), within "
+         f"0.2% of its size of the SubD surface"] = \
+        int(np.sum(_deg2 == 2)) == (1 if cuts_ else 2) and b_.is_manifold_solid() and _g1 < 0.01 and _sh == 0 \
+        and _dv < 2e-3 * math.sqrt(3) and no_ is None and "G1 within 0.000°" in s_
+    print(f"   SubD dissolved-edge cube {nm_}:", s_, f"| measured G1 {_g1:.4f} deg, deviation {_dv * 1000:.3f} mm")
+    bpy.data.objects.remove(n_)
+    bpy.data.objects.remove(_o2)
 def _torus(b_, R_=1.0, r_=0.4, nu_=8, nv_=6):
     vs_ = [b_.verts.new(((R_ + r_ * math.cos(v2_)) * math.cos(u2_), (R_ + r_ * math.cos(v2_)) * math.sin(u2_), r_ * math.sin(v2_)))
            for u2_ in np.linspace(0, 2 * math.pi, nu_ + 1)[:-1] for v2_ in np.linspace(0, 2 * math.pi, nv_ + 1)[:-1]]
@@ -10131,6 +10164,12 @@ _lvq2 = history._process()
 _sdr[f"SubD Wait: a cage change rebuilds the live body only after a pause (waited {_lvq or 0:.2f} s, then built)"] = \
     _lvq_waited and _lvpb[store.PROP_BREP] != _lvpt and _lvpb.name not in history._dirty \
     and abs(ctx.scene.nproto_settings.subd_delay - 0.3) < 1e-6
+def _lv_settle():
+    """The settle timer until it is done (one object per call: 0.0 = again at once)."""
+    for _ in range(50):
+        r_ = history._settle()
+        if r_ != 0.0:
+            return r_
 # live rebuilds: the history steps' kernel jobs in the kept worker, the quick (draft) mesh until things settle
 _lvk_asked = []
 _lvk_ask0 = jobs._ask_server
@@ -10149,7 +10188,7 @@ _sdr[f"live rebuild: the Trim step's kernel job ran in the kept worker (jobs the
     "trim" in _lvk_asked and jobs.KEEP[0] is False
 _lvk_d = _lvb.name in history._drafted and store.DRAFT[0] is False
 history._last_build[0] -= 10.0
-_lvk_s = history._settle()
+_lvk_s = _lv_settle()
 _lvk_set = len(_lvb.data.polygons)
 store.write_mesh(_lvb, store.get_brep(_lvb))                     # the exact mesh of the same shape
 _lvk_full = len(_lvb.data.polygons)
@@ -10179,6 +10218,7 @@ try:
     jobs._ask_server = _lvk_fail
     _lvk_res, _lvk_out = jobs.run("flip", _lvk_tgt, ["result"])
     jobs._ask_server = _lvk_slow
+    jobs.forget()                     # (or the result just made is taken)
     try:
         jobs.run("flip", _lvk_tgt, ["result"])
         _lvk_to = False
@@ -10245,11 +10285,11 @@ _lvn_edit(-0.2)
 _lvn_d1, _lvn_e1 = _lvn_deg(_lvpb), _lvpb.name in history._g1
 _lvn_g1, _ = _sd_seams(store.get_brep(_lvpb))
 history._last_build[0] -= 10.0
-_lvn_e2 = history._settle()
+_lvn_e2 = _lv_settle()
 _lvn_held = _lvpb.name in history._g1 and _lvn_deg(_lvpb) == _lvn_d1 and isinstance(_lvn_e2, float)
 _lvn_mode('OBJECT')
 history._last_build[0] -= 10.0
-_lvn_e3 = history._settle()
+_lvn_e3 = _lv_settle()
 _lvn_g2, _ = _sd_seams(store.get_brep(_lvpb))
 _sdr[f"Edit in G1: in Edit Mode the body is built G1 (degrees {_lvn_d0} -> {_lvn_d1}, G1 {_lvn_g1:.4f} deg), still G1 "
      f"after it settles; G2 once the cage leaves Edit Mode (G1 {_lvn_g2:.4f} deg)"] = \

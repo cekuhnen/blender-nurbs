@@ -377,8 +377,32 @@ def _delete_faces_key():
     return NPROTO_OT_delete_faces_key
 
 
+def _duplicate_faces_key():
+    from .ops_trim import NPROTO_OT_duplicate_faces
+
+    class NPROTO_OT_duplicate_faces_key(bpy.types.Operator):
+        """Copy the picked faces into a new object and move it (Shift+D in Face
+        mode); right-click leaves the copy in place"""
+        bl_idname = "nproto.duplicate_faces_key"
+        bl_label = "Duplicate Faces"
+        bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
+        separate: bpy.props.BoolProperty(name="One Object per Face", default=False)
+        execute = NPROTO_OT_duplicate_faces.__dict__["execute"]  # (not a subclass: see above)
+
+        @classmethod
+        def poll(cls, context):
+            return _picked(context, "FACE")
+
+        def invoke(self, context, event):
+            res = self.execute(context)
+            if 'FINISHED' in res:
+                bpy.ops.transform.translate('INVOKE_DEFAULT')
+            return res
+    return NPROTO_OT_duplicate_faces_key
+
+
 classes = (NPROTO_OT_remove_edges, NPROTO_OT_remove_faces, NPROTO_OT_remove_edges_key,
-           NPROTO_OT_remove_faces_key, _delete_faces_key())
+           NPROTO_OT_remove_faces_key, _delete_faces_key(), _duplicate_faces_key())
 _keymaps = []
 
 
@@ -391,6 +415,7 @@ def register():
         _keymaps.append((km, km.keymap_items.new("nproto.delete_faces_key", key, 'PRESS')))
         _keymaps.append((km, km.keymap_items.new("nproto.remove_edges_key", key, 'PRESS')))
         _keymaps.append((km, km.keymap_items.new("nproto.remove_faces_key", key, 'PRESS', shift=True)))
+    _keymaps.append((km, km.keymap_items.new("nproto.duplicate_faces_key", 'D', 'PRESS', shift=True)))
 
 
 def unregister():

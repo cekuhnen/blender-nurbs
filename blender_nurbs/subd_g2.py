@@ -16,7 +16,8 @@ with beta = 2 cos(theta / k) (1 - u)^2 on the half from a star point (it must
 vanish with its slope at the edge's middle, where the pieces only join C1:
 a linear beta makes G1 there force f_u = 0; k faces
 in its sector, theta = 2 pi around a smooth point, pi on a crease or border,
-the creases' angle at a corner) and 0 elsewhere; beta f_u then makes the edge
+the creases' angle at a corner; where only two edges meet, 2 cos(2 pi / 2) =
+-2: both faces' corners there fold flat, exactly) and 0 elsewhere; beta f_u then makes the edge
 on a star half one degree lower (4 in G1, 5 in G2). Lower degrees cost more
 than they save: bicubic pieces stay 4 % of the size off a jack's SubD,
 biquartic ones 0.7-0.9 %, degree 5 0.2 %. The conditions are polynomials along
@@ -25,7 +26,8 @@ samples.
 Each Newton step is the least move (identity plus second differences of the
 moves, per face grid) meeting the linearised conditions, from one sparse
 factorisation of the KKT system (kernel.KKTFactor), reused for a few cheap
-steps after it. Star points stay on the SubD's limit points, crease and border
+steps after it; the next Newton step keeps its ordering and analysis (the
+pattern stays). Star points stay on the SubD's limit points, crease and border
 curves are the SubD's own (exact cubics), the CV strips by faces that stay
 bicubic are the SubD's, so those faces join exactly too."""
 import math
@@ -39,7 +41,9 @@ NEWTON_STEPS = 14
 REUSE_STEPS = 3      # cheap steps on one factorisation after each Newton step
 ANCHORED = 6         # the first Newton steps also pull the CVs back towards the SubD fit
 ANCHORED_WARM = 2    # ... when G2 starts from the G1 solve raised to degree 6 (already near: fewer needed)
-TOL = 5e-5           # largest condition left (each normalised by its own scale): G2 then within 0.001 %
+TOL = 2e-4           # largest condition left (each normalised by its own scale): G2 then within 0.005 %. The last
+                     # steps crawl (a few conditions nearly follow from the others): 5e-5 took up to twice the
+                     # factorisations for the same distance to the SubD; 1e-3 left 0.02 % on a creased cube
 FAIR = 3.0           # weight of the moves' second differences against their size
 
 
@@ -286,6 +290,49 @@ def build(sb, conv, g2=True, kernel=None, opts=None):
                         Pc[cell] += n_ * (want - now) / scl
         return Pc
 
+    # smooth points where only two edges (and two faces) meet, as dissolving one edge at a cube's corner leaves:
+    # each face's corner there holds half a turn, which a quad corner can only do folded flat (f_v = -f_u, the
+    # edges leaving the point in opposite directions); so beta = 2 cos(2 pi / 2) = -2 and both corners fold flat.
+    # (The SubD itself is hardly smooth there: its subdominant eigenvalue, 1/4, is not dominant. The faces follow it
+    # within the usual distance, and their normal is the same from every direction into the point.)
+    on_crease = {x for e in conv.sharp for x in e}
+    flat2 = {x for x in irr if conv.ring[x] is None and int(conv.val[x]) == 2 and len(conv.vf[x]) == 2
+             and x not in on_crease and all(sext[f] and len(F[f]) == 4 for f in conv.vf[x])}
+    kinds = getattr(conv, "kind", None)
+
+    def flatten(Pa):
+        """The faces' corners at the flat2 points folded exactly flat: the two edges' second cells opposite each other
+        about the point (on the quad's own cells when the other face is an n-gon's piece: the T-junction ties carry it
+        over). The fit starts so (a start far from it can fold the faces), and the solve ends so: it leaves its
+        tolerance there, su x sv is then a tiny vector of any direction, and the kernel (meshes, Continuity Check)
+        takes that for the normal (up to 90 degrees off)."""
+        Pa = Pa.copy()
+        for x in flat2:
+            fs = conv.vf[x]
+            f = next((g for g in fs if kinds is None or kinds[g] == "q"), fs[0])
+            k = F[f].index(x)
+            Vw = half_view(f, x, F[f][(k + 1) % 4])
+            o, ca, cb = Vw[0][0], Vw[1][0], Vw[0][1]
+            A, B = Pa[ca] - Pa[o], Pa[cb] - Pa[o]
+            d = 0.5 * (A - B)
+            ln = 0.5 * (np.linalg.norm(A) + np.linalg.norm(B))
+            if np.linalg.norm(A - B) < ln:
+                # the fit's two edges leave the point (nearly) the same way, a cusp (the SubD fit near such a point can
+                # be): their mean would fold the corner to nothing, so the direction from the edge rows' far ends
+                D = Pa[Vw[R - 1][0]] - Pa[Vw[0][R - 1]]
+                d = ln * D / (np.linalg.norm(D) or 1.0)
+            if not fixed[ca] and not fixed[cb]:
+                Pa[ca], Pa[cb] = Pa[o] + d, Pa[o] - d
+            elif not fixed[cb]:
+                Pa[cb] = 2 * Pa[o] - Pa[ca]
+            elif not fixed[ca]:
+                Pa[ca] = 2 * Pa[o] - Pa[cb]
+        for vid, ids, w in lin:
+            Pa[vid] = w @ Pa[ids]
+        return Pa
+    if flat2:
+        P = flatten(P)
+
     # ---- a local re-solve (opts["prev"]: info["state"] of the last solve of this cage, the same faces and settings,
     # some vertices moved): only the faces whose SubD surface moved, and one layer of faces around them, are solved
     # again, from the last solve moved as their fit moved; every other face keeps its CVs, the joins stay exact
@@ -376,6 +423,8 @@ def build(sb, conv, g2=True, kernel=None, opts=None):
             return 0.0
         nsh = len(sharp_at.get(x, ()))
         if nsh == 0:
+            if x in flat2:
+                return -2.0                                        # 2 cos(2 pi / 2): both corners fold flat
             return 2 * math.cos(2 * math.pi / int(conv.val[x])) if conv.ring[x] is not None else None
         if nsh == 1:
             return 2 * math.cos(2 * math.pi / len(conv.vf[x]))
@@ -664,6 +713,13 @@ def build(sb, conv, g2=True, kernel=None, opts=None):
     Mr, Mc = np.concatenate(Mr_l).astype(np.int64), np.concatenate(Mc_l).astype(np.int64)
     Mv = np.concatenate(Mv_l)
 
+    # the KKT factorisation, kept from step to step, and from the last solve of this cage when the same faces are
+    # solved again (a vertex being dragged): its ordering and analysis depend only on which cells meet which
+    how = (opts.get("delta", 1e-13), bool(opts.get("eigen_only", False)))
+    factor = (prev.pop("factor", None) or {}) if inc is not None else {}
+    if factor and not (factor["how"] == how and all(np.array_equal(a, b) for a, b in zip(factor["M"], (Mr, Mc, Mv)))):
+        factor = {}
+
     def apply(Pc, dx):
         Pn = Pc.copy()
         Pn[free] += dx.reshape(-1, 3)
@@ -678,8 +734,16 @@ def build(sb, conv, g2=True, kernel=None, opts=None):
         sel = live[r_]
         rr = mapr[r_[sel]]
         sq = np.sqrt(nrm[live])
-        K = kernel.KKTFactor(Mr, Mc, Mv, 3 * n, rr.astype(np.int64), c_[sel].astype(np.int64), v_[sel] / sq[rr],
-                             int(live.sum()), opts.get("delta", 1e-13), bool(opts.get("eigen_only", False)))
+        cr, cc, cv, mc = rr.astype(np.int64), c_[sel].astype(np.int64), v_[sel] / sq[rr], int(live.sum())
+        K = factor.get("K")
+        # the same conditions on the same cells as the last time: only the numbers are factorised again (refactor
+        # compares the pattern, which changes with live, and says False when it is another one)
+        if K is None or not K.refactor(cr, cc, cv, mc):
+            factor.clear()
+            K = None                                               # (a factorisation is large: freed before the next)
+            K = kernel.KKTFactor(Mr, Mc, Mv, 3 * n, cr, cc, cv, mc, *how)
+            if hasattr(K, "refactor"):                             # (an older kernel lacks it: made anew each step)
+                factor.update(K=K, M=(Mr, Mc, Mv), how=how)
         return K, live, sq
 
     def solve_with(K, live, sq, res, Pc, anchored, refine):
@@ -702,6 +766,7 @@ def build(sb, conv, g2=True, kernel=None, opts=None):
         for it in range(steps):
             if not len(res) or hist[-1] < tol:
                 break
+            K = None
             K, live, sq = factor_at(res, J)
             cur = hist[-1]
             # (from the G1 start with the star points' rings held one anchored step is enough: they keep it near)
@@ -752,13 +817,16 @@ def build(sb, conv, g2=True, kernel=None, opts=None):
                 Pc, hist = Pc2, hist2
     if Pc is None:
         Pc, hist = newton(P.copy(), False)
+    if flat2:
+        Pc = flatten(Pc)
     info = {"newton": hist, "unknowns": 3 * n, "conditions": HE * S1 * 3 + n2 + len(c1) * 3 + len(LV) * 3,
             "t_junctions": len(tblocks) // 2,
             "max_move": float(np.abs(Pc - P).max() / size) if len(P) else 0.0,
             "seconds": time.perf_counter() - T0, "degree": p,
             "local": None if inc is None else {"fallback": False, "faces": len(inc), "of": len(faces_i),
                                                "moved": len(moved)},
-            "state": {"keys": uniq, "P": P_fit, "Pc": Pc.copy(), "V": np.array(V, float), "g2": g2, "p": p}}
+            "state": {"keys": uniq, "P": P_fit, "Pc": Pc.copy(), "V": np.array(V, float), "g2": g2, "p": p,
+                      "factor": factor}}
 
     nets, knots = [], []
     for f in range(m):

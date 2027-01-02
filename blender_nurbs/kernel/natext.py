@@ -6,6 +6,9 @@ SAME polynomial (rational: the same conic / rational patch): with knots U,
 degree p and new end parameter b', the knot vector becomes U[0..k] + [b']*(p+1)
 (k = span holding b') and every CV whose knot window touches b' becomes the
 blossom of span k's piece at that window. The old part stays identical.
+
+Linear (linear_end): a surface continued by straight lines along its own
+isoparm tangents instead, a ruled band that meets it G1. Exact too.
 """
 
 import numpy as np
@@ -59,20 +62,39 @@ def curve_point(Pw, U, p, t):
     return q[:3] / q[3]
 
 
+def _points(G, U, p, ts):
+    """Points (rows, len(ts), 3) of the curves G (rows, n, 4: homogeneous CVs sharing knots U) at the
+    parameters ts: curve_point on whole arrays (same spans, same de Boor steps)."""
+    U = np.asarray(U, float)
+    n = G.shape[1] - 1
+    k = np.where(ts >= U[n], n, np.clip(np.searchsorted(U, ts, side="right") - 1, p, n))
+    d = [G[:, k - p + j] for j in range(p + 1)]
+    for r in range(1, p + 1):
+        for j in range(p, r - 1, -1):
+            i = k - p + j
+            den = U[i + p + 1 - r] - U[i]
+            a = np.where(den != 0, (ts - U[i]) / np.where(den != 0, den, 1.0), 0.0)[None, :, None]
+            d[j] = (1.0 - a) * d[j - 1] + a * d[j]
+    q = d[p]
+    return q[..., :3] / q[..., 3:]
+
+
+def _chords(G, U, p, a, b, m):
+    """Length of the curves G from a to b over m sample points, averaged."""
+    X = _points(G, U, p, np.linspace(a, b, m))
+    return float(np.linalg.norm(np.diff(X, axis=1), axis=2).sum()) / len(G)
+
+
 def end_parameter(rows, U, p, distance):
     """End parameter that moves the end of the curves `rows` (homogeneous CV
     lists sharing knots U) by `distance` along them (arc length, averaged;
     negative: shrink)."""
-    n = len(rows[0])
+    G = np.array(rows, float)
+    n = G.shape[1]
     b = U[n]
 
     def length(t):   # signed arc length from b to t along the rows (averaged)
-        tot = 0.0
-        ts = np.linspace(b, t, 65)
-        for R in rows:
-            pts = np.array([curve_point(R, U, p, x) for x in ts])
-            tot += np.linalg.norm(np.diff(pts, axis=0), axis=1).sum()
-        return np.sign(t - b) * tot / len(rows)
+        return np.sign(t - b) * _chords(G, U, p, b, t, 65)
 
     span0 = U[n] - U[p]
     if distance > 0:
@@ -115,11 +137,7 @@ def _last_span(U, p, n):
 
 
 def _arc(rows, U, p, a, b):
-    tot = 0.0
-    for R in rows:
-        pts = np.array([curve_point(R, U, p, x) for x in np.linspace(a, b, 33)])
-        tot += np.linalg.norm(np.diff(pts, axis=0), axis=1).sum()
-    return tot / len(rows)
+    return _chords(np.array(rows, float), U, p, a, b, 33)
 
 
 def extend_rows(rows, U, p, distance, chunks=False):
@@ -156,12 +174,69 @@ def flip(G, U):
     return G[::-1].copy(), [a + b - x for x in reversed(U)]
 
 
-def extend_u_end(G, Uu, du, Uv, dv, distance, chunks=False):
+def linear_end(G, Uu, du, Uv, dv, distance):
+    """The ruled band that continues the u = end boundary of the homogeneous
+    grid G straight, along the surface's tangents across that boundary:
+    (A, N, width, smooth) -- the band's two CV rows (the old boundary and the
+    new one, `distance` further on average over a few v), its width in u that
+    makes it C1 with the surface, and whether it is C1 in homogeneous space too.
+
+    The tangent at every v points from row B (the last but one) to row A, so
+    N = A + l (A - c B) lies on it for any c > 0; c, the smallest weight ratio
+    A / B, keeps every weight of N at or above A's."""
+    A, B = G[-1], G[-2]
+    c = float((A[:, 3] / B[:, 3]).min())
+    nv = G.shape[1]
+    vs = [Uv[dv] + (Uv[len(Uv) - dv - 1] - Uv[dv]) * f for f in (0.1, 0.3, 0.5, 0.7, 0.9)]
+
+    def at(Q):
+        return np.array([deboor(Q, Uv, dv, span(Uv, dv, nv - 1, v), [v] * dv) for v in vs])
+    a, b = at(A), at(B)
+    legs = np.linalg.norm(a[:, :3] / a[:, 3:] - b[:, :3] / b[:, 3:], axis=1)
+    size = float(np.linalg.norm(np.ptp(G[..., :3] / G[..., 3:], axis=(0, 1))))
+    if legs.max() <= 1e-9 * size:
+        raise ValueError("the surface has no direction across this edge to go on straight")
+
+    def length(m):
+        return float((m * c * b[:, 3] / (a[:, 3] + m * (a[:, 3] - c * b[:, 3])) * legs).mean())
+    hi = 1.0
+    while length(hi) < distance:
+        hi *= 2.0
+        if hi > 1e9:
+            raise ValueError("the surface's weights do not allow a linear extension this long: "
+                             "use a shorter distance or Natural")
+    lo = 0.0
+    for _ in range(100):
+        m = 0.5 * (lo + hi)
+        if length(m) < distance:
+            lo = m
+        else:
+            hi = m
+    m = 0.5 * (lo + hi)
+    n = len(G) - 1
+    return A, A + m * (A - c * B), m * c * (Uu[n + 1] - Uu[n]) / du, abs(c - 1.0) <= 1e-12
+
+
+def _extend_linear(G, Uu, du, Uv, dv, distance):
+    """G with linear_end's band added: raised to degree du, the joint at a knot
+    of multiplicity du - 1 (du where the weights change across it; G1 either way)."""
+    A, N, width, smooth = linear_end(G, Uu, du, Uv, dv, distance)
+    b = Uu[-1]
+    band = [A + (N - A) * (k / du) for k in range(1, du + 1)]
+    old = G[:-1] if smooth else G
+    return (np.concatenate([old, np.array(band)]),
+            list(Uu[:len(Uu) - du - 1]) + [b] * (du - 1 if smooth else du) + [b + width] * (du + 1))
+
+
+def extend_u_end(G, Uu, du, Uv, dv, distance, chunks=False, kind="NATURAL"):
     """Extend / shrink the u = end boundary of the homogeneous grid G (nu, nv, 4)
     by `distance` (world units along the surface, averaged over a few v).
-    chunks: see extend_rows."""
+    chunks: see extend_rows. kind LINEAR: straight on (see linear_end);
+    shrinking is the same for both."""
     if abs(distance) < 1e-12:
         return G, list(Uu)
+    if kind == "LINEAR" and distance > 0:
+        return _extend_linear(G, Uu, du, Uv, dv, distance)
     nu, nv = G.shape[0], G.shape[1]
     vs = [Uv[dv] + (Uv[len(Uv) - dv - 1] - Uv[dv]) * f for f in (0.1, 0.3, 0.5, 0.7, 0.9)]
     rows = []        # u-direction curves at a few v: the grid collapsed along v
@@ -202,7 +277,7 @@ def _norm(K):
     return [(x - K[0]) / (K[-1] - K[0]) for x in K]
 
 
-def extend_grid(d, edge, distance, chunks=False):
+def extend_grid(d, edge, distance, chunks=False, kind="NATURAL"):
     """surface_cvs data `d` extended by `distance` at `edge` (U0/U1/V0/V1).
     Returns (degree_u, degree_v, points, knots_u, knots_v, weights or None),
     the arguments of surface_from_cvs, knots normalised to [0, 1]."""
@@ -217,7 +292,7 @@ def extend_grid(d, edge, distance, chunks=False):
     start = edge in ("U0", "V0")
     if start:
         G, Uu = flip(G, Uu)
-    G, Uu = extend_u_end(G, Uu, du, Uv, dv, distance, chunks)
+    G, Uu = extend_u_end(G, Uu, du, Uv, dv, distance, chunks, kind)
     if start:
         G, Uu = flip(G, Uu)
     if edge in ("V0", "V1"):

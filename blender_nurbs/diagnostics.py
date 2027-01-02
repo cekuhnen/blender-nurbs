@@ -482,7 +482,7 @@ _sag_cache = {}
 def _sag(obj):
     """1.5 x the display mesh's chord tolerance in world units (the brep's box
     diagonal, as the tessellation measures it, times the object's scale)."""
-    key = (obj.session_uid, obj.get(store.PROP_REV, 0))
+    key = (obj.session_uid, obj.get(store.PROP_REV, 0), store.chord_scale(obj))
     hit = _sag_cache.get(key)
     if hit is None:
         try:
@@ -490,7 +490,7 @@ def _sag(obj):
             diag = float(np.linalg.norm(np.array(bb[1]) - np.array(bb[0])))
         except Exception:
             diag = float(obj.dimensions.length)
-        hit = 1.5 * float(store.tess_settings()[0]) * diag
+        hit = 1.5 * float(store.tess_settings()[0]) * store.chord_scale(obj) * diag
         _sag_cache[key] = hit
     return hit * max(obj.matrix_world.to_scale())
 
@@ -747,7 +747,8 @@ def draw_zebra(ctx):
     except Exception as exc:
         print("NURBS diagnostics shader:", exc)
         return
-    objs = [o for o in analysis_objects(ctx, v) if store.is_nurbs(o) and o.type == 'MESH']
+    objs = [o for o in analysis_objects(ctx, v) if store.is_nurbs(o) and o.type == 'MESH'
+            and not store.waits(o, store.W_PREVIEW)]       # (a preview: its B-rep is older than what is shown)
     if not objs:
         return
     vinv = rv3d.view_matrix.inverted()

@@ -538,7 +538,7 @@ def _apply(obj, brep, P, polys_all, d):
 
 
 def rewrite(obj, context=None):
-    store.write_mesh(obj, store.get_brep(obj), context)
+    store.write_mesh(obj, store.get_brep(obj), context, exact=True)
 
 
 # -- Assign Material ----------------------------------------------------------

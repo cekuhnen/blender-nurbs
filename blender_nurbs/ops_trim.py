@@ -228,11 +228,38 @@ class NPROTO_OT_trim(bpy.types.Operator):
             self._regions.append({"point": r["point"], "tris": tris, "border": border, "side": tuple(r["side"])})
         self._hover = None
         self._sync_regions()
+        self._trim_ahead()
         return True
 
     def _sync_regions(self):
         draw.pick_overlay["regions"] = [(r["tris"], r["border"], k) for r, k in zip(self._regions, self._keep)]
         draw.pick_overlay["region_hover"] = self._hover
+
+    def _marks_action(self):
+        """(marks, action) as Enter sets them from the regions shown."""
+        marks = [[list(r["point"]), bool(k), list(r["side"])] for r, k in zip(self._regions, self._keep)]
+        # the marks say what goes; Split needs something discarded
+        keep = self.action == "DELETE" or (self.action == "SPLIT" and all(self._keep))
+        return marks, "KEEP" if keep else self.action
+
+    def _trim_job(self, pairs, marks, action):
+        """(outputs, settings, cutting surfaces) of the trim job."""
+        curves, cutter_objs, d = self._job_inputs(pairs)
+        outs = ["KEEP", "DELETE"] if action == "SPLIT" else [action]
+        return outs, dict(curves=curves, direction=list(d.normalized()), ref_point=list(self.ref_point),
+                          action=action, scope=self.scope, extend=bool(self.extend), marks=marks,
+                          reach=self.reach, through=self.through), cutter_objs
+
+    def _trim_ahead(self):
+        """Work the trim out while its regions are looked at: Enter then finds it done, or under way."""
+        if not any(self._keep):
+            jobs.drop_ahead()
+            return
+        try:
+            outs, kw, cutter_objs = self._trim_job(self._cuts, *self._marks_action())
+            steps.trim_ahead(self._target, cutter_objs, outs, **kw)
+        except Exception as exc:
+            print("NURBS trim ahead:", exc)
 
     def _region_under(self, context, event):
         return region_under(context, event, self._regions)
@@ -252,6 +279,7 @@ class NPROTO_OT_trim(bpy.types.Operator):
             return {'RUNNING_MODAL'}
         if event.type in {'ESC', 'RIGHTMOUSE'} and event.value == 'PRESS':
             self._end(context)
+            jobs.drop_ahead()
             return {'CANCELLED'}
         if self._stage == 0:
             if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
@@ -325,6 +353,7 @@ class NPROTO_OT_trim(bpy.types.Operator):
             if h is not None:
                 self._keep[h] = not self._keep[h]
                 self._sync_regions()
+                self._trim_ahead()
                 self._status(context)
                 context.area.tag_redraw()
         elif event.type == 'E' and event.value == 'PRESS' and any(r == "SURF" for _, r in self._cuts):
@@ -355,10 +384,12 @@ class NPROTO_OT_trim(bpy.types.Operator):
         elif event.type == 'I' and event.value == 'PRESS':
             self._keep = [not k for k in self._keep]
             self._sync_regions()
+            self._trim_ahead()
             self._status(context)
             context.area.tag_redraw()
         elif event.type == 'BACK_SPACE' and event.value == 'PRESS':
             self._stage = 1
+            jobs.drop_ahead()
             draw.pick_overlay["regions"] = []
             draw.pick_overlay["region_hover"] = None
             self._status(context)
@@ -370,10 +401,8 @@ class NPROTO_OT_trim(bpy.types.Operator):
             self._end(context)
             self.target = self._target.name
             self.cutters = json.dumps([[o.name, r] for o, r in self._cuts])
-            self.marks = json.dumps([[list(r["point"]), bool(k), list(r["side"])]
-                                     for r, k in zip(self._regions, self._keep)])
-            if self.action == "DELETE" or (self.action == "SPLIT" and all(self._keep)):
-                self.action = "KEEP"          # the marks say what goes; Split needs something discarded
+            marks, self.action = self._marks_action()
+            self.marks = json.dumps(marks)
             return self.execute(context)
         return {'RUNNING_MODAL'}
 
@@ -407,19 +436,15 @@ class NPROTO_OT_trim(bpy.types.Operator):
             return {'CANCELLED'}
         try:
             pairs = [(bpy.data.objects[n], r) for n, r in json.loads(self.cutters or "[]")]
-            curves, cutter_objs, d = self._job_inputs(pairs)
             marks = json.loads(self.marks) if self.marks else []
+            outs, kw, cutter_objs = self._trim_job(pairs, marks, self.action)
         except Exception as exc:
             self.report({'ERROR'}, f"Trim: bad cutter ({exc})")
             return {'CANCELLED'}
-        outs = ["KEEP", "DELETE"] if self.action == "SPLIT" else [self.action]
         pre_text = tgt[store.PROP_BREP]
         try:
             from .steps import run_trim
-            res, breps = run_trim(tgt, cutter_objs, outs, curves=curves,
-                                  direction=list(d.normalized()), ref_point=list(self.ref_point),
-                                  action=self.action, scope=self.scope, extend=bool(self.extend), marks=marks,
-                                  reach=self.reach, through=self.through)
+            res, breps = run_trim(tgt, cutter_objs, outs, **kw)
         except jobs.JobError as exc:
             self.report({'ERROR'}, f"Trim failed: {exc}")
             return {'CANCELLED'}
@@ -1267,16 +1292,25 @@ class NPROTO_OT_fillet(ValueDrag, AskValue, bpy.types.Operator):
         order = [(self.flip_a, self.flip_b)]
         if self.auto_flip:
             order += [(fa, fb) for fa in (False, True) for fb in (False, True) if (fa, fb) != order[0]]
-        last, res, breps = None, None, {}
-        for fa, fb in order:
-            try:
-                res, breps = self._try(a, b, fa, fb)
-                break
-            except jobs.JobError as exc:
-                # wrong-side combinations fail with "no fillet found" OR a kernel
-                # error, depending on the surfaces: keep trying the other sides
-                last = exc
-                continue
+        last, res, breps, again = None, None, {}, []
+        with jobs.attempts():
+            for fa, fb in order:
+                try:
+                    res, breps = self._try(a, b, fa, fb)
+                    break
+                except jobs.JobError as exc:
+                    # wrong-side combinations fail with "no fillet found" OR a kernel
+                    # error, depending on the surfaces: keep trying the other sides
+                    last = exc
+                    if exc.shared:
+                        again.append((fa, fb))
+        if res is None:                 # (those that followed another in its process: once more, each in its own)
+            for fa, fb in again:
+                try:
+                    res, breps = self._try(a, b, fa, fb)
+                    break
+                except jobs.JobError as exc:
+                    last = exc
         if res is None or "fillet" not in breps:
             tried = "all four side combinations" if self.auto_flip else "this side combination"
             size = part_size([a, b])
@@ -1923,7 +1957,7 @@ class NPROTO_OT_join(bpy.types.Operator):
             except jobs.JobError as exc:
                 self.report({'ERROR'}, f"Join failed: {exc}")
                 return {'CANCELLED'}
-            joined = store.new_object_text(context, into.name + "_joined", g[1])
+            joined = store.new_object_text(context, into.name + "_joined", g[1], like=objs)
             features.record(joined, "join", [(o, "SURF") for o in objs], {"tolerance": self.tolerance})
             features.keep_inputs(context, objs)
             _select_only(context, [joined])
@@ -1939,7 +1973,7 @@ class NPROTO_OT_join(bpy.types.Operator):
             return {'CANCELLED'}
         for o in objs:
             _frozen(o, self)
-        store.set_geometry_text(into, breps["joined"], context, keep_untrimmed=False)
+        store.set_geometry_text(into, breps["joined"], context, keep_untrimmed=False, like=objs[:-1])
         if store.PROP_UNTRIM in into:
             del into[store.PROP_UNTRIM]
         for o in objs[:-1]:
@@ -1961,6 +1995,17 @@ def keep_faces(obj, idx):
     return store.brep_to_text(b)
 
 
+def face_meshes(obj, groups, known=False):
+    """For each group of obj's faces (ascending indices) the mesh obj has of them, or None. known: only when its
+    triangles are told apart by face already (the first time takes longer than meshing a face or two)."""
+    from . import meshkeep
+    body = meshkeep.of(obj)
+    if body is None or known and body.label is None:
+        return [None] * len(groups)
+    b = store.get_brep(obj)
+    return [body.part(b, g) for g in groups]
+
+
 def split_faces(context, obj, idx, op):
     """The faces idx of obj become objects of their own (one each); the rest
     stays obj. Returns the new objects."""
@@ -1973,11 +2018,14 @@ def split_faces(context, obj, idx, op):
     M = geom.world_matrix(obj)
     texts = [keep_faces(obj, [i]) for i in idx]
     rest_text = keep_faces(obj, rest)
+    meshes, rest_mesh = face_meshes(obj, [[i] for i in idx] + [rest]), None
+    meshes, rest_mesh = meshes[:-1], meshes[-1]
+    fine = store.mesh_detail(obj)             # the pieces are meshed as they were in the body
     _frozen(obj, op)
-    store.set_geometry_text(obj, rest_text, context, keep_untrimmed=False)
+    store.set_geometry_text(obj, rest_text, context, keep_untrimmed=False, mesh=rest_mesh, **fine)
     made = []
-    for i, text in zip(idx, texts):
-        o = store.new_object_text(context, f"{obj.name}_face{i}", text, M)
+    for i, text, mesh in zip(idx, texts, meshes):
+        o = store.new_object_text(context, f"{obj.name}_face{i}", text, M, mesh=mesh, **fine)
         for m in obj.data.materials:
             o.data.materials.append(m)
         made.append(o)
@@ -2020,27 +2068,31 @@ class NPROTO_OT_unjoin(bpy.types.Operator):
             self.report({'INFO'}, f"Split off {len(made) - sum(1 for o in made if o.name in picked)} face(s)")
             return {'FINISHED'}
         made = []
+        from . import meshkeep
         for obj in objs:
             try:
-                info, breps = jobs.run("unjoin", {"target": obj}, [])
+                body = meshkeep.of(obj)
+                info, breps = jobs.run("unjoin", {"target": obj}, [], areas=body is None)
             except jobs.JobError as exc:
                 self.report({'ERROR'}, f"{obj.name}: {exc}")
                 continue
             parts = sorted(((int(k[4:]), t) for k, t in breps.items() if k.startswith("face")))
-            areas = info.get("areas", [])
+            areas = info.get("areas") or body.areas(store.get_brep(obj)).tolist()     # (the mesh's do to sort by)
             order = sorted(range(len(parts)), key=lambda i: -(areas[i] if i < len(areas) else 0))
             texts = [parts[i][1] for i in order]
+            meshes = face_meshes(obj, [[parts[i][0]] for i in order])
             h = features.history(obj)
             if h and h["op"] == "join":
                 hidden = [src.name for src, _ in h["inputs"] if src.hide_get()]
                 if hidden:
                     self.report({'INFO'}, "The Join's original surfaces stay hidden in the scene: " + ", ".join(hidden))
+            fine = store.mesh_detail(obj)     # the pieces are meshed as they were in the body
             _frozen(obj, self)
             M = geom.world_matrix(obj)
-            store.set_geometry_text(obj, texts[0], context, keep_untrimmed=False)
+            store.set_geometry_text(obj, texts[0], context, keep_untrimmed=False, mesh=meshes[0], **fine)
             made.append(obj)
             for i, text in enumerate(texts[1:], 1):
-                o = store.new_object_text(context, f"{obj.name}_face{i}", text, M)
+                o = store.new_object_text(context, f"{obj.name}_face{i}", text, M, mesh=meshes[i], **fine)
                 for m in obj.data.materials:
                     o.data.materials.append(m)
                 made.append(o)
@@ -2075,11 +2127,72 @@ class NPROTO_OT_delete_faces(bpy.types.Operator):
                 gone.append(obj.name)
                 bpy.data.objects.remove(obj)
                 continue
-            text = keep_faces(obj, [k for k in range(n) if k not in set(idx)])
+            rest = [k for k in range(n) if k not in set(idx)]
+            text, fine = keep_faces(obj, rest), store.mesh_detail(obj)
+            mesh = face_meshes(obj, [rest])[0]
             _frozen(obj, self)
-            store.set_geometry_text(obj, text, context, keep_untrimmed=False)
+            store.set_geometry_text(obj, text, context, keep_untrimmed=False, mesh=mesh, **fine)
             subsel.set_picks(obj, "FACE", [])
         self.report({'INFO'}, f"Deleted {faces} face(s)" + (f"; removed {', '.join(gone)}" if gone else ""))
+        return {'FINISHED'}
+
+
+def duplicate_faces(context, obj, idx, separate=False):
+    """Copies of obj's faces idx as new objects; obj itself is left alone.
+    Together, the faces stay one object, stitched where they meet; separate,
+    one object per face. Returns the new objects."""
+    n = store.get_brep(obj).face_count()
+    idx = sorted(set(int(i) for i in idx if 0 <= int(i) < n))
+    if not idx:
+        return []
+    M = geom.world_matrix(obj)
+    groups = [[i] for i in idx] if separate else [idx]
+    fine, meshes = store.mesh_detail(obj), face_meshes(obj, groups, known=True)   # (the copies look as the faces do in the body)
+    made = []
+    for g, mesh in zip(groups, meshes):
+        name = f"{obj.name}_face{g[0]}" if len(g) == 1 else f"{obj.name}_faces"
+        o = store.new_object_text(context, name, keep_faces(obj, g), M, mesh=mesh, **fine)
+        for m in obj.data.materials:
+            o.data.materials.append(m)
+        made.append(o)
+    return made
+
+
+class NPROTO_OT_duplicate_faces(bpy.types.Operator):
+    """Copy the picked faces (Face mode) into a new object; the body they come
+    from stays as it is. Faces that meet stay stitched together in the copy.
+    Shift+D in Face mode does this and starts a move"""
+    bl_idname = "nproto.duplicate_faces"
+    bl_label = "Duplicate Faces"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    separate: BoolProperty(name="One Object per Face", default=False,
+                           description="Each picked face becomes an object of its own, instead of "
+                                       "one object with the picked faces stitched together")
+
+    def execute(self, context):
+        if not _kernel_ok(self):
+            return {'CANCELLED'}
+        from . import subsel
+        todo = [(o, subsel.picks(o, "FACE")) for o in context.selected_objects if store.is_nurbs(o)]
+        todo = [(o, f) for o, f in todo if f]
+        if not todo:
+            self.report({'WARNING'}, "Pick faces first (Face mode); Shift+D copies a whole body")
+            return {'CANCELLED'}
+        made, faces = [], 0
+        for obj, idx in todo:
+            try:
+                new = duplicate_faces(context, obj, idx, self.separate)
+            except Exception as exc:
+                self.report({'ERROR'}, f"{obj.name}: {exc}")
+                continue
+            faces += len(set(idx))
+            made += new
+            subsel.set_picks(obj, "FACE", [])
+        if not made:
+            return {'CANCELLED'}
+        _select_only(context, made)
+        self.report({'INFO'}, f"Duplicated {faces} face(s) into {len(made)} object(s)")
         return {'FINISHED'}
 
 
@@ -3188,7 +3301,7 @@ def combine_solids(context, objs, operation, op, name=None, keep_tools=False):
     target = objs[0]
     if features.history_enabled(context):
         g = features.run("boolean", [(o, "SURF") for o in objs], {"bool_op": operation})
-        res = store.new_object_text(context, name or f"{target.name}_{BOOL_SUFFIX[operation]}", g[1])
+        res = store.new_object_text(context, name or f"{target.name}_{BOOL_SUFFIX[operation]}", g[1], like=objs)
         features.record(res, "boolean", [(o, "SURF") for o in objs], {"bool_op": operation})
         features.keep_inputs(context, objs[:1] if keep_tools else objs)
         features.mark_built(res)
@@ -3244,7 +3357,7 @@ class NPROTO_OT_boundary_fill(bpy.types.Operator):
         _select_only(context, [res])
         b = store.get_brep(res)
         try:
-            vol = abs(b.volume(1e-6)) if b.is_manifold_solid() else 0.0
+            vol = abs(b.volume(1e-4)) if b.is_manifold_solid() else 0.0
         except Exception:
             vol = 0.0
         self.report({'INFO'}, f"Boundary Fill: solid of {b.face_count()} faces, volume {vol:.4g}")
@@ -3307,5 +3420,5 @@ class NPROTO_OT_flip_normal(bpy.types.Operator):
 
 
 classes = (NPROTO_OT_trim, NPROTO_OT_untrim, NPROTO_OT_untrim_region, NPROTO_OT_fillet, NPROTO_OT_split, NPROTO_OT_join, NPROTO_OT_unjoin,
-           NPROTO_OT_delete_faces, NPROTO_OT_restore_inputs,
+           NPROTO_OT_delete_faces, NPROTO_OT_duplicate_faces, NPROTO_OT_restore_inputs,
            NPROTO_OT_edge_fillet, NPROTO_OT_boolean, NPROTO_OT_flip_normal, NPROTO_OT_boundary_fill)

@@ -264,7 +264,7 @@ def settle_now(names=None):
         if o is not None and store.is_nurbs(o):
             try:
                 if not _exact_again(o):
-                    store.write_mesh(o, store.get_brep(o))
+                    store.write_mesh(o, store.get_brep(o), exact=True)
             except Exception as exc:
                 print("NURBS Face CVs (shading):", exc)
     _redraw()

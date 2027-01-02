@@ -152,6 +152,11 @@ def run_trim(target, cutters, outs, **kw):
         return jobs.run("trim", {"target": target, **alt}, outs, cutter_breps=list(alt), **kw)
 
 
+def trim_ahead(target, cutters, outs, **kw):
+    """Start run_trim's job now; run_trim with the same arguments then takes its result."""
+    jobs.ahead("trim", {"target": target, **cutters}, outs, cutter_breps=list(cutters), **kw)
+
+
 def trim_regions(target, cutters, **kw):
     """The regions a trim would cut `target` into, for marking before it is
     committed: [{"text": local brep text, "point": world point inside it,
@@ -250,7 +255,9 @@ def store_rims(obj, mids_local, info, Mi=None, text=None):
     panel: its faces (a point inside each, local, and the key of the surface
     under it from the step's result `text`: highlighted while the step is
     open), what became of its rims (closed edges), and whether every face of
-    the fillet is a rim (then the Class-A settings have nothing to do)."""
+    the fillet is a rim (then the Class-A settings have nothing to do).
+    Also "rims": the whole smooth rims among the picks (kernel/rimpick.py), by
+    which a rebuild finds them again; a rebuild that followed them keeps them."""
     try:
         d = json.loads(obj.get(PROP_RIMS, "{}"))
     except ValueError:
@@ -259,6 +266,11 @@ def store_rims(obj, mids_local, info, Mi=None, text=None):
     if Mi is None:
         Mi = _world(obj).inverted()
     entry = {}
+    if info.get("rims") is not None:
+        entry["rims"] = [{"picks": r["picks"], "pts": [[float(x) for x in (Mi @ Vector(q))] for q in r["pts"]]}
+                         for r in info["rims"]]
+    elif (d.get(key) or {}).get("rims") is not None:
+        entry["rims"] = d[key]["rims"]
     if info.get("rings"):
         entry.update(rings=info["rings"], only=bool(info.get("rims_only")))
     if info.get("new_faces"):
@@ -452,6 +464,8 @@ def move_rims(obj, old_mids, pt):
             continue
         if entry.get("faces"):
             entry["faces"] = [pt(q) for q in entry["faces"]]
+        for r in entry.get("rims") or []:
+            r["pts"] = [pt(q) for q in r["pts"]]
         out[_mids_key([pt(m) for m in mids])] = entry
     if out:
         obj[PROP_RIMS] = json.dumps(out)
@@ -554,7 +568,7 @@ def fill_soft_corners(text, info):
     lo, hi = (np.array(v, float) for v in b.bounding_box())
     size = float(np.linalg.norm(hi - lo)) or 1.0
     loops = _corner_loops(b, info.get("new_faces_local") or [], 1e-5 * size)
-    patches = []
+    patches, solved = [], []
     _, ext = store._k()
     for lp in loops:
         try:
@@ -570,7 +584,7 @@ def fill_soft_corners(text, info):
                 raw = [square.sample_side(None, f"E{i}", 48, brep=b, M=Matrix.Identity(4)) for i in lp]
                 p = {f"e{k}": "G2" for k in range(4)}
                 p.update(extra)
-                surf, _ = square.surface_from_sides(raw, p)
+                surf, _ = square.surface_from_sides(raw, p, solved)
                 if not _folded(surf):
                     break
             patches.append(store.brep_to_text(ext.brep_from_surface(surf)))
@@ -612,10 +626,29 @@ def soft_corners(obj, text, info, p):
     return text
 
 
+def picked_rims(obj, mids_local):
+    """[{"picks", "pts" (local)}]: the whole smooth rims among a fillet step's
+    picks, kept by store_rims. A step from before they were kept: told from
+    the fillet faces it left on the body, if they close a ring."""
+    info = rims_of(obj, mids_local) or {}
+    if info.get("rims") is not None:
+        return info["rims"]
+    if not info.get("faces") or store.PROP_BREP not in obj:
+        return []
+    try:
+        from .kernel import rimpick
+        return rimpick.rims_in_result(store.get_brep(obj), info["faces"], mids_local)
+    except Exception as exc:
+        print("NURBS fillet rims:", exc)
+        return []
+
+
 def apply_edge_fillet(obj, text, inputs, p):
     M = _world(obj)
+    rims = [{"picks": r["picks"], "pts": [list(M @ Vector(q)) for q in r["pts"]]}
+            for r in picked_rims(obj, p["mids_local"])]
     mids = [list(M @ Vector(m)) for m in p["mids_local"]]
-    info, breps = jobs.run("edge_fillet", {"target": (text, jobs.xform(obj))}, ["result"], edge_mids=mids,
+    info, breps = jobs.run("edge_fillet", {"target": (text, jobs.xform(obj))}, ["result"], edge_mids=mids, rims=rims,
                         shape=p.get("shape", "CIRCULAR"), radius=p["radius"], end_radius=p.get("end_radius"),
                         chord=p["radius"] if (p.get("chord") and p.get("shape") != "SOFT") else None,
                         continuity=int(p.get("continuity", 1)), thumbweight=p.get("thumbweight", 1.0), loose=True,
@@ -628,6 +661,8 @@ def apply_edge_fillet(obj, text, inputs, p):
         obj["nproto_class_a"] = json.dumps(info["class_a"])
     elif "nproto_class_a" in obj:
         del obj["nproto_class_a"]
+    if rims:                              # (told from an older step's faces: kept from now on)
+        info["rims"] = rims
     store_rims(obj, p["mids_local"], info, M.inverted(), breps["result"])
     note_picks(info)
     return breps["result"]
@@ -913,7 +948,7 @@ def split_info(inputs, p, notes=None):
     "S<i>" and surface edges), in the worker's region order: {"texts": local
     brep texts, "points": a world point inside each, "areas", "sides"}. With
     p["solids"] a closed solid comes apart into closed solids ("solid": True,
-    their "volumes" and whether each "closed"). With
+    and whether each "closed"). With
     p["extend"] (the default) a cutter whose cut stops inside the body is
     extended until it reaches across; `notes` (a list) receives what was."""
     import hashlib
@@ -938,7 +973,7 @@ def split_info(inputs, p, notes=None):
     n = info["regions"]
     out = {"texts": [breps[f"region{i}"] for i in range(n)], "points": info.get("points", []),
            "areas": info.get("areas", []), "sides": info.get("sides", []), "solid": bool(info.get("solid")),
-           "volumes": info.get("volumes", []), "closed": info.get("closed", [])}
+           "closed": info.get("closed", [])}
     if len(_split_cache) > 16:
         _split_cache.clear()
     _split_cache[key] = (out, said)
@@ -1024,7 +1059,8 @@ def _register():
     def build_boolean(inputs, p):
         objs = {f"s{i}": o for i, (o, _) in enumerate(inputs)}
         _, breps = jobs.run("boolean", objs, ["result"], order=list(objs), into="_world_",
-                            operation=p.get("bool_op", "UNION"), names={k: o.name for k, o in objs.items()})
+                            operation=p.get("bool_op", "UNION"), names={k: o.name for k, o in objs.items()},
+                            volume=False)
         return ("brep_text", breps["result"])
 
     @features.builder("boundary_fill")

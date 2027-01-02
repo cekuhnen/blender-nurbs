@@ -60,7 +60,7 @@ everything built from it rebuilds.
 
 ### Curve Edit
 
-- **Shape:** Rebuild Curve, Extend Curve, Align Curve
+- **Shape:** Rebuild Curve, Smooth Curve, Extend Curve, Align Curve
 - **Trim and split:** Trim Curves, Split Curves
 - **Join:** Join Curves, Unjoin Curves
 
@@ -87,13 +87,13 @@ everything built from it rebuilds.
 ### Surface Edit
 
 - **Edit CVs:** Tab on a NURBS surface switches between Object and CV editing (also in the NURBS menu)
-- **Shape:** Rebuild Surface, Extend Surface, Surface Align, Match Surface, Refit to Trim, Merge Patches, Flip Normal
+- **Shape:** Rebuild Surface, Smooth Surface, Extend Surface, Surface Align, Match Surface, Refit to Trim, Merge Patches, Flip Normal
 - **Merge Patches:** a four-sided grid of patches rebuilt as one surface. **Exact** joins them with full seam knots,
   **Reduce** removes knots within a tolerance, **Refit** finds the fewest spans of a chosen degree, with adaptive
   knots placed where the shape needs them. The outer edges hold Free, G0, G1 or G2 (all sides or each side), so
   continuity to the neighbours carries over; seams where the patches meet with a kink stay sharp (or Smooth).
   Gap, angle and curvature checks show in the panel; trimmed patches fall back to a projected grid (G0 edges)
-- **Trim and split:** Trim, Split, Untrim, Untrim Region, Detach at Isoparm
+- **Trim and split:** Trim, Split, Untrim, Untrim Region, Detach at Isoparm, Split into Bezier Patches
 - **Join:** Join, Unjoin
 - **Fillets:** Surface Fillet, Edge Fillet (circular, chamfer, blends G1 to G3, or soft: curvature-ramped G2 / G3 with an exact minimum radius, box corners filled G2)
 - **Solids:** Union, Difference, Intersection, Push / Pull, Rotate Face, Move Face, Replace Face, Boundary Fill
@@ -149,10 +149,21 @@ everything built from it rebuilds.
 Exchange exact geometry with your CAD app: **File → Import / Export → STEP (.step)**.
 
 - **Import:** AP203, AP214 and AP242 solids and surface models, as exact trimmed NURBS,
-  with units and assembly placements converted
+  and free curves (sketches, wireframes) as exact curve objects, with units and assembly
+  placements converted
 - **Export:** AP214 with exact B-spline surfaces and full B-rep topology; true planes,
   cylinders, cones, spheres, tori, revolutions, extrusions, offsets, circles, ellipses and lines as STEP's own analytic entities; closed bodies as solids;
   curve objects as exact wireframe curves; in mm, cm or m
+
+### IGES Import and Export
+
+For CAD, CAM and surfacing programs that work in IGES: **File → Import / Export → IGES (.igs)**.
+
+- **Import:** trimmed and bounded surfaces, IGES 5.3 solids (MSBO) and free curves, as exact
+  trimmed NURBS; loose surfaces are joined into bodies, units converted
+- **Export:** exact B-spline surfaces and curves, each face a trimmed surface with 3D and UV trim
+  curves, or closed bodies as IGES 5.3 solids; curve objects as exact curves; in mm, cm, m or inches;
+  offset faces as fitted B-splines (read everywhere) or exact offset surfaces (type 140)
 
 ## Learn more
 
