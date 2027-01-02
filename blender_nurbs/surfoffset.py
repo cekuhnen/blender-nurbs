@@ -570,11 +570,11 @@ def _first_crossing(A, B, e1, e2):
     a2 = np.column_stack([A @ e1, A @ e2])
     b2 = np.column_stack([B @ e1, B @ e2])
     for i in range(len(a2) - 1):
-        hit, sb = curveoffset._seg_cross_2d(a2[i], a2[i + 1], b2[:-1], b2[1:])
+        hit, sb, _ = curveoffset._seg_cross_2d(a2[i], a2[i + 1], b2[:-1], b2[1:])
         if hit.any():
             j = int(np.argmax(hit))
             # where along a: solve with the roles swapped
-            hit2, sa = curveoffset._seg_cross_2d(b2[j], b2[j + 1], a2[i:i + 1], a2[i + 1:i + 2])
+            hit2, sa, _ = curveoffset._seg_cross_2d(b2[j], b2[j + 1], a2[i:i + 1], a2[i + 1:i + 2])
             return i, float(sa[0]) if hit2.any() else 0.5, j, float(sb[j])
     return None
 
@@ -696,7 +696,7 @@ def remove_loops(Q, N, T, C, brk, force, reach):
                     if best is not None or i < r0 - 4 and not near[i + 1]:
                         break
                     continue
-                hit, s = curveoffset._seg_cross_2d(q2[i], q2[i + 1], q2[js], q2[js + 1])
+                hit, s, _ = curveoffset._seg_cross_2d(q2[i], q2[i + 1], q2[js], q2[js + 1])
                 if hit.any():
                     k = int(np.argmax(hit))
                     j = int(js[k])

@@ -341,7 +341,9 @@ and press Enter.
 ### Offset Curve (From Curves)
 
 Offsets the selected curves by a **Distance** within their plane. The plane is the one the curves lie in; straight
-lines and non-planar curves use the active work plane (World: XY). **Plane: Work Plane** always uses the work plane.
+lines and non-planar curves use the active work plane (World: XY). **Plane: Work Plane** always uses the work plane,
+**View Plane** the direction the 3D view had when the tool started. On a non-planar curve the distance is measured seen
+along that direction: inside corners are trimmed where the offsets cross seen that way and meet at the middle height.
 A positive distance goes **outward** on a closed curve and to the **left** (seen from the plane's normal) on an open
 one; **Flip** goes to the other side, **Both Sides** makes both.
 

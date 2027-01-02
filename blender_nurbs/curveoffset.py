@@ -93,6 +93,22 @@ def _basis(N):
     return e1, np.cross(N, e1)
 
 
+def _offset_dir(N, T, fallback=None, eps=1e-6):
+    """Unit offset direction in the plane square to N, perpendicular to T.
+    If a 3D curve briefly runs along N (|N x T| <= eps), carry forward the
+    projected fallback direction instead of collapsing to zero or failing."""
+    v = np.cross(N, T)
+    nrm = float(np.linalg.norm(v))
+    if nrm > eps:
+        return v / nrm
+    if fallback is not None:
+        proj = fallback - float(fallback @ N) * N
+        pn = float(np.linalg.norm(proj))
+        if pn > 1e-12:
+            return proj / pn
+    return None
+
+
 # --------------------------------------------------------------------------
 # Exact offsets: lines and circular arcs
 # --------------------------------------------------------------------------
@@ -121,11 +137,11 @@ def span_kind(seg, N):
 
 def offset_line(seg, N, d):
     P = curvejoin._cart(seg)
-    v = np.cross(N, _unit(P[-1] - P[0]))
-    if np.linalg.norm(v) < 1e-9:
+    v = _offset_dir(N, _unit(P[-1] - P[0]), eps=1e-9)
+    if v is None:
         raise ValueError("a line runs along the offset plane's normal: choose another plane")
     out = seg.copy()
-    out[:, :3] += np.outer(seg[:, 3], d * _unit(v))
+    out[:, :3] += np.outer(seg[:, 3], d * v)
     return out
 
 
@@ -154,9 +170,16 @@ def _span_count(seg, N, d, tol, per=PER_SPAN):
         per = 16
     ts = np.linspace(0.0, 1.0, per + 1)
     Q = []
+    prev_v = None
     for t in ts:
         p, dp = curvetrim.eval_d(seg, float(t))
-        Q.append(p + d * _unit(np.cross(N, _unit(dp))))
+        v = _offset_dir(N, _unit(dp), fallback=prev_v)
+        if v is None:
+            continue
+        prev_v = v
+        Q.append(p + d * v)
+    if len(Q) < 3:
+        return per
     Q = np.array(Q)
     sag = float(np.linalg.norm(Q[:-2] - 2 * Q[1:-1] + Q[2:], axis=1).max()) / 8.0
     return int(min(MAX_PER_SPAN, max(per, np.ceil(per * np.sqrt(sag / (0.1 * tol))))))
@@ -164,17 +187,27 @@ def _span_count(seg, N, d, tol, per=PER_SPAN):
 
 def _offset_samples(run, N, d, tol):
     C, Q, T = [], [], []
+    raw_v = []
     for i, seg in enumerate(run):
         per = _span_count(seg, N, d, tol)
         for t in np.linspace(0.0, 1.0, per + 1)[(1 if i else 0):]:
             p, dp = curvetrim.eval_d(seg, float(t))
             tt = _unit(dp)
-            v = np.cross(N, tt)
-            if np.linalg.norm(v) < 1e-9:
-                raise ValueError("the curve runs along the offset plane's normal: choose another plane")
+            v = _offset_dir(N, tt)
             C.append(p)
             T.append(tt)
-            Q.append(p + d * _unit(v))
+            raw_v.append(v)
+    # Seed the first valid direction so leading samples parallel to N don't fail.
+    seed = next((v for v in raw_v if v is not None), None)
+    if seed is None:
+        raise ValueError("the curve runs along the offset plane's normal: choose another plane")
+    prev_v = seed
+    for p, v in zip(C, raw_v):
+        if v is None:
+            v = prev_v
+        else:
+            prev_v = v
+        Q.append(p + d * v)
     return np.array(C), np.array(Q), np.array(T)
 
 
@@ -188,7 +221,7 @@ def _seg_cross_2d(a0, a1, B0, B1):
         s = (q[:, 0] * S[:, 1] - q[:, 1] * S[:, 0]) / den
         u = (q[:, 0] * r[1] - q[:, 1] * r[0]) / den
     hit = (np.abs(den) > 1e-300) & (s >= 0) & (s <= 1) & (u >= 0) & (u <= 1)
-    return hit, s
+    return hit, s, u
 
 
 def remove_loops(Q, C, N):
@@ -216,17 +249,19 @@ def remove_loops(Q, C, N):
             js = np.arange(r1 + 1, nseg)
             if not len(js):
                 break
-            hit, s = _seg_cross_2d(q2[i], q2[i + 1], q2[js], q2[js + 1])
+            hit, s, u = _seg_cross_2d(q2[i], q2[i + 1], q2[js], q2[js + 1])
             if hit.any():
                 k = int(np.argmax(hit))
                 j = int(js[k])
                 if best is None or j - i < best[0]:
-                    best = (j - i, i, j, float(s[k]))
+                    best = (j - i, i, j, float(s[k]), float(u[k]))
         if best is None:
             bad += 1
             break
-        _, i, j, s = best
-        X = cur_Q[i] + s * (cur_Q[i + 1] - cur_Q[i])
+        _, i, j, s, u = best
+        Xi = cur_Q[i] + s * (cur_Q[i + 1] - cur_Q[i])
+        Xj = cur_Q[j] + u * (cur_Q[j + 1] - cur_Q[j])
+        X = 0.5 * (Xi + Xj)
         out.append((np.vstack([cur_Q[:i + 1], X]), np.vstack([cur_C[:i + 1], cur_C[i + 1]])))
         cur_Q = np.vstack([X, cur_Q[j + 1:]])
         cur_C = np.vstack([cur_C[j], cur_C[j + 1:]])
@@ -406,15 +441,45 @@ def _arc_spans(O, a, b):
     return out
 
 
-def _rays(a, ta, b, tb):
-    """s, t with a + s ta = b - t tb (least squares), and the miss."""
-    M = np.column_stack([ta, tb])
-    st, *_ = np.linalg.lstsq(M, b - a, rcond=None)
+def _rays(a, ta, b, tb, N=None):
+    """s, t with a + s ta = b - t tb (least squares in 3D, or projected onto
+    the offset plane square to N when provided), and the miss."""
+    if N is not None:
+        e1, e2 = _basis(N)
+        proj = lambda v: np.array([float(v @ e1), float(v @ e2)])
+        M = np.column_stack([proj(ta), proj(tb)])
+        rhs = proj(b - a)
+    else:
+        M = np.column_stack([ta, tb])
+        rhs = b - a
+    st, *_ = np.linalg.lstsq(M, rhs, rcond=None)
     s, t = float(st[0]), float(st[1])
-    return s, t, float(np.linalg.norm(a + s * ta - (b - t * tb)))
+    if N is not None:
+        miss = float(np.linalg.norm(proj((a + s * ta) - (b - t * tb))))
+    else:
+        miss = float(np.linalg.norm(a + s * ta - (b - t * tb)))
+    return s, t, miss
 
 
-def junction(A, B, corner, mode, d, tol):
+def _lean(spans, shift, at_start=False):
+    """The spans moved by `shift` at the end (or start) and by nothing at the other
+    one, growing with the square of the length between: no step, no kink inside."""
+    L = [max(float(np.linalg.norm(np.diff(curvejoin._cart(s), axis=0), axis=1).sum()), 1e-300) for s in spans]
+    g = np.concatenate([[0.0], np.cumsum(L)]) / sum(L)
+    if at_start:
+        g = 1.0 - g
+    out = []
+    for s, g0, g1 in zip(spans, g[:-1], g[1:]):
+        n, k, dg = len(s) - 1, np.arange(len(s)), g1 - g0
+        w = g0 * g0 + 2.0 * g0 * dg * k / n           # the Bezier values of g squared
+        w = w + dg * dg * (k * (k - 1) / (n * (n - 1)) if n > 1 else k)
+        q = s.copy()
+        q[:, :3] += np.outer(w * s[:, 3], shift)
+        out.append(q)
+    return out
+
+
+def junction(A, B, corner, mode, d, tol, N=None, planar=True):
     """Resolve where piece A ends and piece B starts. Returns
     (A spans, B spans, bridge spans, status) with status 'ok' or 'drop'."""
     a, b = _end(A), _start(B)
@@ -422,33 +487,50 @@ def junction(A, B, corner, mode, d, tol):
         A, B = [s.copy() for s in A], [s.copy() for s in B]
         curvejoin._snap(A[-1], -1, B[0], 0)
         return A, B, [], "ok"
-    hits = curvetrim.intersect(A, B, tol=min(tol, 1e-6 * curvetrim.spans_size(A + B) + 1e-9))
+    itol = min(tol, 1e-6 * curvetrim.spans_size(A + B) + 1e-9)
+    hits = curvetrim.intersect(A, B, tol=itol)
+    ta, tb = curvejoin._tangent(A[-1], 1), curvejoin._tangent(B[0], 0)
+    proj_n = None if (planar or N is None) else N
+    s, t, miss = _rays(a, ta, b, tb, N=proj_n)
+    apparent = False
+    if not hits and proj_n is not None and not (s > 0 and t > 0):
+        # An inside corner of a 3D curve: the offsets cross seen along N, at different
+        # heights. (At an outside corner such a crossing is the curve passing over itself.)
+        hits = curvetrim.intersect(curvetrim.flatten(A, N), curvetrim.flatten(B, N), tol=itol)
+        apparent = bool(hits)
     if hits:
         gA, gB, P = min(hits, key=lambda h: (len(A) - h[0]) + h[1])
         A2, B2 = _trim_end(A, gA), _trim_start(B, gB)
         if A2 and B2:
+            if apparent:
+                h = 0.5 * float((_start(B2) - _end(A2)) @ N)
+                A2, B2 = _lean(A2, h * N), _lean(B2, -h * N, at_start=True)
+                P = 0.5 * (_end(A2) + _start(B2))
             A2, B2 = [s.copy() for s in A2], [s.copy() for s in B2]
             A2[-1][-1, :3] = P * A2[-1][-1, 3]
             B2[0][0, :3] = P * B2[0][0, 3]
             return A2, B2, [], "ok"
-    ta, tb = curvejoin._tangent(A[-1], 1), curvejoin._tangent(B[0], 0)
-    s, t, miss = _rays(a, ta, b, tb)
     gap = float(np.linalg.norm(b - a))
-    parallel = abs(float(ta @ tb)) > 1.0 - 1e-9
+    if proj_n is not None:
+        e1, e2 = _basis(proj_n)
+        pa, pb = _unit(np.array([ta @ e1, ta @ e2])), _unit(np.array([tb @ e1, tb @ e2]))
+        parallel = abs(float(pa @ pb)) > 1.0 - 1e-9
+    else:
+        parallel = abs(float(ta @ tb)) > 1.0 - 1e-9
     if not parallel and s > 0 and t > 0 and miss <= 1e-6 * max(gap, 1.0):
         if mode == "ROUND" and corner is not None and \
                 abs(np.linalg.norm(a - corner) - np.linalg.norm(b - corner)) <= 1e-6 * max(abs(d), 1.0):
             return A, B, _arc_spans(np.asarray(corner, float), a, b), "ok"
         if mode == "CHAMFER":
             return A, B, [_line(a, b)], "ok"
-        X = a + s * ta
+        X = 0.5 * ((a + s * ta) + (b - t * tb))
         return A, B, [_line(a, X), _line(X, b)], "ok"
     if not parallel and s < 0 and t < 0:
         return A, B, [], "drop"         # they overlap but never cross: one of them is used up
     return A, B, [_line(a, b)], "ok"   # parallel ends (a slot narrower than the offset), etc.
 
 
-def resolve(pieces, closed, mode, d, tol, info):
+def resolve(pieces, closed, mode, d, tol, info, N=None, planar=True):
     """Trim / extend / bridge the pieces into one list of spans. A piece that
     the offset uses up (a short edge between two inside corners) is dropped
     and its neighbours are made to meet instead."""
@@ -459,7 +541,7 @@ def resolve(pieces, closed, mode, d, tol, info):
         guard += 1
         m = len(P)
         i2 = (j + 1) % m
-        A, B, bridge, status = junction(P[j]["spans"], P[i2]["spans"], P[j]["corner"], mode, d, tol)
+        A, B, bridge, status = junction(P[j]["spans"], P[i2]["spans"], P[j]["corner"], mode, d, tol, N=N, planar=planar)
         if status == "drop":
             if m > 2 and (closed or j > 0):
                 drop = j                  # trimmed at its start already: used up
@@ -498,7 +580,7 @@ def resolve(pieces, closed, mode, d, tol, info):
     return out, P
 
 
-def offset_chain(spans, closed, N, d, mode, tol, info):
+def offset_chain(spans, closed, N, d, mode, tol, info, planar=True):
     """Spline spec (world) of one chain's offset."""
     pieces = chain_pieces(spans, closed, N, d, tol, info)
     if not pieces:
@@ -507,7 +589,7 @@ def offset_chain(spans, closed, N, d, mode, tol, info):
     if len(pieces) == 1 and pieces[0]["fit"] is not None and (pieces[0]["fit"][2] or not closed):
         X, deg, cl = pieces[0]["fit"]
         return curvetools.rebuilt_spec(X, deg, cl), pieces[0]["spans"]
-    out, _ = resolve(pieces, closed, mode, d, tol, info)
+    out, _ = resolve(pieces, closed, mode, d, tol, info, N=N, planar=planar)
     out = [s for s in out if np.linalg.norm(curvejoin._cart(s)[-1] - curvejoin._cart(s)[0]) > 1e-12
            or len(s) > 2]
     if not out:
@@ -539,15 +621,17 @@ def _chains(pieces, p, info):
     sides = (1.0, -1.0) if p.get("both_sides") else (1.0,)
     out = []
     for spans, closed in chains:
-        if p.get("oc_plane") == "WORKPLANE":
+        if p.get("oc_plane") in ("WORKPLANE", "VIEW"):
             N, planar = _unit(hint), True
+            planar_junctions = False
         else:
             N, planar = plane_normal([spans], hint)
+            planar_junctions = planar
         info["planar"] &= planar
         base = d0 * (-1.0 if p.get("flip") else 1.0)
         if closed and signed_area(spans, N) > 0:
             base = -base                   # counter-clockwise: left is inside, positive goes out
-        out += [(spans, closed, N, sgn * base) for sgn in sides]
+        out += [(spans, closed, N, sgn * base, planar_junctions) for sgn in sides]
     return out
 
 
@@ -564,8 +648,8 @@ def offset_curves(pieces, p):
     mode = p.get("oc_corner", "SHARP")
     info = _new_info()
     specs = []
-    for spans, closed, N, d in _chains(pieces, p, info):
-        sp, out = offset_chain(spans, closed, N, d, mode, tol, info)
+    for spans, closed, N, d, planar in _chains(pieces, p, info):
+        sp, out = offset_chain(spans, closed, N, d, mode, tol, info, planar=planar)
         try:
             if crosses_itself(out, closed, tol):
                 info["crossings"] += 1
@@ -588,11 +672,11 @@ def preview_polylines(pieces, p, tol):
     lines = []
     _FAST[0] = True
     try:
-        for spans, closed, N, d in _chains(pieces, p, info):
+        for spans, closed, N, d, planar in _chains(pieces, p, info):
             ps = chain_pieces(spans, closed, N, d, tol, info)
             if not ps:
                 continue
-            out, _ = resolve(ps, closed, mode, d, tol, info)
+            out, _ = resolve(ps, closed, mode, d, tol, info, N=N, planar=planar)
             pts = []
             for i, sp in enumerate(out):
                 ts = np.linspace(0.0, 1.0, 2 if len(sp) == 2 else 13)
@@ -608,11 +692,16 @@ def side_direction(spans, closed, N, d, at):
     """(the point of the chain nearest `at`, the unit direction a positive
     distance moves it there): what the offset arrow stands on."""
     P, g = curvetrim.sample_spans(spans, 16)
-    k = int(np.argmin(np.linalg.norm(P - np.asarray(at, float), axis=1)))
-    i = min(int(g[k]), len(spans) - 1)
-    _, dp = curvetrim.eval_d(spans[i], float(g[k] - i))
-    v = _unit(np.cross(N, _unit(dp)))
-    return P[k], v * (1.0 if d >= 0 else -1.0)
+    order = np.argsort(np.linalg.norm(P - np.asarray(at, float), axis=1))
+    for k in order:
+        k = int(k)
+        i = min(int(g[k]), len(spans) - 1)
+        _, dp = curvetrim.eval_d(spans[i], float(g[k] - i))
+        v = _offset_dir(N, _unit(dp))
+        if v is not None:
+            return P[k], v * (1.0 if d >= 0 else -1.0)
+    k = int(order[0])
+    return P[k], _basis(N)[0] * (1.0 if d >= 0 else -1.0)
 
 
 @features.builder("offset_curve")
@@ -655,7 +744,7 @@ def warnings(info):
 import json  # noqa: E402
 
 import bpy  # noqa: E402
-from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty  # noqa: E402
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, StringProperty  # noqa: E402
 
 MODE_ITEMS = [("INDIVIDUAL", "Individual", "Offset each curve on its own (one result per selected object)"),
               ("JOINED", "Joined", "Chain the curves whose ends touch and offset each chain as one curve: "
@@ -665,7 +754,17 @@ CORNER_ITEMS = [("SHARP", "Sharp", "Extend the pieces by tangent lines until the
                 ("CHAMFER", "Chamfer", "Connect the pieces with a straight line")]
 PLANE_ITEMS = [("AUTO", "Curve Plane", "The plane the curves lie in (the work plane for straight lines "
                                        "and non-planar curves)"),
+               ("VIEW", "View Plane", "Offset square to the direction the 3D view had when the tool started"),
                ("WORKPLANE", "Work Plane", "Offset square to the active work plane's normal (World: Z)")]
+
+
+def _view_normal(context):
+    from . import workplanes
+    rv3d = curvetrim._rv3d(context) or workplanes._view_rv3d(context)
+    if rv3d is None:
+        return None
+    n = np.array(rv3d.view_rotation.to_matrix(), float)[:, 2]
+    return [float(x) for x in _unit(n)]
 
 
 def _hint(context):
@@ -703,6 +802,8 @@ class NPROTO_OT_offset_curve(ValueDrag, AskValue, bpy.types.Operator):
                              description="Largest deviation of a fitted free-form offset from the exact one")
     start_value = 0.0           # the arrow on the curve: no offset until it is dragged (L: the last distance)
     names: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    # the view's normal when the tool started: orbiting before an F9 change keeps the result
+    view_n: FloatVectorProperty(size=3, default=(0.0, 0.0, 0.0), options={'HIDDEN', 'SKIP_SAVE'})
 
     def _objs(self, context):
         if not self.names:
@@ -717,6 +818,7 @@ class NPROTO_OT_offset_curve(ValueDrag, AskValue, bpy.types.Operator):
             self.report({'WARNING'}, "Select curves to offset")
             return {'CANCELLED'}
         self._start_event = (event.mouse_x, event.mouse_y, event.type, event.value)
+        self.view_n = _view_normal(context) or (0.0, 0.0, 1.0)
         return self.ask(context)
 
     # -- the live value stage (valuedrag.py) ----------------------------------
@@ -756,19 +858,26 @@ class NPROTO_OT_offset_curve(ValueDrag, AskValue, bpy.types.Operator):
         p = dict(self._params_hint(), distance=1.0, both_sides=False)
         best = None
         for g in self._groups():
-            for spans, closed, N, f in _chains(g, p, _new_info()):
+            for spans, closed, N, f, _ in _chains(g, p, _new_info()):
                 B, v = side_direction(spans, closed, N, f, self._anchor)
                 dist = float(np.linalg.norm(B - self._anchor))
                 if best is None or dist < best[0]:
                     best = (dist, B, v)
+        if best is None:
+            return []
         _, B, v = best
         return [{"field": "distance", "kind": "arrow", "origin": B, "dir": v, "param": self.distance, "base": B,
                  "to_value": lambda t: t}]
 
+    def _plane(self, hint):
+        """The plane part of the params; `hint` is the work plane's normal."""
+        if self.oc_plane == "VIEW":
+            return {"plane_n": [float(x) for x in self.view_n], "oc_plane": "VIEW"}
+        return {"plane_n": hint} | ({"oc_plane": "WORKPLANE"} if self.oc_plane == "WORKPLANE" else {})
+
     def _params_hint(self):
         return {"distance": self.distance, "oc_mode": self.oc_mode, "oc_corner": self.oc_corner,
-                "flip": self.flip, "both_sides": self.both_sides, "plane_n": self._hint} | (
-            {"oc_plane": "WORKPLANE"} if self.oc_plane == "WORKPLANE" else {})
+                "flip": self.flip, "both_sides": self.both_sides} | self._plane(self._hint)
 
     def drag_preview(self):
         p = self._params_hint()
@@ -817,9 +926,11 @@ class NPROTO_OT_offset_curve(ValueDrag, AskValue, bpy.types.Operator):
         lay.prop(self, "tolerance")
 
     def _params(self, context):
+        if not any(self.view_n):            # run from a script
+            self.view_n = _view_normal(context) or (0.0, 0.0, 1.0)
         return {"distance": self.distance, "oc_mode": self.oc_mode, "oc_corner": self.oc_corner,
-                "flip": self.flip, "both_sides": self.both_sides, "tolerance": self.tolerance,
-                "plane_n": _hint(context)} | ({"oc_plane": "WORKPLANE"} if self.oc_plane == "WORKPLANE" else {})
+                "flip": self.flip, "both_sides": self.both_sides,
+                "tolerance": self.tolerance} | self._plane(_hint(context))
 
     def execute(self, context):
         from .ops import _select_only

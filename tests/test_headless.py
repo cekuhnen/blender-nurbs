@@ -365,7 +365,7 @@ for _o, _prm in ((_oc_free, {"distance": 0.3}), (_oc_free, {"distance": -0.2, "b
     _R = np.vstack(_R)
     _cov = max(min(_poly_dist(q_, L_) for L_ in _L) for q_ in _R[::25])     # and the preview covers all of it
     # the arrow: its foot on the curve, a positive distance along it lands on the offset
-    _sp, _cl, _N, _sgn = _cof._chains(_pcs, dict(_prm, distance=1.0, both_sides=False), _cof._new_info())[0]
+    _sp, _cl, _N, _sgn, _ = _cof._chains(_pcs, dict(_prm, distance=1.0, both_sides=False), _cof._new_info())[0]
     _B, _v = _cof.side_direction(_sp, _cl, _N, _sgn, _cof._start(_sp) + 0.3)
     _arw = min(_pl_dist(_B + _prm["distance"] * _v, R_) for R_ in _Rl)
     _oc_dev.append(round(max(_dev, _cov, _arw), 5))
